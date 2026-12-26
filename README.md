@@ -253,7 +253,8 @@ The SQLite and PostgreSQL packages call the native C libraries. To publish your 
 - **Capabilities are not an OS sandbox.** The compiler checks Isurus code. C code called through `FFI` and programs started through `Proc` have all the privileges of your process.
 - **`trust(...)` is your promise.** The compiler doesn't check that you validated the value first.
 - **Fuzzing is not proof.** A clean `isurus fuzz` means it found no failing input, not that none exists.
-- **Experimental:** the WGSL and Cranelift backends can change at any time. See the [stability policy](STABILITY.md).
+- **Packages and systems components:** only packages explicitly listed as stable in the [stability policy](STABILITY.md) meet its promotion criteria. All other packages, protocol implementations, and product applications are experimental and are not represented as production ready.
+- **Experimental compiler features:** WGSL and Cranelift backends can change at any time. See the [stability policy](STABILITY.md).
 
 ## Performance
 
@@ -264,7 +265,7 @@ In [v3.3.0 benchmarks on Linux](bench/CROSS_LANG.md) (`-O2`), `str_len` runs at 
 - [Getting started](https://benthica.github.io/isurus/getting-started) and [tutorial](https://benthica.github.io/isurus/tutorial)
 - [Language specification](SPEC.md)
 - [v3.3.1 Release Notes](docs/RELEASE_NOTES_v3.3.1.md), [Changelog](CHANGELOG.md), and [roadmap](ROADMAP.md)
-- Production guides: [C FFI Interop](docs/WAVE16_C_FFI_INTEROP.md) · [C10K / HTTP/2 / TLS 1.3](docs/WAVE16_C10K_PRODUCTION_NETWORKING.md) · [DX, DAP & WASM/WASI](docs/WAVE16_DX_TOOLING_DAP_WASM.md) · [Cross-Compilation](docs/CROSS_COMPILATION.md) · [Crypto Audit Package](docs/CRYPTO_AUDIT_PACKAGE.md)
+- Deployment and integration guides: [C FFI Interop](docs/WAVE16_C_FFI_INTEROP.md) · [C10K / HTTP/2 / TLS 1.3](docs/WAVE16_C10K_PRODUCTION_NETWORKING.md) · [DX, DAP & WASM/WASI](docs/WAVE16_DX_TOOLING_DAP_WASM.md) · [Cross-Compilation](docs/CROSS_COMPILATION.md) · [Crypto Audit Package](docs/CRYPTO_AUDIT_PACKAGE.md)
 - [Guide for agents working on the compiler](AGENTS.md)
 - [Other Benthica projects](https://github.com/benthica), including apps written in Isurus
 

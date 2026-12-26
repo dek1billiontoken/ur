@@ -2,7 +2,7 @@
 #define ISURUS_JOBS_H
 
 /*
- * Production-grade C99 background job queue with priority ordering,
+ * C99 background job queue with priority ordering (experimental runtime surface),
  * idempotency-key deduplication, visibility timeout / leases, capped
  * exponential backoff with deterministic xorshift64* jitter, Dead-Letter
  * Queue (DLQ), and a 5-field POSIX/UTC cron expression parser + next-fire

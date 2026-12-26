@@ -2,7 +2,7 @@
 #define ISURUS_SCHEDULER_H
 
 /*
- * Production-grade C99 worker scheduler with bounded queue backpressure,
+ * C99 worker scheduler with bounded queue backpressure (experimental runtime surface),
  * load shedding, per-task deadline propagation, and graceful drain.
  *
  * Part of benthica/isurus Phase D (#11 / #15).
