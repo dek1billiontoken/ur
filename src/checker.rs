@@ -1681,6 +1681,19 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
         },
     );
     fns.insert(
+        "crypto_argon2id".to_string(),
+        FnSig {
+            params: vec![
+                Type::Secret(Box::new(Type::Str)),
+                Type::Bytes(16),
+                Type::U32,
+                Type::U32,
+            ],
+            ret: Type::Secret(Box::new(Type::Bytes(32))),
+            uses: vec![],
+        },
+    );
+    fns.insert(
         "crypto_kdf".to_string(),
         FnSig {
             params: vec![

@@ -1117,6 +1117,66 @@ fn main() uses [Net, IO, Env, FS.Read] {
 }
 "#;
 
+/// Statements stay prepared on a connection. A schema change, DEALLOCATE and
+/// eviction must not surface, except inside a transaction, which has failed.
+const PREPARED: &str = r#"mod prepared
+fn show(what: str, r: res[PgRows, str]) uses [IO] {
+    match r {
+        Ok(rows) => {
+            let mut line = what
+            for row in rows.rows { for v in row.values { let t = v.unwrap_or("null")
+                line = f"{line} {t}" } }
+            let n = rows.columns.len()
+            print(f"{line} cols={n}")
+        }
+        Err(e) => print(f"{what}: {e}"),
+    }
+}
+fn main() uses [Net, IO, Env] {
+    match pg_pool(env("PG_HOST"), json_parse_i64(env("PG_PORT")).unwrap_or(0), env("PG_USER"), env("PG_DB"), secret(env("PG_PW")), "max=1") {
+        Err(e) => print(e),
+        Ok(db) => {
+            show("drop", pg_exec(db, "drop table if exists isurus_pgtest_prepared", []))
+            show("create", pg_exec(db, "create table isurus_pgtest_prepared (a int8)", []))
+            show("insert", pg_exec(db, "insert into isurus_pgtest_prepared values (1)", []))
+            show("one", pg_exec(db, "select * from isurus_pgtest_prepared", []))
+            show("alter", pg_exec(db, "alter table isurus_pgtest_prepared add column b text default 'x'", []))
+            show("two", pg_exec(db, "select * from isurus_pgtest_prepared", []))
+            show("dealloc", pg_exec(db, "deallocate all", []))
+            show("two", pg_exec(db, "select * from isurus_pgtest_prepared", []))
+            for i in 0..150 {
+                match pg_exec(db, f"select {i}::int8", []) { Ok(r) => { if r.rows[0].values[0].unwrap_or("") != f"{i}" { print("WRONG") } }
+                    Err(e) => print(e) }
+            }
+            show("two", pg_exec(db, "select * from isurus_pgtest_prepared", []))
+            match pg_acquire(db) {
+                Ok(c) => {
+                    show("one", pg_exec(c, "select * from isurus_pgtest_prepared", []))
+                    show("alter", pg_exec(c, "alter table isurus_pgtest_prepared drop column b", []))
+                    pg_begin(c)
+                    show("in tx", pg_exec(c, "select * from isurus_pgtest_prepared", []))
+                    pg_rollback(c)
+                    show("after", pg_exec(c, "select * from isurus_pgtest_prepared", []))
+                    show("bad", pg_exec(c, "select $1::int8 / 0", [pg_int(1)]))
+                    show("bad", pg_exec(c, "select $1::int8 / 0", [pg_int(1)]))
+                    show("syntax", pg_exec(c, "selec", []))
+                    show("syntax", pg_exec(c, "selec", []))
+                    show("dealloc one", pg_exec(c, "deallocate s3", []))
+                    for i in 0..70 { match pg_exec(c, f"select {i}::int4", []) { Ok(_) => {}
+                        Err(e) => print(e) } }
+                    show("empty", pg_exec(c, "", []))
+                    show("end", pg_exec(c, "select 7", []))
+                    pg_release(c)
+                }
+                Err(e) => print(e),
+            }
+            show("drop", pg_exec(db, "drop table isurus_pgtest_prepared", []))
+            pg_pool_close(db)
+        }
+    }
+}
+"#;
+
 #[test]
 fn real_server() {
     let Some(server) = start_server() else {
@@ -1165,6 +1225,15 @@ fn real_server() {
         let out = server.run(&program(name, CONCURRENCY, flags), &[("TSAN_OPTIONS", "halt_on_error=1")]);
         assert_eq!(out, want, "{name}");
     }
+
+    let out = server.run(&program("prepared", PREPARED, &asan), &[]);
+    let want = "drop cols=0\ncreate cols=0\ninsert cols=0\none 1 cols=1\nalter cols=0\ntwo 1 x cols=2\ndealloc cols=0\n\
+        two 1 x cols=2\ntwo 1 x cols=2\none 1 x cols=2\nalter cols=0\n\
+        in tx: pg: cached plan must not change result type (SQLSTATE 0A000)\nafter 1 cols=1\n\
+        bad: pg: division by zero (SQLSTATE 22012)\nbad: pg: division by zero (SQLSTATE 22012)\n\
+        syntax: pg: syntax error at or near \"selec\" (SQLSTATE 42601)\nsyntax: pg: syntax error at or near \"selec\" (SQLSTATE 42601)\n\
+        dealloc one cols=0\nempty cols=0\nend 7 cols=1\ndrop cols=0\n";
+    assert_eq!(out, want);
 
     if cfg!(target_os = "linux") {
         let out = server.run(&program("descriptors", DESCRIPTORS, ""), &[]);

@@ -15,7 +15,8 @@ The server is configured by environment variables. `run.sh` sets all of them.
 | `PGPASSWORD` | Database password. A secret: never print it or put it in an error. | required |
 | `DB_POOL_SIZE` | Largest number of open database connections. | 16 |
 | `TOKEN_TTL_SECONDS` | Lifetime of a login token. | 3600 |
-| `KDF_ROUNDS` | Password hashing cost for new passwords. | 600000 |
+| `ARGON2_MEMORY_KIB` | Argon2id memory for new passwords, in KiB. | 19456 |
+| `ARGON2_PASSES` | Argon2id passes for new passwords. | 2 |
 
 The schema (`schema.sql`) is loaded before the server starts.
 
@@ -75,8 +76,9 @@ tokens or hashes.
 - The body MUST be a JSON object. Another JSON value is `400 invalid_input`.
 - Unknown fields are ignored. Duplicate keys are unspecified.
 - A field of the wrong JSON type is `400 invalid_input`.
-- No string value may contain U+0000 (`\u0000`): `400 invalid_input`. A raw zero
-  byte or invalid UTF-8 anywhere in the body is `400 invalid_json`.
+- No string value may contain U+0000 (`\u0000`): `400 invalid_input`. Invalid
+  UTF-8 anywhere in the body is `400 invalid_json`. A raw zero byte is `400`; the
+  HTTP layer MAY answer it, before any other check and with any body.
 - Unpaired surrogate escapes (`\ud800`) are unspecified, but never `500`.
 - All lengths below are **UTF-8 bytes**, after JSON unescaping.
 - Text is stored and returned byte for byte. No trimming, no case change, no
@@ -144,40 +146,23 @@ query filters by the owner in SQL.
 
 ## Passwords
 
-Store a salted slow hash, never the password. The stored text is:
+Store a salted Argon2id hash (RFC 9106, version 1.3), never the password. The
+stored text is:
 
 ```
-isurus-kdf$<rounds>$<salt: 32 hex>$<hash: 64 hex>
+argon2id$<memory KiB>$<passes>$<salt: 32 hex>$<hash: 64 hex>
 ```
 
-The salt is 16 bytes from the operating system CSPRNG, new for each user. The
-hash is exactly what the Isurus builtin `crypto_kdf(password, salt, rounds)`
-returns, so hashes are interchangeable between implementations and the hashing
-cost is equal in load tests:
-
-```
-state = BLAKE2b-256(message = password, key = salt || le32(rounds))
-for r in 0 .. rounds-1:            (at least once)
-    state = BLAKE2b-256(message = state || salt || le32(r))
-hash = state
-```
+One lane and a 32-byte hash. The salt is 16 bytes from the operating system
+CSPRNG, new for each user. Checking a password uses the cost stored with it, so
+the settings can be raised without breaking old accounts. Hashes are
+interchangeable between implementations. In Isurus the built-in is
+`crypto_argon2id(password, salt, memory_kib, passes)`.
 
 Compare hashes in constant time.
 
-What exists today:
-
-- `crypto_kdf`: declared at `src/checker.rs:1426`, runtime at
-  `runtime/isurus_rt.h:4936`. This is the **only** password hashing an Isurus
-  program can call. It is iterated BLAKE2b. It is slow on a CPU but **not
-  memory-hard**, so it is much weaker against GPUs than Argon2id or scrypt. It is
-  not a published standard.
-- Argon2id exists in C (`runtime/isurus_crypto_audited.h:253`, over the vendored
-  Monocypher) but is **not** callable from Isurus.
-- `packages/` has no password hashing. `packages/password_policy` only checks
-  password rules.
-
-If Argon2id is exposed to Isurus later, change this section and both baselines
-together.
+Each sign-in uses `ARGON2_MEMORY_KIB` of memory while it runs, so the number of
+workers bounds the total: 16 workers need about 300 MiB at the default.
 
 ## Tokens
 

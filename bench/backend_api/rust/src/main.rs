@@ -2,8 +2,8 @@
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, HeaderValue, Method, Request, Response, StatusCode};
-use blake2::digest::{consts::U32, Digest, KeyInit, Mac};
-use blake2::{Blake2b, Blake2bMac};
+use blake2::digest::{consts::U32, Digest};
+use blake2::Blake2b;
 use deadpool_postgres::{Manager, Pool};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -15,7 +15,7 @@ const NOTE_COLS: &str = "id, title, body, floor(extract(epoch FROM created_at)):
 struct App {
     db: Pool,
     token_ttl: i64,
-    kdf_rounds: u32,
+    argon2: (u32, u32),
 }
 
 struct ApiErr {
@@ -79,25 +79,20 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
 }
 
-fn kdf(password: &[u8], salt: &[u8; 16], rounds: u32) -> [u8; 32] {
-    let mut key = [0u8; 20];
-    key[..16].copy_from_slice(salt);
-    key[16..].copy_from_slice(&rounds.to_le_bytes());
-    let mut mac = <Blake2bMac<U32> as KeyInit>::new_from_slice(&key).expect("key length");
-    Mac::update(&mut mac, password);
-    let mut state: [u8; 32] = mac.finalize().into_bytes().into();
-    let mut step = [0u8; 52];
-    step[32..48].copy_from_slice(salt);
-    for r in 0..rounds.max(1) {
-        step[..32].copy_from_slice(&state);
-        step[48..].copy_from_slice(&r.to_le_bytes());
-        state = Blake2b::<U32>::digest(step).into();
-    }
-    state
+fn kdf(password: &[u8], salt: &[u8; 16], cost: (u32, u32)) -> Result<[u8; 32], argon2::Error> {
+    let params = argon2::Params::new(cost.0, cost.1, 1, Some(32))?;
+    let mut out = [0u8; 32];
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+        .hash_password_into(password, salt, &mut out)?;
+    Ok(out)
 }
 
-async fn kdf_blocking(password: String, salt: [u8; 16], rounds: u32) -> Result<[u8; 32], ApiErr> {
-    tokio::task::spawn_blocking(move || kdf(password.as_bytes(), &salt, rounds)).await.map_err(internal)
+/// `cost` is memory in KiB and passes.
+async fn kdf_blocking(password: String, salt: [u8; 16], cost: (u32, u32)) -> Result<[u8; 32], ApiErr> {
+    tokio::task::spawn_blocking(move || kdf(password.as_bytes(), &salt, cost))
+        .await
+        .map_err(internal)?
+        .map_err(internal)
 }
 
 fn random<const N: usize>() -> Result<[u8; N], ApiErr> {
@@ -136,8 +131,8 @@ async fn signup(app: &App, raw: &[u8]) -> Reply {
         return Err(bad("invalid username or password"));
     }
     let salt: [u8; 16] = random()?;
-    let hash = kdf_blocking(pw.to_string(), salt, app.kdf_rounds).await?;
-    let stored = format!("isurus-kdf${}${}${}", app.kdf_rounds, hex(&salt), hex(&hash));
+    let hash = kdf_blocking(pw.to_string(), salt, app.argon2).await?;
+    let stored = format!("argon2id${}${}${}${}", app.argon2.0, app.argon2.1, hex(&salt), hex(&hash));
     let db = app.db.get().await.map_err(internal)?;
     let st = db
         .prepare_cached(
@@ -167,15 +162,15 @@ async fn login(app: &App, raw: &[u8]) -> Reply {
         db.query_opt(&st, &[&name]).await.map_err(internal)?
     };
     let Some(row) = row else {
-        kdf_blocking(pw.to_string(), [0; 16], app.kdf_rounds).await?; // same work
+        kdf_blocking(pw.to_string(), [0; 16], app.argon2).await?; // same work
         return Err(bad_credentials());
     };
     let uid: i64 = row.get(0);
     let stored: String = row.get(1);
     let parts: Vec<&str> = stored.split('$').collect();
-    let (rounds, salt, want) = match parts.as_slice() {
-        [_, r, s, h] => (
-            r.parse::<u32>().map_err(internal)?,
+    let (cost, salt, want) = match parts.as_slice() {
+        ["argon2id", m, p, s, h] => (
+            (m.parse::<u32>().map_err(internal)?, p.parse::<u32>().map_err(internal)?),
             unhex(s).and_then(|v| <[u8; 16]>::try_from(v).ok()),
             unhex(h).and_then(|v| <[u8; 32]>::try_from(v).ok()),
         ),
@@ -184,7 +179,7 @@ async fn login(app: &App, raw: &[u8]) -> Reply {
     let (Some(salt), Some(want)) = (salt, want) else {
         return Err(internal("bad stored hash"));
     };
-    let got = kdf_blocking(pw.to_string(), salt, rounds).await?;
+    let got = kdf_blocking(pw.to_string(), salt, cost).await?;
     if got.iter().zip(want.iter()).fold(0u8, |d, (a, b)| d | (a ^ b)) != 0 {
         return Err(bad_credentials());
     }
@@ -406,7 +401,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Arc::new(App {
         db,
         token_ttl: env_int("TOKEN_TTL_SECONDS", 3600),
-        kdf_rounds: env_int("KDF_ROUNDS", 600000) as u32,
+        argon2: (env_int("ARGON2_MEMORY_KIB", 19456) as u32, env_int("ARGON2_PASSES", 2) as u32),
     });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", var("PORT")?.parse::<u16>()?)).await?;
     let router = axum::Router::new().fallback(move |req: Request<Body>| handle(app.clone(), req));

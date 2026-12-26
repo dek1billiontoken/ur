@@ -8,6 +8,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+argon2 = "0.5"
 axum = "0.8"
 blake2 = "0.10"
 deadpool-postgres = "0.14"

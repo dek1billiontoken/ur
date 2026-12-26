@@ -6,10 +6,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -21,6 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/blake2b"
 )
 
@@ -29,7 +30,8 @@ const maxBody = 65536
 var (
 	db        *pgxpool.Pool
 	tokenTTL  int64
-	kdfRounds uint32
+	argonMem  uint32
+	argonPass uint32
 )
 
 type apiErr struct {
@@ -57,24 +59,8 @@ type note struct {
 
 const noteCols = "id, title, body, floor(extract(epoch FROM created_at))::bigint"
 
-func kdf(password string, salt []byte, rounds uint32) []byte {
-	var le [4]byte
-	binary.LittleEndian.PutUint32(le[:], rounds)
-	h, err := blake2b.New256(append(append([]byte{}, salt...), le[:]...))
-	if err != nil {
-		panic(err)
-	}
-	h.Write([]byte(password))
-	state := h.Sum(nil)
-	var step [52]byte
-	copy(step[32:48], salt)
-	for r := uint32(0); r < max(rounds, 1); r++ {
-		copy(step[:32], state)
-		binary.LittleEndian.PutUint32(step[48:], r)
-		s := blake2b.Sum256(step[:])
-		copy(state, s[:])
-	}
-	return state
+func kdf(password string, salt []byte, memoryKiB, passes uint32) []byte {
+	return argon2.IDKey([]byte(password), salt, passes, memoryKiB, 1, 32)
 }
 
 func randomBytes(n int) []byte {
@@ -139,8 +125,8 @@ func signup(ctx context.Context, raw []byte) (int, any, *apiErr) {
 		return 0, nil, bad("invalid username or password")
 	}
 	salt := randomBytes(16)
-	stored := "isurus-kdf$" + strconv.FormatUint(uint64(kdfRounds), 10) + "$" +
-		hex.EncodeToString(salt) + "$" + hex.EncodeToString(kdf(pw, salt, kdfRounds))
+	stored := fmt.Sprintf("argon2id$%d$%d$", argonMem, argonPass) +
+		hex.EncodeToString(salt) + "$" + hex.EncodeToString(kdf(pw, salt, argonMem, argonPass))
 	var id int64
 	err := db.QueryRow(ctx, "INSERT INTO users (username, password_hash) VALUES ($1, $2) "+
 		"ON CONFLICT (username) DO NOTHING RETURNING id", name, stored).Scan(&id)
@@ -175,23 +161,24 @@ func login(ctx context.Context, raw []byte) (int, any, *apiErr) {
 	var stored string
 	err := db.QueryRow(ctx, "SELECT id, password_hash FROM users WHERE username = $1", name).Scan(&id, &stored)
 	if errors.Is(err, pgx.ErrNoRows) {
-		kdf(pw, make([]byte, 16), kdfRounds) // same work for an unknown user
+		kdf(pw, make([]byte, 16), argonMem, argonPass) // same work for an unknown user
 		return 0, nil, errCreds
 	}
 	if err != nil {
 		return 0, nil, internal(err)
 	}
 	parts := strings.Split(stored, "$")
-	if len(parts) != 4 {
+	if len(parts) != 5 || parts[0] != "argon2id" {
 		return 0, nil, errInternal
 	}
-	rounds, err1 := strconv.ParseUint(parts[1], 10, 32)
-	salt, err2 := hex.DecodeString(parts[2])
-	want, err3 := hex.DecodeString(parts[3])
-	if err1 != nil || err2 != nil || err3 != nil {
+	mem, err1 := strconv.ParseUint(parts[1], 10, 32)
+	passes, err2 := strconv.ParseUint(parts[2], 10, 32)
+	salt, err3 := hex.DecodeString(parts[3])
+	want, err4 := hex.DecodeString(parts[4])
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || passes == 0 {
 		return 0, nil, errInternal
 	}
-	if subtle.ConstantTimeCompare(kdf(pw, salt, uint32(rounds)), want) != 1 {
+	if subtle.ConstantTimeCompare(kdf(pw, salt, uint32(mem), uint32(passes)), want) != 1 {
 		return 0, nil, errCreds
 	}
 	token := hex.EncodeToString(randomBytes(32))
@@ -459,7 +446,8 @@ func envInt(name string, def int64) int64 {
 
 func main() {
 	tokenTTL = envInt("TOKEN_TTL_SECONDS", 3600)
-	kdfRounds = uint32(envInt("KDF_ROUNDS", 600000))
+	argonMem = uint32(envInt("ARGON2_MEMORY_KIB", 19456))
+	argonPass = uint32(envInt("ARGON2_PASSES", 2))
 	// PGHOST, PGPORT, PGUSER, PGPASSWORD and PGDATABASE are read by pgx.
 	cfg, err := pgxpool.ParseConfig("sslmode=disable")
 	if err != nil {

@@ -63,6 +63,9 @@
 #define ISURUS_PGD_MAX_PARAM_BYTES ((size_t)256u * 1024u * 1024u)
 #define ISURUS_PGD_HANDSHAKE_MSG_MAX (64u * 1024u)
 #define ISURUS_PGD_MAX_SCRAM_ITER 1000000L
+/* Statements each connection keeps prepared, and the longest text worth keeping. */
+#define ISURUS_PGD_MAX_PREPARED 64
+#define ISURUS_PGD_MAX_PREPARED_SQL 8192u
 
 typedef struct {
     int max_conns;
@@ -74,6 +77,7 @@ typedef struct {
     bool allow_cleartext;
     bool allow_no_auth;
     bool tls;
+    bool prepare;
 } isurus_pgd_opts;
 
 typedef struct {
@@ -101,6 +105,10 @@ typedef struct {
     size_t rend;
     uint8_t* msg;
     size_t msg_cap;
+    /* SQL text of the server's prepared statement "s<index>", or NULL. */
+    char* prepared[ISURUS_PGD_MAX_PREPARED];
+    bool prepared_used[ISURUS_PGD_MAX_PREPARED]; /* the server may still have the name */
+    int next_prepared; /* the one to replace next */
 } isurus_pgd_conn;
 
 typedef struct {
@@ -356,6 +364,15 @@ static inline bool isurus_pgd_read_msg(isurus_pgd_conn* c, size_t max_payload,
     return true;
 }
 
+static inline void isurus_pgd_forget_prepared(isurus_pgd_conn* c) {
+    int i;
+    for (i = 0; i < ISURUS_PGD_MAX_PREPARED; i++) {
+        free(c->prepared[i]);
+        c->prepared[i] = NULL;
+    }
+    c->next_prepared = 0;
+}
+
 static inline void isurus_pgd_conn_free(isurus_pgd_conn* c) {
     if (!c) return;
     if (c->fd != ISURUS_PGD_NO_SOCK) {
@@ -370,6 +387,7 @@ static inline void isurus_pgd_conn_free(isurus_pgd_conn* c) {
 #endif
         isurus_pgd_close_sock(c->fd);
     }
+    isurus_pgd_forget_prepared(c);
     free(c->msg);
     free(c);
 }
@@ -984,8 +1002,11 @@ static inline void isurus_pgd_result_free(isurus_pgd_result* r) {
     memset(r, 0, sizeof(*r));
 }
 
+/* `name` is "" for a one-time statement. `parse` sends its text first; `replace`
+ * also closes the statement that had the name. */
 static inline bool isurus_pgd_send_statement(isurus_pgd_conn* c, const char* sql, size_t nparams,
-                                             const char* const* params, char* err) {
+                                             const char* const* params, const char* name,
+                                             bool parse, bool replace, char* err) {
     size_t sql_len = strlen(sql), total = 0, cap, pos = 0, len = 0, i;
     isurus_pg_bind_param_t* binds = NULL;
     uint8_t* out = NULL;
@@ -1012,9 +1033,19 @@ static inline bool isurus_pgd_send_statement(isurus_pgd_conn* c, const char* sql
     cap = sql_len + total + nparams * 4u + 128u;
     out = (uint8_t*)malloc(cap);
     if (!out) goto oom;
-    if (isurus_pg_encode_parse(out + pos, cap - pos, &len, "", sql, NULL, 0) != ISURUS_PG_OK) goto encode;
-    pos += len;
-    if (isurus_pg_encode_bind(out + pos, cap - pos, &len, "", "", NULL, 0, binds, (uint16_t)nparams, NULL, 0)
+    if (replace) {
+        size_t n = strlen(name) + 1u;
+        out[pos] = 'C';
+        isurus_pg_write_u32_be(out + pos + 1, (uint32_t)(n + 5u));
+        out[pos + 5] = 'S';
+        memcpy(out + pos + 6, name, n);
+        pos += n + 6u;
+    }
+    if (parse) {
+        if (isurus_pg_encode_parse(out + pos, cap - pos, &len, name, sql, NULL, 0) != ISURUS_PG_OK) goto encode;
+        pos += len;
+    }
+    if (isurus_pg_encode_bind(out + pos, cap - pos, &len, "", name, NULL, 0, binds, (uint16_t)nparams, NULL, 0)
         != ISURUS_PG_OK) goto encode;
     pos += len;
     if (isurus_pg_encode_describe(out + pos, cap - pos, &len, ISURUS_PG_DESCRIBE_PORTAL, "") != ISURUS_PG_OK) goto encode;
@@ -1047,20 +1078,35 @@ static inline char* isurus_pgd_field(const uint8_t* data, size_t len) {
  * Runs one statement. A server error leaves the connection usable and returns
  * false. Protocol errors, timeouts and an oversized result set c->broken.
  */
-static inline bool isurus_pgd_run(isurus_pgd_conn* c, const isurus_pgd_config* cfg, const char* sql,
-                                  size_t nparams, const char* const* params,
-                                  isurus_pgd_result* r, char* err) {
+static inline bool isurus_pgd_run_once(isurus_pgd_conn* c, const isurus_pgd_config* cfg, const char* sql,
+                                       size_t nparams, const char* const* params,
+                                       isurus_pgd_result* r, char* err, bool* stale) {
     isurus_pg_frame_t f;
     size_t used = 0;
     bool described = false, completed = false, failed = false;
+    bool parse = true, replace = false;
+    int slot = -1;
+    char name[8] = "";
 
+    *stale = false;
     memset(r, 0, sizeof(*r));
     if (c->broken) {
         isurus_pgd_set_err(err, "connection is broken");
         return false;
     }
     c->deadline = isurus_pgd_now_ms() + cfg->opt.timeout_ms;
-    if (!isurus_pgd_send_statement(c, sql, nparams, params, err)) return false;
+    if (cfg->opt.prepare && strlen(sql) <= ISURUS_PGD_MAX_PREPARED_SQL) {
+        for (slot = 0; slot < ISURUS_PGD_MAX_PREPARED; slot++) {
+            if (c->prepared[slot] && strcmp(c->prepared[slot], sql) == 0) break;
+        }
+        parse = slot == ISURUS_PGD_MAX_PREPARED;
+        if (parse) {
+            slot = c->next_prepared;
+            replace = c->prepared_used[slot];
+        }
+        snprintf(name, sizeof(name), "s%d", slot);
+    }
+    if (!isurus_pgd_send_statement(c, sql, nparams, params, name, parse, replace, err)) return false;
 
     for (;;) {
         size_t limit = cfg->opt.max_result_bytes + ISURUS_PGD_HANDSHAKE_MSG_MAX;
@@ -1070,7 +1116,23 @@ static inline bool isurus_pgd_run(isurus_pgd_conn* c, const isurus_pgd_config* c
             goto broken;
         }
         switch (f.type) {
+        case '3': /* CloseComplete */
+            if (f.payload_len != 0 || !replace || failed || completed) goto malformed;
+            replace = false;
+            free(c->prepared[slot]);
+            c->prepared[slot] = NULL;
+            break;
         case '1': /* ParseComplete */
+            if (f.payload_len != 0 || !parse || replace || failed || completed) goto malformed;
+            parse = false;
+            if (slot >= 0) {
+                c->prepared_used[slot] = true;
+                /* It stays prepared even if running it fails. */
+                c->prepared[slot] = isurus_pgd_dup(sql, strlen(sql));
+                if (!c->prepared[slot]) goto oom;
+                c->next_prepared = (slot + 1) % ISURUS_PGD_MAX_PREPARED;
+            }
+            break;
         case '2': /* BindComplete */
         case 'n': /* NoData */
         case 'I': /* EmptyQueryResponse */
@@ -1090,6 +1152,10 @@ static inline bool isurus_pgd_run(isurus_pgd_conn* c, const isurus_pgd_config* c
             if (isurus_pg_decode_error_or_notice(&f, &e) != ISURUS_PG_OK) goto broken;
             if (e.severity_nonloc && (strcmp(e.severity_nonloc, "FATAL") == 0 ||
                                       strcmp(e.severity_nonloc, "PANIC") == 0)) goto broken;
+            /* The statement was dropped by DISCARD or DEALLOCATE (26000), or a
+             * schema change altered its result columns (0A000). */
+            *stale = slot >= 0 && !parse && e.code &&
+                     (strcmp(e.code, "26000") == 0 || strcmp(e.code, "0A000") == 0);
             break;
         }
         case ISURUS_PG_BE_ROW_DESCRIPTION: {
@@ -1190,6 +1256,18 @@ broken:
     c->broken = true;
     isurus_pgd_result_free(r);
     return false;
+}
+
+static inline bool isurus_pgd_run(isurus_pgd_conn* c, const isurus_pgd_config* cfg, const char* sql,
+                                  size_t nparams, const char* const* params,
+                                  isurus_pgd_result* r, char* err) {
+    bool stale, idle = c->tx == 'I';
+    if (isurus_pgd_run_once(c, cfg, sql, nparams, params, r, err, &stale)) return true;
+    if (!stale) return false;
+    isurus_pgd_forget_prepared(c);
+    /* Only a statement on its own can be run again: a transaction has failed. */
+    if (c->broken || !idle || c->tx != 'I') return false;
+    return isurus_pgd_run_once(c, cfg, sql, nparams, params, r, err, &stale);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1319,6 +1397,7 @@ static inline bool isurus_pgd_parse_options(const char* s, isurus_pgd_opts* o, c
     o->allow_cleartext = false;
     o->allow_no_auth = false;
     o->tls = false;
+    o->prepare = true;
     while (*s) {
         const char *key, *val;
         size_t klen, vlen;
@@ -1355,6 +1434,9 @@ static inline bool isurus_pgd_parse_options(const char* s, isurus_pgd_opts* o, c
         } else if (ISURUS_PGD_KEY("allow_no_auth")) {
             ok = isurus_pgd_parse_int(val, vlen, 0, 1, &n);
             o->allow_no_auth = n == 1;
+        } else if (ISURUS_PGD_KEY("prepare")) {
+            ok = isurus_pgd_parse_int(val, vlen, 0, 1, &n);
+            o->prepare = n == 1;
         } else if (ISURUS_PGD_KEY("tls")) {
             if (vlen == 3 && memcmp(val, "off", 3) == 0) {
                 o->tls = false;
@@ -1370,7 +1452,7 @@ static inline bool isurus_pgd_parse_options(const char* s, isurus_pgd_opts* o, c
     return true;
 bad:
     isurus_pgd_set_err(err, "invalid pool option (known: max wait_ms connect_ms timeout_ms max_result_bytes "
-                            "allow_md5 allow_cleartext allow_no_auth tls=off|verify-full)");
+                            "allow_md5 allow_cleartext allow_no_auth prepare tls=off|verify-full)");
     return false;
 }
 

@@ -615,7 +615,11 @@ fn the_checker_guards_httpd_serve() {
     let out = check("named", named);
     assert!(out.contains("E204") && out.contains("IO"), "{out}");
 
-    let out = check("vec", &program("Net.Listen", "let v: vec[i64] = vec[i64]()", "fn(req: Request) -> Response { return text_response(200, i64_to_str(v.len())) }"));
+    // A vec may be shared (see shared_captures_are_copied_on_write), an iterator may not.
+    let shared = "fn(req: Request) -> Response { return text_response(200, i64_to_str(v.len())) }";
+    let out = check("vec", &program("Net.Listen", "let v: vec[i64] = vec[i64]()", shared));
+    assert!(!out.contains("E2"), "{out}");
+    let out = check("iter", &program("Net.Listen", "let v = [1, 2].iter()", "fn(req: Request) -> Response { return text_response(200, i64_to_str(v.collect().len())) }"));
     assert!(out.contains("E215") && out.contains("'v'"), "{out}");
     let out = check("mut", &program("Net.Listen", "let mut n = 0", "fn(req: Request) -> Response { n = n + 1\n return text_response(200, \"\") }"));
     assert!(out.contains("E256") || out.contains("E203"), "{out}");
@@ -702,4 +706,80 @@ fn main() uses [IO, Clock, Net.Listen] {
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(stdout, "true\ntrue\nfalse\n0\n0\n0\n");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Every worker writes to its own copy of a captured vec and map.
+#[test]
+fn shared_captures_are_copied_on_write() {
+    let dir = std::env::temp_dir().join(format!("isurus_http_shared_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("p.isr");
+    std::fs::write(
+        &file,
+        r#"mod shared
+import http_server
+struct Cfg { names: vec[str], extra: map[str, vec[i64]] }
+fn main() uses [IO, Net.Listen] {
+    let v = [3, 1, 2]
+    let mut m = map[str, vec[i64]]()
+    m.set("a", [1, 2])
+    let cfg = Cfg { names: [f"x{1}", "y"], extra: m }
+    match httpd_listen("127.0.0.1", 0) {
+        Ok(s) => {
+            print_i64(httpd_port(s))
+            let mut c = server_config()
+            c.workers = 8
+            let r = httpd_serve(s, c, fn(req: Request) -> Response uses [Net.Listen] {
+                if str_eq(trust(req.path), "/stop") { httpd_stop(s) }
+                let mut w = v
+                w.push(9)
+                w.sort()
+                w[0] = 100
+                let mut names = cfg.names
+                names.push(trust(req.path))
+                names[0] = str_concat(names[0], "!")
+                let mut e = cfg.extra
+                let mut inner = e.get("a").unwrap_or([])
+                inner.push(7)
+                e.set("a", inner)
+                e.set("b", w)
+                let total = w[0] + w.len() + v[0] + v.len() + e.get("a").unwrap_or([]).len() + cfg.extra.get("a").unwrap_or([]).len()
+                let j = str_join(names, ",")
+                return text_response(200, f"{total} {j}")
+            })
+            match r { Ok(n) => print_i64(n), Err(x) => print(x) }
+            print(f"{v.len()} {cfg.names[0]} {cfg.names.len()}")
+        }
+        Err(e) => print(e),
+    }
+}
+"#,
+    )
+    .unwrap();
+    let exe = dir.join(if cfg!(windows) { "p.exe" } else { "p" });
+    let built = Command::new(env!("CARGO_BIN_EXE_isurus")).arg("build").arg(&file).arg("-o").arg(&exe).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let mut child = Command::new(&exe).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let port: u16 = lines.next().unwrap().unwrap().trim().parse().unwrap();
+    let ask = move |path: &str, n: usize| {
+        let mut out = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut input = BufReader::new(out.try_clone().unwrap());
+        for _ in 0..n {
+            write!(out, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            let reply = read_reply(&mut input, false).unwrap();
+            if path == "/p" {
+                assert_eq!(reply.body, "115 x1!,y,/p");
+            }
+        }
+    };
+    let clients: Vec<_> = (0..8).map(|_| std::thread::spawn(move || ask("/p", 100))).collect();
+    for c in clients {
+        c.join().unwrap();
+    }
+    ask("/stop", 1);
+    let rest: Vec<String> = lines.map(|l| l.unwrap().trim().to_string()).collect();
+    assert!(child.wait().unwrap().success(), "{rest:?}");
+    assert_eq!(rest, ["801", "3 x1 2"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }

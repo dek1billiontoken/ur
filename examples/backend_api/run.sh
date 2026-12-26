@@ -7,7 +7,7 @@
 #
 # Settings (environment): PGBIN, SKIP_LOAD=1, LOAD_CONNS (32), LOAD_WARMUP (3),
 # LOAD_SECONDS (10, warm-up plus this at most 20), DB_POOL_SIZE (16),
-# KDF_ROUNDS (600000), KEEP_LOGS=DIR.
+# ARGON2_MEMORY_KIB (19456), ARGON2_PASSES (2), KEEP_LOGS=DIR.
 # Run it as a normal user, or as root: Postgres then runs as `postgres` or `nobody`.
 set -euo pipefail
 
@@ -115,7 +115,7 @@ export PGUSER=notes PGDATABASE=notes
 "$PGBIN/psql" -X -q -w -v ON_ERROR_STOP=1 -f "$HERE/schema.sql"
 "$PGBIN/psql" -X -At -w -c 'SHOW server_version'
 
-export DB_POOL_SIZE=${DB_POOL_SIZE:-16} KDF_ROUNDS=${KDF_ROUNDS:-600000}
+export DB_POOL_SIZE=${DB_POOL_SIZE:-16} ARGON2_MEMORY_KIB=${ARGON2_MEMORY_KIB:-19456} ARGON2_PASSES=${ARGON2_PASSES:-2}
 
 start_server() { # $1 = token lifetime
     PORT=$(free_port)

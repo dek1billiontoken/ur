@@ -115,7 +115,7 @@ def expect(r, status, code=None, what=""):
         if code:
             check(err["code"] == code, "%s: want code %s, got %s" % (what, code, err["code"]))
         low = r.raw.lower()
-        for leak in (b"sqlstate", b"syntax error", b"select ", b"insert into", b"pq:", b"isurus-kdf"):
+        for leak in (b"sqlstate", b"syntax error", b"select ", b"insert into", b"pq:", b"argon2id"):
             check(leak not in low, "%s: error leaks internals: %r" % (what, r.raw))
     return j
 
@@ -433,11 +433,16 @@ def bad_json():
     c = user()
     bad = [b"", b"{", b"}", b"{\"title\":\"a\"", b"{title:\"a\"}", b"{'title':'a'}", b"{\"title\":\"a\",}",
            b"{\"title\":\"a\"} x", b"not json", b"{\"title\":\"\x01\"}", b"{\"title\":\"\\q\"}",
-           b"{\"title\":\"\xff\xfe\"}", b"{\"title\":\"a\x00b\"}", b"{\"title\":\"a\"}\x00",
+           b"{\"title\":\"\xff\xfe\"}",
            b"[" * 5000, b"{\"a\":" * 3000]
     for raw in bad:
         for path in ("/notes", "/signup", "/login"):
             expect(c.req("POST", path, raw=raw), 400, "invalid_json", "%s %r" % (path, raw[:40]))
+    # The HTTP layer may refuse a zero byte itself, so only the status is fixed.
+    for raw in (b"{\"title\":\"a\x00b\"}", b"{\"title\":\"a\"}\x00"):
+        for path in ("/notes", "/signup", "/login"):
+            got = c.req("POST", path, raw=raw).status
+            check(got == 400, "%s with a zero byte: want 400, got %d" % (path, got))
     for raw in (b"[]", b"1", b"\"s\"", b"null", b"true"):
         expect(c.req("POST", "/notes", raw=raw), 400, "invalid_input", "non-object %r" % raw)
     r = c.req("POST", "/notes", raw=b"{\"title\":\"\\ud800\"}")
@@ -619,17 +624,18 @@ def nothing_secret_in_database():
     want = hashlib.blake2b(tok.encode(), digest_size=32).hexdigest()
     check(q("SELECT count(*) FROM tokens WHERE token_hash = '%s'" % want).strip() == "1", "token hash missing")
     stored = q("SELECT password_hash FROM users WHERE username = '%s'" % name).strip().split("$")
-    check(len(stored) == 4 and stored[0] == "isurus-kdf", "password hash format")
-    rounds, salt = int(stored[1]), bytes.fromhex(stored[2])
-    check(len(salt) == 16 and rounds >= 1, "salt or rounds")
-    salts = q("SELECT split_part(password_hash, '$', 3) FROM users").split()
+    check(len(stored) == 5 and stored[0] == "argon2id", "password hash format")
+    check(int(stored[1]) >= 8 and int(stored[2]) >= 1, "password hash cost")
+    check(len(bytes.fromhex(stored[3])) == 16 and len(bytes.fromhex(stored[4])) == 32, "salt or hash length")
+    salts = q("SELECT split_part(password_hash, '$', 4) FROM users").split()
     check(len(salts) == len(set(salts)), "salts repeat")
-    if rounds <= 2_000_000:
-        r32 = rounds.to_bytes(4, "little")
-        state = hashlib.blake2b(pw.encode(), key=salt + r32, digest_size=32).digest()
-        for r in range(rounds):
-            state = hashlib.blake2b(state + salt + r.to_bytes(4, "little"), digest_size=32).digest()
-        check(state.hex() == stored[3], "password hash is not crypto_kdf")
+    # A hash made by the reference implementation, with another cost than the server's.
+    known = "argon2id$1024$1$30313233343536373839616263646566$" \
+        "f9c4371e74b5e496ce881451b989e7302cef5ccbb53825147d15fc3c3260da10"
+    other = "ref_" + secrets.token_hex(6)
+    q("INSERT INTO users (username, password_hash) VALUES ('%s', '%s')" % (other, known))
+    login(other, "conformance pw")
+    expect(Client().req("POST", "/login", {"username": other, "password": "conformance pW"}), 401, "invalid_credentials")
 
 
 def main():

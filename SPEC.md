@@ -135,7 +135,8 @@ Existing integer literals in the `i64` range still default to `i64` without an u
 - **High-Level C99 Crypto & Honey Encryption** (not independently audited):
   - `crypto_blake2b(data: str) -> bytes[32]` (RFC 7693 BLAKE2b-256) and `crypto_blake2b_keyed(key: secret[bytes[32]], data: str) -> bytes[32]`
   - `crypto_bytes_to_hex(b: bytes[32]) -> str`
-  - `crypto_kdf(password: secret[str], salt: bytes[16], rounds: u32) -> secret[bytes[32]]`
+  - `crypto_argon2id(password: secret[str], salt: bytes[16], memory_kib: u32, passes: u32) -> secret[bytes[32]]` (RFC 9106 Argon2id, one lane, through vendored Monocypher): use this for passwords. `memory_kib` is 8 to 4194303 and `passes` at least 1; any other value stops the program with exit code `101`. 19456 KiB and 2 passes are a common minimum for sign-in
+  - `crypto_kdf(password: secret[str], salt: bytes[16], rounds: u32) -> secret[bytes[32]]` (iterated BLAKE2b, not memory-hard: not for passwords)
   - `crypto_aead_encrypt(key: secret[bytes[32]], nonce: bytes[24], plaintext: str) -> str` and `crypto_aead_decrypt(key: secret[bytes[32]], nonce: bytes[24], ciphertext_hex: str) -> res[str, str]` (RFC 8439 + HChaCha20 XChaCha20-Poly1305 with constant-time tag verification)
   - `honey_encrypt(key: secret[bytes[32]], nonce: bytes[24], plaintext: str) -> str` and `honey_decrypt(key: secret[bytes[32]], nonce: bytes[24], ciphertext_hex: str, decoy_prefix: str) -> str` (returns plausible deterministic decoy on wrong key instead of a decryption oracle)
 

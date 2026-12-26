@@ -88,6 +88,7 @@ pub fn emit_with_hook_options(
         emits_mldsa: false,
         emits_hybrid_sig: false,
         emits_ed25519: false,
+        emits_argon2: false,
         emits_live_net: false,
         emits_async_runtime: false,
         emits_pqc_bridge_mldsa: false,
@@ -486,6 +487,9 @@ fn filter_runtime_header(rt: &str, body: &str, hook: &str) -> String {
     if !body.contains("isurus_rc_reuses") && !hook.contains("isurus_rc_reuses") {
         out.push_str("#define ISURUS_NO_REUSE_COUNT 1\n");
     }
+    if !body.contains("isurus_rc_live()") && !hook.contains("isurus_rc_live()") {
+        out.push_str("#define ISURUS_NO_LIVE_COUNT 1\n");
+    }
     for &sec in ALL_SECS {
         if needed.contains(sec) {
             out.push_str(&format!("#define ISURUS_RT_NEED_{sec} 1\n"));
@@ -620,6 +624,7 @@ struct CGen<'a> {
     emits_mldsa: bool,
     emits_hybrid_sig: bool,
     emits_ed25519: bool,
+    emits_argon2: bool,
     emits_live_net: bool,
     emits_async_runtime: bool,
     emits_pqc_bridge_mldsa: bool,
@@ -4602,7 +4607,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                              if (!data) return;\n\
                              IsurusDynBox_{tm}* box = (IsurusDynBox_{tm}*)data;\n\
                              if (isurus_rc_add(&box->rc, -1) == 0) {{\n\
-                         {drop_inner}        (void)isurus_rc_add(&isurus_rc_live_allocs, -1);\n\
+                         {drop_inner}        ISURUS_COUNT_LIVE(-1);\n\
                                  free(box);\n\
                              }}\n\
                          }}\n"
@@ -4642,7 +4647,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                              if (!box) isurus_oom();\n\
                              box->rc = 1;\n\
                              box->value = val;\n\
-                             (void)isurus_rc_add(&isurus_rc_live_allocs, 1);\n\
+                             ISURUS_COUNT_LIVE(1);\n\
                              IsurusDyn_{tr_name} d;\n\
                              d.data = (void*)box;\n\
                              d.vtable = &IsurusVTable_{tr_name}_{tm};\n\
@@ -4802,11 +4807,15 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
         if self.emits_xwing
             || self.emits_hybrid_sig
             || self.emits_ed25519
+            || self.emits_argon2
             || self.emits_pqc_bridge_xwing
         {
             pqc_sources.push_str(&include_str!("../runtime/vendor/monocypher.c").replacen(
                 "#include \"monocypher.h\"", include_str!("../runtime/vendor/monocypher.h"), 1,
             ));
+        }
+        if self.emits_argon2 {
+            pqc_sources.push_str(include_str!("../runtime/isurus_argon2.h"));
         }
         if self.emits_hybrid_sig || self.emits_ed25519 {
             pqc_sources.push_str(include_str!("../runtime/isurus_ed25519.h"));
@@ -5975,6 +5984,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         .push_str(&format!("{}    int64_t {} = {};\n", pad, stmp, start_c));
                     self.out
                         .push_str(&format!("{}    int64_t {} = {};\n", pad, etmp, end_c));
+                    // Before the body, which may return.
+                    self.end_temp_drops(indent + 1);
                     if *inclusive {
                         let dtmp = self.fresh_tmp("rdone");
                         self.out
@@ -6009,7 +6020,6 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         self.out.push_str(&format!("{}    }}\n", pad));
                     }
                     self.out.push_str(&format!("{}}}\n", pad));
-                    self.end_temp_drops(indent);
                 } else {
                     let mut prelude = String::new();
                     self.begin_temp_drops();
@@ -6031,6 +6041,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 "{}    {} {} = {};\n",
                                 pad, bytes_c, btmp, iter_c
                             ));
+                            self.end_temp_drops(indent + 1);
                             self.out.push_str(&format!(
                                 "{}    for (int64_t {} = 0; {} < {}; {}++) {{\n",
                                 pad, idx_tmp, idx_tmp, n, idx_tmp
@@ -6049,7 +6060,6 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             self.loop_rc_depths.pop();
                             self.out.push_str(&format!("{}    }}\n", pad));
                             self.out.push_str(&format!("{}}}\n", pad));
-                            self.end_temp_drops(indent);
                         }
                         Type::Map(k, v) => {
                             let map_c = self.c_type(&iter_ty);
@@ -6067,6 +6077,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 "{}    {} {} = {};\n",
                                 pad, map_c, mtmp, iter_c
                             ));
+                            self.end_temp_drops(indent + 1);
                             self.out.push_str(&format!(
                                 "{}    for (int64_t {} = 0; {} < {}->len; {}++) {{\n",
                                 pad, idx_tmp, idx_tmp, mtmp, idx_tmp
@@ -6112,7 +6123,6 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             self.out.push_str(&format!("{}    }}\n", pad));
                             self.emit_dec_top_scope(indent + 1);
                             self.out.push_str(&format!("{}}}\n", pad));
-                            self.end_temp_drops(indent);
                         }
                         _ => {
                             let elem_ty = self
@@ -6137,6 +6147,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 "{}    {} {} = {};\n",
                                 pad, vec_c, vtmp, iter_c
                             ));
+                            if iter_managed {
+                                self.end_temp_drops(indent + 1);
+                            }
                             self.out.push_str(&format!(
                                 "{}    for (int64_t {} = 0; {} < {}_len({}); {}++) {{\n",
                                 pad, idx_tmp, idx_tmp, vec_c, vtmp, idx_tmp
@@ -6171,7 +6184,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             self.out.push_str(&format!("{}    }}\n", pad));
                             self.emit_dec_top_scope(indent + 1);
                             self.out.push_str(&format!("{}}}\n", pad));
-                            self.end_temp_drops(indent);
+                            if !iter_managed {
+                                self.end_temp_drops(indent);
+                            }
                         }
                     }
                 }
@@ -6209,6 +6224,15 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     "{}    {} {} = {};\n",
                     pad, scrut_ct, stmp, scrut_c
                 ));
+                // The matched value is held by now, so the temporaries that made it go
+                // before the arms, which may return. A pointer may still point into one.
+                let points = matches!(
+                    scrut_ty,
+                    Type::Ptr | Type::PtrT(_) | Type::MutPtrT(_) | Type::CStr | Type::Iter(_)
+                );
+                if !points {
+                    self.end_temp_drops(indent + 1);
+                }
                 self.rc_scopes.push(scrut_scope);
                 self.zeroize_scopes.push(Vec::new());
                 if pqc::contains_secret(&scrut_ty) {
@@ -6301,7 +6325,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 }
                 self.emit_dec_top_scope(indent + 1);
                 self.out.push_str(&format!("{}}}\n", pad));
-                self.end_temp_drops(indent);
+                if points {
+                    self.end_temp_drops(indent);
+                }
             }
             Stmt::Scope { body, .. } => {
                 let sname = self.fresh_tmp("scope");
@@ -7529,6 +7555,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         | "crypto_aead_encrypt"
                         | "crypto_aead_decrypt"
                         | "crypto_kdf"
+                        | "crypto_argon2id"
                         | "honey_encrypt"
                         | "honey_decrypt"
                         | "ai_infer"
@@ -7817,6 +7844,16 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     return format!(
                         "({raw_tmp} ? isurus_res_str_str_ok({raw_tmp}) : isurus_res_str_str_err(\"authentication failed\"))"
                     );
+                }
+                if is_intrinsic && callee == "crypto_argon2id" {
+                    self.emits_argon2 = true;
+                    let pad = "    ".repeat(indent);
+                    let tmp = self.fresh_tmp("argon2");
+                    prelude.push_str(&format!(
+                        "{pad}isurus_secret_bytes_32 {tmp}; isurus_argon2id_raw({tmp}.value.data, ({}).value, ({}).data, {}, {});\n",
+                        ac[0], ac[1], ac[2], ac[3]
+                    ));
+                    return tmp;
                 }
                 if is_intrinsic && callee == "crypto_kdf" {
                     let pad = "    ".repeat(indent);
@@ -10012,7 +10049,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     let pad = "    ".repeat(indent);
                     let env_tmp = self.fresh_tmp("cenv");
                     prelude.push_str(&format!(
-                        "{pad}{env_struct_name}* {env_tmp} = ({env_struct_name}*)malloc(sizeof({env_struct_name}));\n                         {pad}if (!{env_tmp}) isurus_oom();\n                         {pad}{env_tmp}->hdr.rc = 1;\n                         {pad}{env_tmp}->hdr.drop = {env_drop_name};\n                         {pad}(void)isurus_rc_add(&isurus_rc_live_allocs, 1);\n"
+                        "{pad}{env_struct_name}* {env_tmp} = ({env_struct_name}*)malloc(sizeof({env_struct_name}));\n                         {pad}if (!{env_tmp}) isurus_oom();\n                         {pad}{env_tmp}->hdr.rc = 1;\n                         {pad}{env_tmp}->hdr.drop = {env_drop_name};\n                         {pad}ISURUS_COUNT_LIVE(1);\n"
                     ));
                     for cap in &captures {
                         if self.is_managed_ty(&cap.ty) {

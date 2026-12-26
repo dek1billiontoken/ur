@@ -123,6 +123,7 @@ print_i64(await t)     // 6
 | `str_replace`, `path_join`, `stdin_read_line` | แทนที่สตริง, รวม path ข้าม OS, อ่าน stdin ทีละบรรทัด | pure / `IO` |
 | `csprng_u64`, `csprng_bytes` | สุ่มเลขความมั่นคงสูงจาก OS CSPRNG | `Crypto.Rng` |
 | `crypto_blake2b`, `crypto_blake2b_keyed`, `crypto_aead_encrypt`, `crypto_aead_decrypt`, `crypto_kdf` | เข้ารหัสมาตรฐาน C99 (RFC 7693 BLAKE2b, XChaCha20-Poly1305 AEAD, KDF) | pure (`secret[bytes[32]]`) |
+| `crypto_argon2id(password, salt, memory_kib, passes)` | Argon2id (RFC 9106) สำหรับรหัสผ่าน ค่าขั้นต่ำที่นิยมใช้คือ `memory_kib` 19456 และ `passes` 2 | บริสุทธิ์ (`secret[bytes[32]]`) |
 | `honey_encrypt`, `honey_decrypt`, `deception_alert`, `deception_pow_verify` | Honey Encryption, สัญญาณเหยื่อล่อ, และตรวจ PoW ถ่วงเวลา | pure / `Deception.Alert` / `Deception.Tarpit` |
 | `ai_infer`, `ai_infer_retry` | เรียกโมเดล AI คืนค่า `res[untrusted[str], str]` พร้อม retry/fallback อัตโนมัติ | `AI.Infer` |
 | `ai_embed`, `ml_dot`, `ml_cosine_sim` | สร้าง embedding และคำนวณ ML cosine similarity | `AI.Embed` / pure |
@@ -170,6 +171,7 @@ struct PgRows  { columns: vec[str], rows: vec[PgRow], affected: i64 }
 | `allow_md5` | `0` | ยอมตอบคำขอแบบ MD5 |
 | `allow_cleartext` | `0` | ส่งรหัสผ่านแบบข้อความธรรมดา เฉพาะผ่าน TLS หรือไป loopback |
 | `allow_no_auth` | `0` | ยอมรับเซิร์ฟเวอร์ที่ไม่ถามรหัสผ่านที่ให้ไว้ |
+| `prepare` | `1` | แต่ละ connection เก็บ statement ล่าสุด 64 รายการไว้แบบ prepared เซิร์ฟเวอร์จึงวางแผนครั้งเดียว ตั้งเป็น `0` เมื่ออยู่หลัง proxy ที่ให้หลาย client ใช้ connection เดียวกันสลับกันทีละ transaction |
 
 **การยืนยันตัวตน** ใช้ SCRAM-SHA-256 และเซิร์ฟเวอร์ต้องพิสูจน์ว่ารู้รหัสผ่านด้วย ยังไม่มี channel binding (`SCRAM-SHA-256-PLUS`) และไม่มี SASLprep รหัสผ่านที่ไม่ใช่ ASCII อาจถูกปฏิเสธ
 

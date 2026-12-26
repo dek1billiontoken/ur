@@ -182,6 +182,7 @@ Every invariant must have type `bool` (`E202_TYPE_MISMATCH`) and must not depend
 | `str_replace`, `path_join`, `stdin_read_line` | string replace, cross-OS path join, stdin line read | pure / `IO` |
 | `csprng_u64`, `csprng_bytes` | OS CSPRNG random `u64` / `bytes[N]` | `Crypto.Rng` |
 | `crypto_blake2b`, `crypto_blake2b_keyed`, `crypto_aead_encrypt`, `crypto_aead_decrypt`, `crypto_kdf` | RFC 7693 BLAKE2b-256, XChaCha20-Poly1305 AEAD, iterated KDF | pure (`secret[bytes[32]]`) |
+| `crypto_argon2id(password, salt, memory_kib, passes)` | Argon2id (RFC 9106) for passwords; `memory_kib` 19456 and `passes` 2 are a common minimum | pure (`secret[bytes[32]]`) |
 | `honey_encrypt`, `honey_decrypt`, `deception_alert`, `deception_pow_verify` | Honey Encryption, canary alerts, adaptive PoW verification | pure / `Deception.Alert` / `Deception.Tarpit` |
 | `ai_infer`, `ai_infer_retry` | AI inference returning `res[untrusted[str], str]` with retry/fallback | `AI.Infer` |
 | `ai_embed`, `ml_dot`, `ml_cosine_sim` | Normalized embeddings and native ML vector similarity | `AI.Embed` / pure |
@@ -229,6 +230,7 @@ struct PgRows  { columns: vec[str], rows: vec[PgRow], affected: i64 }
 | `allow_md5` | `0` | Answer an MD5 request |
 | `allow_cleartext` | `0` | Send a cleartext password, only over TLS or to loopback |
 | `allow_no_auth` | `0` | Accept a server that does not ask for the password you gave |
+| `prepare` | `1` | Each connection keeps its last 64 statements prepared, so the server plans them once. Set `0` behind a proxy that shares one connection between clients per transaction |
 
 **Sign-in.** SCRAM-SHA-256 is used and the server must prove it knows the password. There is no channel binding (`SCRAM-SHA-256-PLUS`) and no SASLprep, so a non-ASCII password may be refused.
 
