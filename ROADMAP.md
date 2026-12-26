@@ -22,7 +22,7 @@ Legend: `[x]` shipped · `[~]` partially shipped · `[ ]` planned
   `E211_CIRCULAR_IMPORT`, `E212_IMPORT_NOT_FOUND`).
 - [x] Perceus RC for `vec[T]` / `map[K, V]` with unique in-place reuse and COW.
 - [x] Structured concurrency: `scope { spawn fn(...) }`, non-`Send` argument
-  check `E215_NON_SEND_SPAWN_ARG`.
+  check `E215_NON_SEND_SPAWN_ARG`. `vec` and `map` may cross threads.
 - [x] Generics (monomorphized generic functions), `f64` + math stdlib.
 - [x] Project manifest `isurus.toml`, runtime policies `allow_hosts`, `allow_paths`,
   `allow_cmds`, `allow_env`, and `isurus.lock` dependency capability budgets

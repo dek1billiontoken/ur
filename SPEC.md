@@ -71,7 +71,11 @@ isurus run [--allow <caps>] [--deny <caps>] <file.isr>
 - **User-Defined Generic Functions (`fn id[T](x: T) -> T`)**:
   - Zero-cost compile-time monomorphization (`src/mono.rs`) inferring type arguments at call sites and emitting specialized C99 functions with full type & capability checking
 - **Compile-Time Data-Race Safety (`E215_NON_SEND_SPAWN_ARG`)**:
-  - Static `Send` check on `spawn` arguments rejects non-atomic Perceus RC handles (`vec[T]`, `map[K, V]`, or structs/enums containing them) from crossing native thread boundaries
+  - Numbers, `bool`, `str`, `bytes`, `vec`, `map`, `chan`, tensors, and `opt`, `res`, structs, enums and closures holding only these may cross threads: as `spawn` arguments in both forms, through channels, as task results and as closure captures. Values keep value semantics, so neither side sees the other's later writes. Nothing is copied at the boundary; reference counts are atomic once a second thread exists, and a write copies a buffer that is still shared
+  - Rejected: iterators, `dyn` values, raw pointers, a `linear` value inside a `vec` or `map`, and a `Task` whose result holds a `vec` or `map`
+  - `secret`, `untrusted` and `canary` follow the type they wrap
+  - A closure's `fn` type does not say what it captured. A `fn` argument is rejected when any closure in the module with the same parameter and return types captures a rejected value
+  - `spawn f()`, where `f` is a local closure, is not supported. Pass the closure to a function: `spawn run(f)`
 - **Production Networking (`https://` TLS & Multi-Request Server)**:
   - `http_get` / `http_post` support `https://` TLS via zero-shell `fork`/`execvp` (`curl`), strictly gated by `allow_hosts`
   - `http_serve_n(port: i64, max_reqs: i64, body: str) -> res[i64, str]` (`Net.Listen`) serves `max_reqs` sequential HTTP/1.1 requests with `SO_REUSEADDR`
@@ -103,13 +107,16 @@ Existing integer literals in the `i64` range still default to `i64` without an u
 - **Bitwise operations**: `&`, `|`, `^`, and unary `~` work on `i64`, `u8`, `u32`, and `u64`; the binary operands must match. `<<`, `>>`, `rotl(value, count)`, and `rotr(value, count)` accept an integer count and return the value's type. Left shifts discard high bits; unsigned right shifts fill with zero, while signed right shifts extend the sign bit. Rotations preserve all bits. A literal count outside `0..width-1` is rejected; an out-of-range runtime count traps with exit `102`.
   - From higher to lower precedence: unary, multiplicative, additive, shift, relational, equality, `&`, `^`, `|`, `&&`, `||`.
 - **Fixed-size bytes**: `bytes[N]`, where `N` is a decimal integer literal from `1` to `1048576`, stores `N` bytes inline and copies by value. `bytes_zero()` needs an expected `bytes[N]` type and initializes every byte to zero. `.len()` returns `i64`; `.get(i)` and `[i]` return `u8`; `.set(i, value)` requires a mutable variable and a `u8` value. Indices are zero-based `i64` values, with bounds failures exiting `102`. `==` and `!=` compare contents of arrays of the same length.
-- **Recursive types**: a `struct` or `enum` may refer to itself, directly or mutually, when every such cycle passes through a `vec[...]` or a `map[K, ...]` value, for example `struct Node { val: i64, kids: vec[Node] }` or `enum Json { Null, Arr(vec[Json]), Obj(map[str, Json]) }`. `opt`, `res`, fields and enum payloads may appear on the cycle but do not break it. Cycles through `chan`, `Task`, a function type or a map key are rejected (`E228_CYCLIC_TYPE`).
+- **Recursive types**: a `struct` or `enum` may refer to itself, directly or mutually, as long as it has a finite value: a struct needs every field, an enum at least one variant and `res` one side, while `opt`, `vec` and `map` can be empty. For example `struct Tree { v: i64, left: opt[Tree], right: opt[Tree] }`, `struct Node { val: i64, kids: vec[Node] }` or `enum Expr { Num(i64), Neg(Expr) }`. `struct A { a: A }` and `enum E { X(E) }` have no finite value and are rejected (`E228_CYCLIC_TYPE`), as are cycles through `chan`, `Task`, a function type or a map key.
+  - Where a cycle does not pass through `vec` or `map`, the compiler stores the `opt`, `res` or enum payload on it in a reference-counted heap cell that is never written after it is built. This is not visible in the language: assigning `t.left = Some(x)` replaces the cell.
+  - Such types are heap types, so `#[no_heap]` rejects them. They are `Send` when everything they hold is.
   - Values keep value semantics: storing a value inside itself stores a copy, so reference counts never form a cycle.
   - `push`, `pop`, `set` and `remove` on a recursive value require a `let mut` variable that owns it (`E203_IMMUTABLE_ASSIGN` otherwise).
   - Releasing a value uses a work list, not recursion, so depth is limited only by memory.
   - `==` and `debug` stop past 1000 nested values; `to_json` and `from_json` stop past 64 nested objects and arrays. `==`, `debug` and `to_json` exit with `108` and `ISURUS DEPTH FAILURE`; `from_json` returns `Err`.
   - Only the C99 backend supports them. `isurus prove` reports `UNSUPPORTED` for functions that take them.
 - **Runtime exit codes**: `101` contract, `102` bounds, `103` OOM, `104` concurrency, `105` assertion, `106` arithmetic, `108` value too deep.
+- **Task handles**: `let t = spawn f(x)` gives a `Task[T]`. The first `await` of a task gets its result. A later or concurrent `await` of the same task, through any copy of the handle, prints `ISURUS CONCURRENCY FAILURE: task was already awaited` and exits `104`. This is checked at run time, so one `await` in each branch of an `if` is valid. `async_timeout_task` and `async_race_2` use up the tasks passed to them, also when the timeout expires. A task that cannot be queued runs on the thread that spawned it. A task that is never awaited keeps its result until the program ends.
 
 ## v1.5 Secrets and Memory Hygiene
 
@@ -128,7 +135,8 @@ Existing integer literals in the `i64` range still default to `i64` without an u
 - **High-Level C99 Crypto & Honey Encryption** (not independently audited):
   - `crypto_blake2b(data: str) -> bytes[32]` (RFC 7693 BLAKE2b-256) and `crypto_blake2b_keyed(key: secret[bytes[32]], data: str) -> bytes[32]`
   - `crypto_bytes_to_hex(b: bytes[32]) -> str`
-  - `crypto_kdf(password: secret[str], salt: bytes[16], rounds: u32) -> secret[bytes[32]]`
+  - `crypto_argon2id(password: secret[str], salt: bytes[16], memory_kib: u32, passes: u32) -> secret[bytes[32]]` (RFC 9106 Argon2id, one lane, through vendored Monocypher): use this for passwords. `memory_kib` is 8 to 4194303 and `passes` at least 1; any other value stops the program with exit code `101`. 19456 KiB and 2 passes are a common minimum for sign-in
+  - `crypto_kdf(password: secret[str], salt: bytes[16], rounds: u32) -> secret[bytes[32]]` (iterated BLAKE2b, not memory-hard: not for passwords)
   - `crypto_aead_encrypt(key: secret[bytes[32]], nonce: bytes[24], plaintext: str) -> str` and `crypto_aead_decrypt(key: secret[bytes[32]], nonce: bytes[24], ciphertext_hex: str) -> res[str, str]` (RFC 8439 + HChaCha20 XChaCha20-Poly1305 with constant-time tag verification)
   - `honey_encrypt(key: secret[bytes[32]], nonce: bytes[24], plaintext: str) -> str` and `honey_decrypt(key: secret[bytes[32]], nonce: bytes[24], ciphertext_hex: str, decoy_prefix: str) -> str` (returns plausible deterministic decoy on wrong key instead of a decryption oracle)
 
@@ -238,9 +246,9 @@ Existing integer literals in the `i64` range still default to `i64` without an u
 ## v2.6 Practical Standard Library: Strict JSON, CLI Flags & UTC Time
 
 - **Pure JSON (RFC 8259) Access & Encoding** (no capability):
-  - `json_is_valid(json: str) -> bool` strictly validates a complete JSON document (objects, arrays, strings, numbers, `true`/`false`/`null`; rejects trailing data, leading zeros, trailing commas, raw control characters; nesting depth limit 64).
+  - `json_is_valid(json: str) -> bool` strictly validates a complete JSON document (objects, arrays, strings, numbers, `true`/`false`/`null`; rejects trailing data, leading zeros, trailing commas, raw control characters, invalid UTF-8; nesting depth limit 64).
   - `json_has_key(json: str, key: str) -> bool` checks top-level object membership.
-  - `json_get_str(json: str, key: str) -> opt[str]` returns a top-level string member fully decoded (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX` with UTF-16 surrogate pairs; unpaired surrogates map to U+FFFD).
+  - `json_get_str(json: str, key: str) -> opt[str]` returns a top-level string member fully decoded (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX` with UTF-16 surrogate pairs; unpaired surrogates map to U+FFFD). A value with an escaped U+0000 gives `None`, because `str` cannot hold it.
   - `json_get_i64(json: str, key: str) -> opt[i64]` returns a top-level integer token only (rejects fractions/exponents, leading zeros, and out-of-range values; supports full `i64` range).
   - `json_get_bool(json: str, key: str) -> opt[bool]` returns a top-level boolean member.
   - `json_array_len(json: str) -> opt[i64]` and `json_array_at(json: str, idx: i64) -> opt[str]` inspect a root JSON array; `json_array_at` returns the raw JSON text of element `idx` (`None` for negative/out-of-range indices).
@@ -322,7 +330,7 @@ Existing integer literals in the `i64` range still default to `i64` without an u
 
 ## `#[derive(Json)]` / `@derive(Json)`
 
-- **Syntax & Placement** (`src/parser.rs`): Attach `#[derive(Json)]` or `@derive(Json)` (optional trailing comma inside `(...)` allowed) directly to a `struct` or `enum` declaration. Applying `#[derive(...)]` or `@derive(...)` to `extern fn`, `trait`, `impl`, `fn`, or trait methods is a parse error (`#[derive(...)] is only supported on struct and enum declarations`). Only `Json` is recognized; any other derive name is rejected with `E201_UNKNOWN_SYMBOL` (`unknown derive '<name>' on struct/enum '<Name>'`; patch hint: `supported derives: Json`).
+- **Syntax & Placement** (`src/parser.rs`): Attach `#[derive(Json)]` or `@derive(Json)` (optional trailing comma inside `(...)` allowed) directly to a `struct` or `enum` declaration. Applying `#[derive(...)]` or `@derive(...)` to `extern fn`, `trait`, `impl`, `fn`, or trait methods is a parse error (`#[derive(...)] is only supported on struct and enum declarations`). Only `Json` is recognized on enums, and `Json` and `Row` (see PostgreSQL Built-ins) on structs; any other derive name is rejected with `E201_UNKNOWN_SYMBOL` (`unknown derive '<name>' on struct/enum '<Name>'`; patch hint lists the supported derives).
 - **Generated Functions** (`src/checker.rs`, `src/codegen_c.rs`): For each valid derived type `<T>`, two pure (`uses []`, no capability required) functions are synthesized and forward-declared in C so nested derived types compile in any declaration order:
   - `<T>_to_json(v: <T>) -> str`: Encodes `<T>` as JSON (object with fields in declaration order for structs; `"Variant"` for unit enum variants, `{"Variant": payload}` for single-payload enum variants).
   - `<T>_from_json(raw: str) -> res[<T>, str]`: Strictly validates and decodes JSON into `<T>`.
@@ -339,12 +347,87 @@ Existing integer literals in the `i64` range still default to `i64` without an u
   - Top-level `<T>_from_json` first validates syntax via `isurus_raw_json_is_valid(raw)` (returns `Err("invalid json")` on malformed JSON or input exceeding `ISURUS_MAX_JSON_DEPTH`).
   - Structs check for a root `'{'` (`Err("expected json object")`); enums accept a JSON string for unit variants or a single-key JSON object for payload variants (`Err("unknown enum variant")`, `Err("expected single-key object for enum")`, `Err("expected enum variant object")`, `Err("expected enum json string or object")`).
   - Recursive nested decoding tracks `depth` against `ISURUS_MAX_JSON_DEPTH` (default `64` in `runtime/isurus_rt.h`), returning `Err("json nesting depth exceeded")` when `depth >= ISURUS_MAX_JSON_DEPTH`.
-  - Missing required struct fields return `Err("missing field: <field>")`; field/payload type mismatches return `Err("invalid type for field: <field>")`. Unknown/extra JSON object fields on structs are silently ignored. On failure, already-decoded managed (RC) fields are released before returning `Err`.
+  - Missing required struct fields return `Err("missing field: <field>")`; field/payload type mismatches, and a `str` with an escaped U+0000, return `Err("invalid type for field: <field>")`. Unknown/extra JSON object fields on structs are silently ignored. On failure, already-decoded managed (RC) fields are released before returning `Err`.
 - **Rejected Targets & Types** (`src/checker.rs`):
   - `linear struct`: Rejected with `E202_TYPE_MISMATCH` (`#[derive(Json)] is not supported on linear struct '<S>'`).
   - `secret[T]` fields/variants: Forbidden and rejected with `E202_TYPE_MISMATCH` (`secret[T] cannot be auto-serialized`).
   - Other unsupported types (e.g., `res[T, E]`, `map[K, V]` where `K != str`, non-derived structs/enums): Rejected with `E202_TYPE_MISMATCH`.
   - Generic structs and generic enums: Rejected with `E202_TYPE_MISMATCH` (`#[derive(Json)] is not supported on generic struct/enum '<T>'`). `src/mono.rs` defers derived generics past monomorphization so `check_and_register_derives` enforces this check (verified in `tests/derive_json.rs`).
+
+## PostgreSQL Built-ins
+
+Full behaviour is in `docs/language.md`.
+
+| Function | Signature | Capability |
+| --- | --- | --- |
+| `pg_pool` | `(host: str, port: i64, user: str, db: str, password: secret[str], options: str) -> res[i64, str]` | `Net` |
+| `pg_pool_close` | `(pool: i64) -> bool` | `Net` |
+| `pg_acquire` | `(pool: i64) -> res[i64, str]` | `Net` |
+| `pg_release` | `(conn: i64) -> bool` | `Net` |
+| `pg_exec` | `(pool_or_conn: i64, sql: str, params: vec[PgParam]) -> res[PgRows, str]` | `Net` |
+| `pg_begin`, `pg_commit`, `pg_rollback` | `(conn: i64) -> res[bool, str]` | `Net` |
+| `pg_text` | `(str \| untrusted[str]) -> PgParam` | pure |
+| `pg_int`, `pg_float`, `pg_bool`, `pg_null` | `(i64)`, `(f64)`, `(bool)`, `()` `-> PgParam` | pure |
+
+```text
+struct PgParam { value: untrusted[str], is_null: bool }
+struct PgRow   { columns: vec[str], values: vec[opt[str]] }
+struct PgRows  { columns: vec[str], rows: vec[PgRow], affected: i64 }
+```
+
+- `net` calls require `uses [Net]`. `pg_pool` and `pg_query` also check `[policy].allow_hosts`.
+- The SQL argument of `pg_exec` rejects `untrusted[...]` (`E223_UNTRUSTED_SINK`). `pg_pool`, `pg_exec` and `pg_text` reject `secret[T]` (`E216_SECRET_LEAK`), except the `password` argument, which requires `secret[str]`.
+- These built-ins cannot be used as values. A program's own function or type with the same name wins.
+- `#[derive(Row)]` on a non-linear, non-generic struct generates `<S>_from_row(PgRow) -> res[S, str]`.
+- Sign-in is SCRAM-SHA-256 with server signature verification. MD5, cleartext and no authentication are each opt-in. Cleartext is never sent unencrypted off loopback.
+
+## Concurrent HTTP server (`httpd_serve`)
+
+An HTTP/1.1 server whose handler is written in Isurus and runs on several worker threads at once. `import http_server` gives the types and helpers. The module is built into the compiler (`packages/http_server/lib.isr`); a local `http_server.isr` or a dependency of that name replaces it.
+
+Built-ins, all `uses [Net.Listen]`:
+
+- `httpd_listen(host: str, port: i64) -> res[i64, str]` opens a listener. `host` is an IPv4 address or `"localhost"`; `""` means `127.0.0.1`. Port `0` picks a free port.
+- `httpd_port(server: i64) -> i64` returns the port, or `-1` for a handle that is not open.
+- `httpd_serve(server: i64, config: ServerConfig, handler: fn(Request) -> Response) -> res[i64, str]` serves until stopped, then returns the number of requests handled.
+- `httpd_stop(server: i64) -> bool` stops the server from any thread, including from its own handler. Called before `httpd_serve`, it makes `httpd_serve` return at once.
+
+Types:
+
+- `Request { method, path, query: untrusted[str], headers: vec[RequestHeader], body: untrusted[str] }`. `RequestHeader` holds an `untrusted[str]` name (lower-cased) and value. Passing any of them where a `str` is expected needs `trust(...)` (`E223_UNTRUSTED_SINK`).
+- `Response { status: i64, headers: vec[Header], body: str }`, `Header { name: str, value: str }`.
+- `ServerConfig`, from `server_config()`:
+
+| Field | Default | Allowed |
+| --- | --- | --- |
+| `workers` | 4 | 1..256 |
+| `max_connections` | 1024 | 1..65536 |
+| `max_header_bytes` | 16384 | 256..1048576 |
+| `max_body_bytes` | 1048576 | 0..1073741824 |
+| `header_timeout_ms` | 5000 | 1..3600000 |
+| `request_timeout_ms` | 10000 | 1..3600000 |
+| `idle_timeout_ms` | 30000 | 1..3600000 |
+| `write_timeout_ms` | 10000 | 1..3600000 |
+| `drain_timeout_ms` | 10000 | 0..3600000 |
+| `max_requests_per_connection` | 1000 | 1 or more |
+
+Helpers: `text_response`, `json_response`, `respond(status, content_type, body)`, `error_response(status, message)`, `bad_request(message)`, `with_header(resp, name, value)`, `request_header(req, name)`, `route(req, table)`, `path_param(hit, name)`, `route_error(hit)`.
+
+**The handler.** It must be a top-level function or a closure written in the call, so that what it captures can be checked. A closure that needs capabilities is written `fn(req: Request) -> Response uses [..] { .. }`. The caller of `httpd_serve` must declare every capability of the handler (`E204_MISSING_CAPABILITY`, `E221_CAPABILITY_SCOPE_EXCEEDED`), so `isurus audit` lists them. Captured values are shared by all workers: they must be `Send`, and must not be function values or linear values (`E215_NON_SEND_SPAWN_ARG`). Captured bindings are immutable. A `chan[T]` with one slot works as a lock around shared state.
+
+**Routing.** `route(req, table)` takes entries such as `"GET /users/:id"`. `RouteHit.index` is the matching entry, `-1` for no such path and `-2` for a path that does not take the method. `route_error(hit)` answers 404, or 405 with `Allow`. Paths are compared byte for byte, without percent-decoding. `HEAD` matches `GET` entries.
+
+**Connections.** One thread does all socket I/O without blocking; workers only run the handler. A slow or silent client holds a connection, never a worker. Keep-alive and pipelining are supported; pipelined requests are handled one at a time, in order. When `max_connections` is reached, the longest-idle connection is closed to make room.
+
+**Limits and refusals.** The headers must arrive within `header_timeout_ms` of the first byte, and the whole request within `request_timeout_ms`; later bytes do not extend either (408). Oversized headers or trailers, or more than 100 header lines, get 431. A body over `max_body_bytes` gets 413. The server answers 400 to a bare CR or LF, folded header lines, white space before a colon, a missing or repeated `Host` in HTTP/1.1, a repeated or non-numeric `Content-Length`, both `Content-Length` and `Transfer-Encoding`, `Transfer-Encoding` in HTTP/1.0, bad chunk framing, an absolute-form target, and a body that holds a NUL byte (`str` cannot carry one). A `Transfer-Encoding` other than `chunked` gets 501, another `Expect` than `100-continue` 417, another major or minor version 505. The connection is closed after any of these.
+
+**Replies.** A header name that is not a token, a header value with CR, LF or another control character, a `Content-Length` or `Transfer-Encoding` header set by the handler, or a status outside 200..599 turns the reply into a 500. The reason goes to stderr without the data.
+
+**Traps.** A trap in a handler (bounds, overflow, contract, `assert`) ends the whole process with its usual exit code. It is not turned into a 500. Unwinding one request would skip the reference-count releases and secret zeroing of its frames, and could leave a channel used as a lock taken for good.
+
+**Shutdown.** `httpd_stop`, SIGINT or SIGTERM (Ctrl+C or Ctrl+Break on Windows) close the listener and idle connections. Requests already arriving, queued or running are finished and answered with `Connection: close`, for up to `drain_timeout_ms`. A second signal stops waiting. If a handler is still running at the deadline, its client is cut off and `httpd_serve` returns `Err`; the thread cannot be killed, so return from `main` soon after. A handler's running time is not otherwise limited.
+
+**Not included.** TLS, HTTP/2, IPv6, streaming bodies, WebSocket upgrade. Memory for buffered bodies can reach `max_connections * max_body_bytes`. The Windows code is compiled with MinGW but has not been run.
 
 ## Diagnostic Error Code Catalog (`E2xx` Supplement)
 
@@ -359,7 +442,7 @@ Implemented `E2xx_*` diagnostic codes present in `src/` that were not yet named 
 | `E208_INVALID_TRY_OP` | `src/checker.rs` | `?` operator used on `opt[T]` or `res[T, E]` inside a function with an incompatible return type |
 | `E210_POLICY_DENIED_CAPABILITY` | `src/policy.rs` | Function declares or invokes a capability forbidden by `--allow`/`--deny` or manifest policy (short form `E210` is referenced above) |
 | `E212_IMPORT_NOT_FOUND` | `src/loader.rs`, `src/lockfile.rs` | Imported module `<mod>.isr` or declared dependency path cannot be found |
-| `E228_CYCLIC_TYPE` | `src/checker.rs` | A type refers to itself with no `vec`/`map` in between (no finite size), or through `chan`, `Task`, a function type or a map key |
+| `E228_CYCLIC_TYPE` | `src/checker.rs` | A recursive type has no finite value, or refers to itself through `chan`, `Task`, a function type or a map key |
 | `E229_MISSING_TRAIT_IMPL` | `src/checker.rs` | `impl` block omits a required method declared by the trait |
 | `E230_TRAIT_SIG_MISMATCH` | `src/checker.rs` | Trait `impl` method signature (params, return type, or `uses`) does not match the trait declaration |
 | `E231_DUPLICATE_TRAIT_IMPL` | `src/checker.rs` | Duplicate `impl` of the same trait for the same target type |
@@ -369,7 +452,7 @@ Implemented `E2xx_*` diagnostic codes present in `src/` that were not yet named 
 | `E235_POSTCONDITION_VIOLATED` | `src/checker.rs` | Return value interval statically violates the function's `post` contract |
 | `E236_CONTRADICTORY_PRE` | `src/checker.rs` | Function `pre` contract is statically contradictory (always false) |
 | `E237_CLOSURE_CAPTURE_MOVE` | `src/checker.rs` | Closure captures an already-moved `linear` variable |
-| `E238_CLOSURE_NON_SEND_CAPTURE` | `src/checker.rs` | `spawn` invokes a closure that captures a non-`Send` value (`vec`/`map`) |
+| `E238_CLOSURE_NON_SEND_CAPTURE` | `src/checker.rs` | `spawn` calls a local closure by name, and it captures a `vec`, `map` or a value that may not cross threads |
 | `E239_CLOSURE_CAP_ESCAPE` | `src/checker.rs` | Closure declares a capability that exceeds the enclosing function's `uses [...]` scope |
 | `E241_PKG_CHECKSUM_MISMATCH` | `src/lockfile.rs` | Legacy `fnv1a64` dependency `hash` mismatch during lockfile verification (SHA-256 `checksum` uses `E249_PKG_CHECKSUM_MISMATCH`) |
 | `E243_PKG_INVALID_LOCKFILE` | `src/lockfile.rs` | Malformed or incomplete `[[dependency]]` entry in `isurus.lock` |

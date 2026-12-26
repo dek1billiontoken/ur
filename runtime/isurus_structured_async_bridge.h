@@ -362,140 +362,23 @@ static inline void isurus_sa_chan_free(int64_t ch_h) {
 /* ---- Task timeout & race helpers (requires isurus_async_runtime.h) ---- */
 #ifdef ISURUS_ASYNC_RUNTIME_H
 
-typedef struct isurus_sa_reap_node {
-    isurus_task_handle_t        handle;
-    struct isurus_sa_reap_node* next;
-} isurus_sa_reap_node_t;
-
-static isurus_sa_reap_node_t* __isurus_sa_reap_head = NULL;
-#ifdef _WIN32
-static INIT_ONCE __isurus_sa_reap_once = INIT_ONCE_STATIC_INIT;
-static CRITICAL_SECTION __isurus_sa_reap_mu;
-static void __isurus_sa_reap_atexit(void);
-static BOOL CALLBACK __isurus_sa_reap_init_cb(PINIT_ONCE o, PVOID p, PVOID* ctx) {
-    (void)o; (void)p; (void)ctx;
-    InitializeCriticalSection(&__isurus_sa_reap_mu);
-    (void)atexit(__isurus_sa_reap_atexit);
-    return TRUE;
-}
-static inline void isurus_sa_reap_lock(void) {
-    (void)InitOnceExecuteOnce(&__isurus_sa_reap_once, __isurus_sa_reap_init_cb, NULL, NULL);
-    EnterCriticalSection(&__isurus_sa_reap_mu);
-}
-static inline void isurus_sa_reap_unlock(void) {
-    LeaveCriticalSection(&__isurus_sa_reap_mu);
-}
-#else
-static pthread_mutex_t __isurus_sa_reap_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_once_t __isurus_sa_reap_once = PTHREAD_ONCE_INIT;
-static void __isurus_sa_reap_atexit(void);
-static inline void __isurus_sa_reap_reg(void) {
-    (void)atexit(__isurus_sa_reap_atexit);
-}
-static inline void isurus_sa_reap_lock(void) {
-    (void)pthread_once(&__isurus_sa_reap_once, __isurus_sa_reap_reg);
-    (void)pthread_mutex_lock(&__isurus_sa_reap_mu);
-}
-static inline void isurus_sa_reap_unlock(void) {
-    (void)pthread_mutex_unlock(&__isurus_sa_reap_mu);
-}
-#endif
-
-static void __isurus_sa_reap_atexit(void) {
-    isurus_sa_reap_node_t* list;
-    isurus_sa_reap_lock();
-    list = __isurus_sa_reap_head;
-    __isurus_sa_reap_head = NULL;
-    isurus_sa_reap_unlock();
-    while (list) {
-        isurus_sa_reap_node_t* next = list->next;
-        void* raw = NULL;
-        (void)isurus_async_await(&list->handle, &raw, -1, NULL);
-        if (raw) free(raw);
-        isurus_task_handle_release(&list->handle);
-        free(list);
-        list = next;
-    }
-}
-
-static inline void isurus_sa_reap_poll(void) {
-    isurus_sa_reap_node_t* keep = NULL;
-    isurus_sa_reap_node_t* done = NULL;
-    isurus_sa_reap_node_t* cur;
-    isurus_sa_reap_lock();
-    cur = __isurus_sa_reap_head;
-    __isurus_sa_reap_head = NULL;
-    isurus_sa_reap_unlock();
-    while (cur) {
-        isurus_sa_reap_node_t* next = cur->next;
-        void* raw = NULL;
-        int rc = isurus_async_await(&cur->handle, &raw, 0, NULL);
-        if (rc == ISURUS_ASYNC_TIMEOUT) {
-            cur->next = keep;
-            keep = cur;
-        } else {
-            if (raw) free(raw);
-            isurus_task_handle_release(&cur->handle);
-            cur->next = done;
-            done = cur;
-        }
-        cur = next;
-    }
-    while (done) {
-        isurus_sa_reap_node_t* next = done->next;
-        free(done);
-        done = next;
-    }
-    if (keep) {
-        isurus_sa_reap_node_t* tail = keep;
-        while (tail->next) tail = tail->next;
-        isurus_sa_reap_lock();
-        tail->next = __isurus_sa_reap_head;
-        __isurus_sa_reap_head = keep;
-        isurus_sa_reap_unlock();
-    }
-}
-
-static inline void isurus_sa_reap_enqueue(isurus_task_handle_t task) {
-    isurus_sa_reap_node_t* node = (isurus_sa_reap_node_t*)malloc(sizeof(isurus_sa_reap_node_t));
-    if (!node) {
-        void* raw = NULL;
-        (void)isurus_async_await(&task, &raw, -1, NULL);
-        if (raw) free(raw);
-        isurus_task_handle_release(&task);
-        return;
-    }
-    node->handle = task;
-    isurus_sa_reap_lock();
-    node->next = __isurus_sa_reap_head;
-    __isurus_sa_reap_head = node;
-    isurus_sa_reap_unlock();
-}
-
+/*
+ * Both helpers consume their tasks: a later `await` of one of them stops the
+ * program, as does passing them a task that was already awaited.
+ */
 static inline int isurus_sa_timeout_task_i64(
     isurus_task_handle_t task,
     int64_t timeout_ms,
     int64_t* out_val
 ) {
     void* raw = NULL;
-    int rc;
-    isurus_sa_reap_poll();
-    rc = isurus_async_await(&task, &raw, timeout_ms, NULL);
-    if (rc == ISURUS_ASYNC_OK) {
-        if (out_val) {
-            *out_val = raw ? *(int64_t*)raw : 0;
-        }
-        if (raw) free(raw);
-        isurus_task_handle_release(&task);
-        return 1;
+    int rc = isurus_async_await_or_abandon(&task, &raw, timeout_ms, NULL, free);
+    if (rc == ISURUS_ASYNC_AWAITED) isurus_task_fail("task was already awaited");
+    if (rc == ISURUS_ASYNC_OK && out_val) {
+        *out_val = raw ? *(int64_t*)raw : 0;
     }
-    if (rc == ISURUS_ASYNC_TIMEOUT) {
-        isurus_sa_reap_enqueue(task);
-        return 0;
-    }
-    if (raw) free(raw);
-    isurus_task_handle_release(&task);
-    return 0;
+    free(raw);
+    return rc == ISURUS_ASYNC_OK;
 }
 
 static inline int64_t isurus_sa_race_2_i64(
@@ -504,23 +387,23 @@ static inline int64_t isurus_sa_race_2_i64(
 ) {
     isurus_task_handle_t handles[2];
     size_t winner = 0;
-    size_t loser = 1;
     void* raw = NULL;
     void* loser_raw = NULL;
     int64_t val = 0;
     int rc;
     handles[0] = t1;
     handles[1] = t2;
-    rc = isurus_async_select_first(handles, 2U, &winner, &raw, -1, NULL);
+    rc = isurus_async_select_first(handles, 2U, &winner, NULL, -1, NULL);
+    if (rc == ISURUS_ASYNC_AWAITED) isurus_task_fail("task was already awaited");
+    rc = isurus_async_await(&handles[winner], &raw, -1, NULL);
+    if (rc == ISURUS_ASYNC_AWAITED) isurus_task_fail("task was already awaited");
     if (rc == ISURUS_ASYNC_OK && raw) {
         val = *(int64_t*)raw;
     }
-    if (raw) free(raw);
-    isurus_task_handle_release(&handles[winner]);
-    loser = (winner == 0U) ? 1U : 0U;
-    (void)isurus_async_await(&handles[loser], &loser_raw, -1, NULL);
-    if (loser_raw) free(loser_raw);
-    isurus_task_handle_release(&handles[loser]);
+    free(raw);
+    rc = isurus_async_await(&handles[winner == 0U ? 1U : 0U], &loser_raw, -1, NULL);
+    if (rc == ISURUS_ASYNC_AWAITED) isurus_task_fail("task was already awaited");
+    free(loser_raw);
     return val;
 }
 

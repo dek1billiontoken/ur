@@ -4,6 +4,7 @@ use crate::ast::*;
 use crate::typegraph::TypeGraph;
 use crate::checker::TypeInfo;
 use crate::line_map::{LineEmitter, SourceMap};
+use crate::pg;
 use crate::pqc;
 use std::collections::{HashMap, HashSet};
 
@@ -45,6 +46,8 @@ pub fn emit_with_hook_options(
     hardened: bool,
     debug: bool,
 ) -> String {
+    let with_pg = type_info.uses_pg.then(|| pg::with_types(module));
+    let module: &Module = with_pg.as_ref().unwrap_or(module);
     let pqc_structs = pqc::structs();
     let perceus = perceus_opt::analyze_module(module);
     let range_plan = range_opt::analyze_module(module);
@@ -85,12 +88,14 @@ pub fn emit_with_hook_options(
         emits_mldsa: false,
         emits_hybrid_sig: false,
         emits_ed25519: false,
+        emits_argon2: false,
         emits_live_net: false,
         emits_async_runtime: false,
         emits_pqc_bridge_mldsa: false,
         emits_pqc_bridge_mlkem: false,
         emits_pqc_bridge_xwing: false,
         emits_http_server_live: false,
+        emits_httpd: false,
         emits_structured_async: false,
         emits_c10k_net: false,
         emits_ffi_runtime: false,
@@ -144,6 +149,71 @@ pub fn emit_with_hook_options(
 /// call only some of them. Expressions are also emitted fully parenthesized.
 /// Clang, unlike GCC, reports both, which breaks strict `-Wall -Wextra -Werror`
 /// builds.
+/// Converts between the server's C request/reply and the `Request`/`Response`
+/// structs of `packages/http_server`. The checker has verified their shape.
+const HTTPD_SERVE_GLUE: &str = r#"static inline isurus_untrusted_str isurus_httpd_take(char** p) {
+    isurus_untrusted_str u;
+    u.value = isurus_str_own(*p);
+    *p = NULL;
+    return u;
+}
+
+static void isurus_httpd_handle(void* user, isurus_hsv_request* in, isurus_hsv_reply* out) {
+    @FN@* h = (@FN@*)user;
+    isurus_vec_RequestHeader headers = isurus_vec_RequestHeader_new();
+    for (int i = 0; i < in->header_count; i++) {
+        isurus_struct_RequestHeader field;
+        field.name = isurus_httpd_take(&in->headers[i].name);
+        field.value = isurus_httpd_take(&in->headers[i].value);
+        headers = isurus_vec_RequestHeader_push(headers, field);
+        isurus_struct_RequestHeader_dec(field);
+    }
+    isurus_struct_Request req;
+    req.method = isurus_httpd_take(&in->method);
+    req.path = isurus_httpd_take(&in->path);
+    req.query = isurus_httpd_take(&in->query);
+    req.headers = headers;
+    req.body = isurus_httpd_take(&in->body);
+    isurus_struct_Response resp = h->fn(h->env, req);
+    isurus_hsv_reply_status(out, resp.status);
+    for (int64_t i = 0; i < isurus_vec_Header_len(resp.headers); i++) {
+        isurus_struct_Header field = isurus_vec_Header_at(resp.headers, i);
+        isurus_hsv_reply_header(out, field.name, field.value);
+    }
+    isurus_hsv_reply_body(out, resp.body);
+    isurus_struct_Response_dec(resp);
+    isurus_struct_Request_dec(req);
+}
+
+static void isurus_httpd_release(void* user) {
+    @FN@_dec(*(@FN@*)user);
+    free(user);
+}
+
+static inline isurus_res_i64_str isurus_stdlib_httpd_serve(int64_t srv, isurus_struct_ServerConfig c, @FN@ handler) {
+    isurus_hsv_config cfg;
+    const char* err = NULL;
+    @FN@* user = (@FN@*)malloc(sizeof(*user));
+    if (!user) isurus_oom();
+    cfg.workers = c.workers;
+    cfg.max_connections = c.max_connections;
+    cfg.max_header_bytes = c.max_header_bytes;
+    cfg.max_body_bytes = c.max_body_bytes;
+    cfg.header_timeout_ms = c.header_timeout_ms;
+    cfg.request_timeout_ms = c.request_timeout_ms;
+    cfg.idle_timeout_ms = c.idle_timeout_ms;
+    cfg.write_timeout_ms = c.write_timeout_ms;
+    cfg.drain_timeout_ms = c.drain_timeout_ms;
+    cfg.max_requests_per_connection = c.max_requests_per_connection;
+    /* The handler is a function name (no environment) or a closure written in
+     * the call, which codegen never drops: its reference passes to the server. */
+    *user = handler;
+    int64_t n = isurus_hsv_serve(srv, &cfg, isurus_httpd_handle, user, isurus_httpd_release, &err);
+    return n >= 0 ? isurus_res_i64_str_ok(n) : isurus_res_i64_str_err(err);
+}
+
+"#;
+
 const CLANG_WARNINGS_PUSH: &str = "\
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -414,6 +484,12 @@ fn filter_runtime_header(rt: &str, body: &str, hook: &str) -> String {
         out.push_str("#define ISURUS_STACK_TRACE 1\n");
     }
     out.push_str("#define ISURUS_RT_SLIM 1\n");
+    if !body.contains("isurus_rc_reuses") && !hook.contains("isurus_rc_reuses") {
+        out.push_str("#define ISURUS_NO_REUSE_COUNT 1\n");
+    }
+    if !body.contains("isurus_rc_live()") && !hook.contains("isurus_rc_live()") {
+        out.push_str("#define ISURUS_NO_LIVE_COUNT 1\n");
+    }
     for &sec in ALL_SECS {
         if needed.contains(sec) {
             out.push_str(&format!("#define ISURUS_RT_NEED_{sec} 1\n"));
@@ -548,12 +624,14 @@ struct CGen<'a> {
     emits_mldsa: bool,
     emits_hybrid_sig: bool,
     emits_ed25519: bool,
+    emits_argon2: bool,
     emits_live_net: bool,
     emits_async_runtime: bool,
     emits_pqc_bridge_mldsa: bool,
     emits_pqc_bridge_mlkem: bool,
     emits_pqc_bridge_xwing: bool,
     emits_http_server_live: bool,
+    emits_httpd: bool,
     emits_structured_async: bool,
     emits_c10k_net: bool,
     emits_ffi_runtime: bool,
@@ -1183,6 +1261,133 @@ impl<'a> CGen<'a> {
         );
     }
 
+    fn is_pg_builtin(&self, name: &str, f: &FnDecl) -> bool {
+        self.type_info.uses_pg
+            && pg::BUILTINS.contains(&name)
+            && !self.type_info.pg_shadowed.contains(name)
+            && !f.params.iter().any(|param| param.name == name)
+            && !self.fn_locals.contains(name)
+    }
+
+    /// `#[derive(Row)]`: one `<S>_from_row` per struct, erroring with the column name.
+    fn emit_row_derives(&self) -> String {
+        let mut out = String::new();
+        for s in &self.module.structs {
+            if !s.derives.iter().any(|d| d == pg::DERIVE) {
+                continue;
+            }
+            let name = &s.name;
+            let ct = format!("isurus_struct_{name}");
+            let res = format!("isurus_res_{name}_str");
+            out.push_str(&format!(
+                "static inline {res} isurus_fn_{name}_from_row(isurus_struct_PgRow row) {{\n    {ct} out;\n    isurus_opt_str cell;\n    const char* why = \"\";\n    memset(&out, 0, sizeof(out));\n    cell = isurus_opt_str_none();\n    (void)row;\n    (void)cell;\n    (void)why;\n"
+            ));
+            for field in &s.fields {
+                let col = &field.name;
+                let (optional, ty) = match &field.ty {
+                    Type::Opt(inner) => (true, inner.as_ref()),
+                    other => (false, other),
+                };
+                let slot = format!("out.{col}");
+                let target = if optional { "value".to_string() } else { slot.clone() };
+                let set = match ty {
+                    Type::Str => format!("{target} = isurus_str_inc(cell.value);"),
+                    Type::Secret(_) | Type::Untrusted(_) => {
+                        format!("{target}.value = isurus_str_inc(cell.value);")
+                    }
+                    Type::Bool => format!(
+                        "if (!isurus_pg_parse_bool(cell.value, &{target})) {{ why = \"column '{col}': not a bool\"; goto fail; }}"
+                    ),
+                    Type::F32 | Type::F64 => format!(
+                        "{{ double n; if (!isurus_pg_parse_f64(cell.value, &n)) {{ why = \"column '{col}': not a number\"; goto fail; }} {target} = ({})n; }}",
+                        self.c_type(ty)
+                    ),
+                    Type::U64 => format!(
+                        "if (!isurus_pg_parse_u64(cell.value, &{target})) {{ why = \"column '{col}': not a u64\"; goto fail; }}"
+                    ),
+                    _ => {
+                        let (lo, hi) = match ty {
+                            Type::U8 => ("0", "UINT8_MAX"),
+                            Type::U32 => ("0", "UINT32_MAX"),
+                            _ => ("INT64_MIN", "INT64_MAX"),
+                        };
+                        format!(
+                            "{{ int64_t n; if (!isurus_pg_parse_i64(cell.value, {lo}, {hi}, &n)) {{ why = \"column '{col}': not a {}\"; goto fail; }} {target} = ({})n; }}",
+                            ty.display(),
+                            self.c_type(ty)
+                        )
+                    }
+                };
+                out.push_str(&format!(
+                    "    switch (isurus_pg_row_cell(row, \"{col}\", &cell)) {{\n    case 1: why = \"column '{col}': not in the row\"; goto fail;\n    case 2: why = \"column '{col}': appears more than once\"; goto fail;\n    default: break;\n    }}\n"
+                ));
+                if optional {
+                    let opt = self.c_type(&field.ty);
+                    let inner = self.c_type(ty);
+                    out.push_str(&format!(
+                        "    if (cell.is_some) {{\n        {inner} value;\n        memset(&value, 0, sizeof(value));\n        {set}\n        {slot} = {opt}_some(value);\n    }} else {{\n        {slot} = {opt}_none();\n    }}\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    if (!cell.is_some) {{ why = \"column '{col}': NULL in a non-opt field\"; goto fail; }}\n    {set}\n"
+                    ));
+                }
+            }
+            out.push_str(&format!("    return {res}_ok(out);\n"));
+            if !s.fields.is_empty() {
+                out.push_str("fail:\n");
+                for field in s.fields.iter().filter(|f| self.ty_needs_rc(&f.ty)) {
+                    let fct = self.c_type(&field.ty);
+                    out.push_str(&format!("    {fct}_dec(out.{});\n", field.name));
+                }
+                out.push_str(&format!("    return {res}_err(why);\n"));
+            }
+            out.push_str("}\n");
+        }
+        out
+    }
+
+    /// The C type of a managed value that a call statement drops on the floor.
+    /// Only calls that are known to return an owned value: program functions and
+    /// the PostgreSQL built-ins.
+    fn discarded_call_owner(&self, expr: &Expr, f: &FnDecl) -> Option<String> {
+        let call = match &expr.kind {
+            ExprKind::Try(inner) => &inner.kind,
+            kind => kind,
+        };
+        let ExprKind::Call { callee, .. } = call else {
+            return None;
+        };
+        let owned = self.is_pg_builtin(callee, f)
+            || (self.module.functions.iter().any(|fun| fun.name == *callee && !fun.is_extern)
+                && !f.params.iter().any(|p| p.name == *callee)
+                && !self.fn_locals.contains(callee.as_str()));
+        let ty = self.type_info.expr_types.get(&expr.span)?;
+        (owned && *ty != Type::Str && self.is_managed_ty(ty)).then(|| self.c_type(ty))
+    }
+
+    /// C glue for the `httpd_*` built-ins of the concurrent HTTP server. Each
+    /// piece is emitted only when used, after the program's types.
+    fn emit_httpd_glue(&mut self, callee: &str) {
+        self.emits_http_server_live = true;
+        self.emits_httpd = true;
+        if !self.fn_wrappers.insert(format!("__{callee}")) {
+            return;
+        }
+        let code = match callee {
+            "httpd_listen" => "static inline isurus_res_i64_str isurus_stdlib_httpd_listen(isurus_str host, int64_t port) {\n    int64_t h = isurus_hsv_listen(host, port);\n    return h >= 0 ? isurus_res_i64_str_ok(h) : isurus_res_i64_str_err(\"httpd_listen failed\");\n}\n\n".to_string(),
+            "httpd_port" => "static inline int64_t isurus_stdlib_httpd_port(int64_t srv) { return isurus_hsv_port(srv); }\n\n".to_string(),
+            "httpd_stop" => "static inline bool isurus_stdlib_httpd_stop(int64_t srv) { return isurus_hsv_stop(srv); }\n\n".to_string(),
+            _ => {
+                let request = Type::Named("Request".to_string());
+                let response = Type::Named("Response".to_string());
+                let fn_ct = self.c_type(&Type::Fn(vec![request], Box::new(response), Vec::new()));
+                HTTPD_SERVE_GLUE.replace("@FN@", &fn_ct)
+            }
+        };
+        self.trampolines.push_str(&code);
+    }
+
     fn pqc_builtin(&mut self, name: &str, f: &FnDecl) -> Option<pqc::Builtin> {
         if !self.module.functions.iter().any(|fun| fun.name == name)
             && !f.params.iter().any(|param| param.name == name)
@@ -1279,6 +1484,9 @@ impl<'a> CGen<'a> {
     }
 
     fn named_has_rc_inner(&self, name: &str, visited: &mut HashSet<String>) -> bool {
+        if self.type_graph.is_recursive(name) {
+            return true;
+        }
         if !visited.insert(name.to_string()) {
             return false;
         }
@@ -1336,6 +1544,84 @@ impl<'a> CGen<'a> {
             | Type::Uncertain(inner) => self.is_managed_ty(inner),
             Type::Res(ok, err) => self.is_managed_ty(ok) || self.is_managed_ty(err),
             _ => false,
+        }
+    }
+
+    /// The box type of the field (`is_field`) or enum payload of type `ty` in
+    /// `owner`, if that slot is stored behind one.
+    fn slot_box(&self, owner: &str, is_field: bool, ty: &Type) -> Option<String> {
+        self.type_graph
+            .is_boxed(owner, is_field, ty)
+            .then(|| format!("isurus_box_{}", ty.c_mangled()))
+    }
+
+    fn slot_ctype(&self, owner: &str, is_field: bool, ty: &Type) -> String {
+        self.slot_box(owner, is_field, ty)
+            .unwrap_or_else(|| self.c_type(ty))
+    }
+
+    /// Reads a slot. The result is borrowed from the value holding the slot.
+    fn slot_get(&self, owner: &str, is_field: bool, ty: &Type, slot: &str) -> String {
+        match self.slot_box(owner, is_field, ty) {
+            Some(b) => format!("{b}_get({slot})"),
+            None => slot.to_string(),
+        }
+    }
+
+    /// The value to store in a slot, given an owned value of its declared type.
+    fn slot_new(&self, owner: &str, is_field: bool, ty: &Type, value: String) -> String {
+        match self.slot_box(owner, is_field, ty) {
+            Some(b) => format!("{b}_new({value})"),
+            None => value,
+        }
+    }
+
+    /// The declared type of field `field` of struct `owner`.
+    fn field_ty(&self, owner: &str, field: &str) -> Option<Type> {
+        let s = self.structs.get(owner)?;
+        Some(s.fields.iter().find(|f| f.name == field)?.ty.clone())
+    }
+
+    /// The struct a value of type `ty` has the fields of.
+    fn struct_name_of(ty: &Type) -> Option<String> {
+        match ty {
+            Type::Named(n) => Some(n.clone()),
+            Type::GenericInst(_, _) => Some(ty.c_mangled()),
+            Type::Secret(i) | Type::Untrusted(i) | Type::Canary(i) | Type::Uncertain(i) => {
+                Self::struct_name_of(i)
+            }
+            _ => None,
+        }
+    }
+
+    /// Every boxed slot type in the module, once each, with the types that use
+    /// it in declaration order.
+    fn boxed_slot_types(&self) -> Vec<Type> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let fields = self.module.structs.iter().flat_map(|s| {
+            s.fields
+                .iter()
+                .map(move |f| (s.name.as_str(), true, &f.ty))
+        });
+        let payloads = self.module.enums.iter().flat_map(|e| {
+            e.variants
+                .iter()
+                .filter_map(move |v| v.payload.as_ref().map(|t| (e.name.as_str(), false, t)))
+        });
+        for (owner, is_field, ty) in fields.chain(payloads) {
+            if self.type_graph.is_boxed(owner, is_field, ty) && seen.insert(ty.c_mangled()) {
+                out.push(ty.clone());
+            }
+        }
+        out
+    }
+
+    /// The statement that releases a slot of a deep type.
+    fn release_slot(&self, owner: &str, is_field: bool, ty: &Type, slot: &str) -> Option<String> {
+        match self.slot_box(owner, is_field, ty) {
+            Some(b) => Some(format!("{b}_release({slot}, list);")),
+            None => self.release_stmt(ty, slot),
         }
     }
 
@@ -1715,6 +2001,32 @@ impl<'a> CGen<'a> {
         }
     }
 
+    /// `emit_json_decode` for a field or payload, which may be boxed. A recursive
+    /// value is decoded whole or not at all, so nothing is left half built.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_json_decode_slot(
+        &mut self,
+        owner: &str,
+        is_field: bool,
+        ty: &Type,
+        target: &str,
+        label: &str,
+        depth: &str,
+        tmp: &str,
+    ) {
+        let Some(bx) = self.slot_box(owner, is_field, ty) else {
+            self.emit_json_decode(ty, target, label, "vs", "ve", depth, tmp);
+            return;
+        };
+        let ct = self.c_type(ty);
+        self.out.push_str(&format!(
+            "    {{\n    {ct} {tmp}_slot;\n    memset(&{tmp}_slot, 0, sizeof({tmp}_slot));\n"
+        ));
+        self.emit_json_decode(ty, &format!("{tmp}_slot"), label, "vs", "ve", depth, tmp);
+        self.out
+            .push_str(&format!("    {target} = {bx}_new({tmp}_slot);\n    }}\n"));
+    }
+
     fn emit_json_decode(
         &mut self,
         ty: &Type,
@@ -1784,7 +2096,7 @@ impl<'a> CGen<'a> {
             }
             Type::Str => {
                 self.out.push_str(&format!(
-                    "    if ({ve} < {vs} + 2 || *{vs} != '\"' || *({ve} - 1) != '\"') {{ err_msg = \"invalid type for field: {label}\"; goto fail; }}\n"
+                    "    if ({ve} < {vs} + 2 || *{vs} != '\"' || *({ve} - 1) != '\"' || isurus_jx_has_nul({vs}, {ve})) {{ err_msg = \"invalid type for field: {label}\"; goto fail; }}\n"
                 ));
                 self.out.push_str(&format!(
                     "    {target} = isurus_str_own(isurus_jx_decode_string({vs}, {ve}));\n"
@@ -2431,10 +2743,12 @@ impl<'a> CGen<'a> {
                 self.out.push_str("    bool eq = true;\n");
                 for field in &s.fields {
                     self.out.push_str("    if (eq) {\n");
+                    let a = format!("a.{}", field.name);
+                    let b = format!("b.{}", field.name);
                     self.emit_eq_check_into(
                         &field.ty,
-                        &format!("a.{}", field.name),
-                        &format!("b.{}", field.name),
+                        &self.slot_get(&s.name, true, &field.ty, &a),
+                        &self.slot_get(&s.name, true, &field.ty, &b),
                         "eq",
                         "        ",
                     );
@@ -2458,10 +2772,12 @@ impl<'a> CGen<'a> {
                             "    case ISURUS_TAG_{}_{}: {{\n        bool eq = true;\n",
                             e.name, v.name,
                         ));
+                        let a = format!("a.data.{}", v.name);
+                        let b = format!("b.data.{}", v.name);
                         self.emit_eq_check_into(
                             pty,
-                            &format!("a.data.{}", v.name),
-                            &format!("b.data.{}", v.name),
+                            &self.slot_get(&e.name, false, pty, &a),
+                            &self.slot_get(&e.name, false, pty, &b),
                             "eq",
                             "        ",
                         );
@@ -2536,7 +2852,9 @@ impl<'a> CGen<'a> {
                         "    if (isurus_strbuf_push(sb, \"{prefix}\", {len}u) != 0) return -1;\n",
                         len = prefix.len(),
                     ));
-                    self.emit_debug_write(&field.ty, &format!("v.{}", field.name));
+                    let slot = format!("v.{}", field.name);
+                    let value = self.slot_get(&s.name, true, &field.ty, &slot);
+                    self.emit_debug_write(&field.ty, &value);
                 }
                 self.out.push_str(
                     "    return isurus_strbuf_push(sb, \" }\", 2u);\n}\n",
@@ -2583,7 +2901,9 @@ impl<'a> CGen<'a> {
                         "        if (isurus_strbuf_push(sb, \"{prefix}\", {len}u) != 0) return -1;\n",
                         len = prefix.len(),
                     ));
-                    self.emit_debug_write(pty, &format!("v.data.{}", v.name));
+                    let slot = format!("v.data.{}", v.name);
+                    let value = self.slot_get(&e.name, false, pty, &slot);
+                    self.emit_debug_write(pty, &value);
                     self.out.push_str(
                         "        return isurus_strbuf_push(sb, \")\", 1u);\n    }\n",
                     );
@@ -2744,7 +3064,9 @@ impl<'a> CGen<'a> {
                 self.out.push_str(&format!(
                     "    if (isurus_strbuf_push(sb, \"{prefix}\", {prefix_len}u) != 0) return -1;\n"
                 ));
-                self.emit_json_encode(&field.ty, &format!("v.{}", field.name));
+                let slot = format!("v.{}", field.name);
+                let value = self.slot_get(&s.name, true, &field.ty, &slot);
+                self.emit_json_encode(&field.ty, &value);
             }
             self.out.push_str(
                 "    return isurus_strbuf_push(sb, \"}\", 1u);\n}\n",
@@ -2795,12 +3117,12 @@ impl<'a> CGen<'a> {
                 self.out.push_str(&format!(
                     "    if (!isurus_jx_obj_find(raw, \"{fname}\", &vs, &ve)) {{ err_msg = \"missing field: {fname}\"; goto fail; }}\n"
                 ));
-                self.emit_json_decode(
+                self.emit_json_decode_slot(
+                    &s.name,
+                    true,
                     &field.ty,
                     &format!("out.{fname}"),
                     fname,
-                    "vs",
-                    "ve",
                     "depth + 1",
                     &format!("f{fname}"),
                 );
@@ -2811,7 +3133,7 @@ impl<'a> CGen<'a> {
                 if has_rc_cleanup {
                     for field in &s.fields {
                         if self.ty_needs_rc(&field.ty) {
-                            let fct = self.c_type(&field.ty);
+                            let fct = self.slot_ctype(&s.name, true, &field.ty);
                             self.out.push_str(&format!(
                                 "    {fct}_dec(out.{});\n",
                                 field.name
@@ -2873,7 +3195,9 @@ impl<'a> CGen<'a> {
                     self.out.push_str(
                         "            if (isurus_strbuf_push(sb, \":\", 1u) != 0) return -1;\n",
                     );
-                    self.emit_json_encode(pty, &format!("v.data.{vname}"));
+                    let slot = format!("v.data.{vname}");
+                    let value = self.slot_get(&e.name, false, pty, &slot);
+                    self.emit_json_encode(pty, &value);
                     self.out.push_str(
                         "            return isurus_strbuf_push(sb, \"}\", 1u);\n",
                     );
@@ -2976,12 +3300,12 @@ impl<'a> CGen<'a> {
                     "            out.tag = ISURUS_TAG_{}_{vname};\n",
                     e.name
                 ));
-                self.emit_json_decode(
+                self.emit_json_decode_slot(
+                    &e.name,
+                    false,
                     pty,
                     &format!("out.data.{vname}"),
                     vname,
-                    "vs",
-                    "ve",
                     "depth + 1",
                     &format!("v{vname}"),
                 );
@@ -3154,6 +3478,20 @@ impl<'a> CGen<'a> {
         }
         for t in self.type_info.let_types.values() {
             visit(t, &mut seen, &mut ordered);
+        }
+        if self.type_info.uses_pg {
+            for name in pg::BUILTINS {
+                let builtin = pg::builtin(name).expect("registered PostgreSQL builtin");
+                for ty in builtin.params.iter().chain(std::iter::once(&builtin.ret)) {
+                    visit(ty, &mut seen, &mut ordered);
+                }
+            }
+            for s in &self.module.structs {
+                if s.derives.iter().any(|d| d == pg::DERIVE) {
+                    let res_ty = Type::Res(Box::new(Type::Named(s.name.clone())), Box::new(Type::Str));
+                    visit(&res_ty, &mut seen, &mut ordered);
+                }
+            }
         }
         for name in pqc::BUILTINS {
             let builtin = pqc::builtin(name).expect("registered PQC builtin");
@@ -3659,6 +3997,14 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             }
         }
 
+        // 1c. Boxes, which likewise only need their handle until the types are complete.
+        for t in &self.boxed_slot_types() {
+            self.out.push_str(&format!(
+                "ISURUS_DECLARE_BOX(isurus_box_{})\n",
+                t.c_mangled()
+            ));
+        }
+
         // 2. User structs (defer structs with Fn fields referencing user types until 3c)
         for s in self.pqc_structs {
             self.out.push_str("typedef struct {\n");
@@ -3782,14 +4128,20 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 let mut raw = Vec::new();
                 match item {
                     TypeDeclItem::Struct(s_idx) => {
-                        for f in &self.module.structs[s_idx].fields {
-                            collect_direct_c_deps(self, &f.ty, &mut raw);
+                        let s = &self.module.structs[s_idx];
+                        for f in &s.fields {
+                            if !self.type_graph.is_boxed(&s.name, true, &f.ty) {
+                                collect_direct_c_deps(self, &f.ty, &mut raw);
+                            }
                         }
                     }
                     TypeDeclItem::Enum(e_idx) => {
-                        for v in &self.module.enums[e_idx].variants {
+                        let e = &self.module.enums[e_idx];
+                        for v in &e.variants {
                             if let Some(pty) = &v.payload {
-                                collect_direct_c_deps(self, pty, &mut raw);
+                                if !self.type_graph.is_boxed(&e.name, false, pty) {
+                                    collect_direct_c_deps(self, pty, &mut raw);
+                                }
                             }
                         }
                     }
@@ -3893,8 +4245,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     };
                     for &fidx in &order {
                         let f = &s.fields[fidx];
-                        self.out
-                            .push_str(&format!("    {} {};\n", self.c_type(&f.ty), f.name));
+                        let ct = self.slot_ctype(&s.name, true, &f.ty);
+                        self.out.push_str(&format!("    {} {};\n", ct, f.name));
                     }
                     self.out
                         .push_str(&format!("}} isurus_struct_{};\n", s.name));
@@ -3934,11 +4286,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         for &vidx in &tag_order {
                             let v = &e.variants[vidx];
                             if let Some(pty) = &v.payload {
-                                self.out.push_str(&format!(
-                                    "        {} {};\n",
-                                    self.c_type(pty),
-                                    v.name
-                                ));
+                                let ct = self.slot_ctype(&e.name, false, pty);
+                                self.out
+                                    .push_str(&format!("        {} {};\n", ct, v.name));
                             }
                         }
                         self.out.push_str("    } data;\n");
@@ -3978,8 +4328,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             };
             for &idx in &order {
                 let f = &s.fields[idx];
-                self.out
-                    .push_str(&format!("    {} {};\n", self.c_type(&f.ty), f.name));
+                let ct = self.slot_ctype(&s.name, true, &f.ty);
+                self.out.push_str(&format!("    {} {};\n", ct, f.name));
             }
             self.out
                 .push_str(&format!("}} isurus_struct_{};\n", s.name));
@@ -4066,6 +4416,20 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             self.out.push('\n');
         }
 
+        // 4a. Box cells, now that every type they hold is complete.
+        for t in &self.boxed_slot_types() {
+            let inner = self.c_type(t);
+            let empty = if matches!(t, Type::Opt(_)) {
+                "ISURUS_BOX_IS_NONE"
+            } else {
+                "ISURUS_BOX_ALWAYS"
+            };
+            self.out.push_str(&format!(
+                "ISURUS_DEFINE_BOX(isurus_box_{}, {inner}, {inner}_release, {empty})\n",
+                t.c_mangled()
+            ));
+        }
+
         // 4b-1. Opt-in Perceus RC helper bodies for opt[T]/res[T, E] with managed
         // payloads. Emitted before the struct RC helpers so a struct containing
         // opt[T] can call opt[T]_inc/dec.
@@ -4101,7 +4465,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 .push_str(&format!("static inline {} {}_inc({} s) {{\n", ct, ct, ct));
             for field in &s.fields {
                 if self.ty_needs_rc(&field.ty) {
-                    let fct = self.c_type(&field.ty);
+                    let fct = self.slot_ctype(&s.name, true, &field.ty);
                     self.out
                         .push_str(&format!("    {}_inc(s.{});\n", fct, field.name));
                 }
@@ -4111,7 +4475,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 .push_str(&format!("static inline void {}_dec({} s) {{\n", ct, ct));
             for field in &s.fields {
                 if self.ty_needs_rc(&field.ty) {
-                    let fct = self.c_type(&field.ty);
+                    let fct = self.slot_ctype(&s.name, true, &field.ty);
                     self.out
                         .push_str(&format!("    {}_dec(s.{});\n", fct, field.name));
                 }
@@ -4122,7 +4486,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     "static inline void {ct}_release({ct} s, isurus_drop_node** list) {{\n"
                 ));
                 for field in &s.fields {
-                    if let Some(stmt) = self.release_stmt(&field.ty, &format!("s.{}", field.name)) {
+                    let slot = format!("s.{}", field.name);
+                    if let Some(stmt) = self.release_slot(&s.name, true, &field.ty, &slot) {
                         self.out.push_str(&format!("    {stmt}\n"));
                     }
                 }
@@ -4150,7 +4515,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             "    case ISURUS_TAG_{}_{}: {}_{op}(e.data.{}); break;\n",
                             e.name,
                             v.name,
-                            self.c_type(ty),
+                            self.slot_ctype(&e.name, false, ty),
                             v.name
                         ));
                     }
@@ -4163,7 +4528,11 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 ));
                 for v in &e.variants {
                     let value = format!("e.data.{}", v.name);
-                    if let Some(stmt) = v.payload.as_ref().and_then(|ty| self.release_stmt(ty, &value)) {
+                    if let Some(stmt) = v
+                        .payload
+                        .as_ref()
+                        .and_then(|ty| self.release_slot(&e.name, false, ty, &value))
+                    {
                         self.out.push_str(&format!(
                             "    case ISURUS_TAG_{}_{}: {stmt} break;\n",
                             e.name, v.name
@@ -4238,7 +4607,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                              if (!data) return;\n\
                              IsurusDynBox_{tm}* box = (IsurusDynBox_{tm}*)data;\n\
                              if (isurus_rc_add(&box->rc, -1) == 0) {{\n\
-                         {drop_inner}        (void)isurus_rc_add(&isurus_rc_live_allocs, -1);\n\
+                         {drop_inner}        ISURUS_COUNT_LIVE(-1);\n\
                                  free(box);\n\
                              }}\n\
                          }}\n"
@@ -4278,7 +4647,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                              if (!box) isurus_oom();\n\
                              box->rc = 1;\n\
                              box->value = val;\n\
-                             (void)isurus_rc_add(&isurus_rc_live_allocs, 1);\n\
+                             ISURUS_COUNT_LIVE(1);\n\
                              IsurusDyn_{tr_name} d;\n\
                              d.data = (void*)box;\n\
                              d.vtable = &IsurusVTable_{tr_name}_{tm};\n\
@@ -4320,6 +4689,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 } else {
                     self.out.push_str(" {\n");
                 }
+                self.emit_preconditions(&fclone, &f.name);
                 for s in &f.body {
                     self.emit_stmt(s, &fclone, 1);
                 }
@@ -4340,11 +4710,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 if self.fn_has_frame {
                     self.out.push_str("    isurus_frame_pop();\n");
                 }
-                if matches!(f.ret_ty, Type::Unit) {
-                    self.out.push_str("}\n\n");
-                } else {
-                    self.out.push_str("    return 0;\n}\n\n");
-                }
+                self.out.push_str("}\n\n");
             }
         }
         for f in &self.module.functions {
@@ -4392,19 +4758,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 }
             }
 
-            // Pre-contract assertions
-            for pre in &f.pre {
-                let mut prelude = String::new();
-                let cond_c = self.emit_expr(&pre.expr, f, 1, &mut prelude);
-                self.out.push_str(&prelude);
-                self.out.push_str(&format!(
-                    "    if (!({})) {{ isurus_contract_fail(\"pre\", \"{}\", \"{}\", {}); }}\n",
-                    cond_c,
-                    c_escape(&f.name),
-                    c_escape(&pre.raw),
-                    pre.span.line
-                ));
-            }
+            self.emit_preconditions(f, &f.name);
 
             for stmt in &f.body {
                 self.emit_stmt(stmt, f, 1);
@@ -4453,11 +4807,15 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
         if self.emits_xwing
             || self.emits_hybrid_sig
             || self.emits_ed25519
+            || self.emits_argon2
             || self.emits_pqc_bridge_xwing
         {
             pqc_sources.push_str(&include_str!("../runtime/vendor/monocypher.c").replacen(
                 "#include \"monocypher.h\"", include_str!("../runtime/vendor/monocypher.h"), 1,
             ));
+        }
+        if self.emits_argon2 {
+            pqc_sources.push_str(include_str!("../runtime/isurus_argon2.h"));
         }
         if self.emits_hybrid_sig || self.emits_ed25519 {
             pqc_sources.push_str(include_str!("../runtime/isurus_ed25519.h"));
@@ -4502,11 +4860,21 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             );
             pqc_sources.push_str(include_str!("../runtime/isurus_live_net_bridge.h"));
             pqc_sources.push_str(
-                "static inline isurus_res_str_str isurus_stdlib_pg_query(isurus_str host, int64_t port, isurus_str user, isurus_str db, isurus_str sql) { int ok = 0; char* s = isurus_live_pg_query_str(host, port, user, db, sql, &ok); isurus_str out = s ? isurus_str_own(s) : \"out of memory\"; return ok ? isurus_res_str_str_ok(out) : isurus_res_str_str_err(out); }\n\
+                "static inline isurus_res_str_str isurus_stdlib_pg_query(isurus_str host, int64_t port, isurus_str user, isurus_str db, isurus_str sql) { if (!isurus_policy_host_allowed(host)) return isurus_res_str_str_err(\"pg_query: host is not in [policy].allow_hosts\"); int ok = 0; char* s = isurus_live_pg_query_str(host, port, user, db, sql, &ok); isurus_str out = s ? isurus_str_own(s) : \"out of memory\"; return ok ? isurus_res_str_str_ok(out) : isurus_res_str_str_err(out); }\n\
                  static inline isurus_res_str_str isurus_stdlib_redis_cmd(isurus_str host, int64_t port, isurus_str cmd, isurus_str key, isurus_str val) { int ok = 0; char* s = isurus_live_redis_cmd_str(host, port, cmd, key, val, &ok); isurus_str out = s ? isurus_str_own(s) : \"out of memory\"; return ok ? isurus_res_str_str_ok(out) : isurus_res_str_str_err(out); }\n\
                  static inline isurus_res_str_str isurus_stdlib_http_live_request(isurus_str host, int64_t port, isurus_str method, isurus_str path, isurus_str body) { int ok = 0; char* s = isurus_live_http_req_str(host, port, method, path, NULL, body, &ok); isurus_str out = s ? isurus_str_own(s) : \"out of memory\"; return ok ? isurus_res_str_str_ok(out) : isurus_res_str_str_err(out); }\n\
                  static inline isurus_res_str_str isurus_stdlib_http_live_post_json(isurus_str host, int64_t port, isurus_str path, isurus_str body) { int ok = 0; char* s = isurus_live_http_req_str(host, port, \"POST\", path, \"Content-Type: application/json\\r\\n\", body, &ok); isurus_str out = s ? isurus_str_own(s) : \"out of memory\"; return ok ? isurus_res_str_str_ok(out) : isurus_res_str_str_err(out); }\n"
             );
+        }
+        if self.type_info.uses_pg {
+            pqc_sources.push_str(
+                "#if defined(__clang__)\n#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Wunused-function\"\n#endif\n",
+            );
+            pqc_sources.push_str(include_str!("../runtime/isurus_pg_wire.h"));
+            pqc_sources.push_str(include_str!("../runtime/isurus_pg_driver.h"));
+            pqc_sources.push_str(include_str!("../runtime/isurus_pg_glue.h"));
+            pqc_sources.push_str(&self.emit_row_derives());
+            pqc_sources.push_str("#if defined(__clang__)\n#pragma clang diagnostic pop\n#endif\n");
         }
         if self.emits_async_runtime {
             let async_hdr = include_str!("../runtime/isurus_async_runtime.h")
@@ -4522,12 +4890,12 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                  static pthread_mutex_t __isurus_global_rt_mu = PTHREAD_MUTEX_INITIALIZER;\n\
                  static pthread_once_t __isurus_global_rt_once = PTHREAD_ONCE_INIT;\n\
                  static inline void __isurus_global_rt_atexit(void) {\n\
+                     int inited;\n\
                      pthread_mutex_lock(&__isurus_global_rt_mu);\n\
-                     if (__isurus_global_rt_inited) {\n\
-                         isurus_async_runtime_shutdown(&__isurus_global_rt, 1);\n\
-                         __isurus_global_rt_inited = 0;\n\
-                     }\n\
+                     inited = __isurus_global_rt_inited;\n\
                      pthread_mutex_unlock(&__isurus_global_rt_mu);\n\
+                     /* Unlocked: a task that spawns while we drain takes this lock. */\n\
+                     if (inited) isurus_async_runtime_shutdown(&__isurus_global_rt, 1);\n\
                  }\n\
                  static inline void __isurus_global_rt_reg_atexit(void) {\n\
                      (void)atexit(__isurus_global_rt_atexit);\n\
@@ -4536,7 +4904,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                      (void)pthread_once(&__isurus_global_rt_once, __isurus_global_rt_reg_atexit);\n\
                      pthread_mutex_lock(&__isurus_global_rt_mu);\n\
                      if (!__isurus_global_rt_inited) {\n\
-                         isurus_str_rc_mt = 1;\n\
+                         if (!isurus_str_rc_mt) isurus_str_rc_mt = 1;\n\
                          if (isurus_async_runtime_init(&__isurus_global_rt, 8U, 64U) == ISURUS_ASYNC_OK) {\n\
                              __isurus_global_rt_inited = 1;\n\
                          }\n\
@@ -4548,12 +4916,11 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                  static inline void __isurus_global_rt_atexit(void) {\n\
                      if (__isurus_global_rt_inited) {\n\
                          isurus_async_runtime_shutdown(&__isurus_global_rt, 1);\n\
-                         __isurus_global_rt_inited = 0;\n\
                      }\n\
                  }\n\
                  static inline isurus_async_runtime_t* __isurus_get_global_rt(void) {\n\
                      if (!__isurus_global_rt_inited) {\n\
-                         isurus_str_rc_mt = 1;\n\
+                         if (!isurus_str_rc_mt) isurus_str_rc_mt = 1;\n\
                          if (isurus_async_runtime_init(&__isurus_global_rt, 8U, 64U) == ISURUS_ASYNC_OK) {\n\
                              __isurus_global_rt_inited = 1;\n\
                              (void)atexit(__isurus_global_rt_atexit);\n\
@@ -4574,6 +4941,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                  static inline bool isurus_stdlib_http_server_respond(int64_t conn_id, int64_t status, isurus_str content_type, isurus_str body) { return isurus_http_srv_respond(conn_id, status, content_type, body) != 0; }\n\
                  static inline bool isurus_stdlib_http_server_close(int64_t srv) { return isurus_http_srv_close(srv) != 0; }\n"
             );
+        }
+        if self.emits_httpd {
+            pqc_sources.push_str(include_str!("../runtime/isurus_http_serve.h"));
         }
         if self.emits_structured_async {
             pqc_sources.push_str(include_str!("../runtime/isurus_structured_async_bridge.h"));
@@ -4683,6 +5053,22 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             }
             ExprKind::Ident(name) => self.is_immortal_str_name(name),
             _ => false,
+        }
+    }
+
+    /// Checks every `pre` clause on entry. `shown_name` is the name reported on failure.
+    fn emit_preconditions(&mut self, f: &FnDecl, shown_name: &str) {
+        for pre in &f.pre {
+            let mut prelude = String::new();
+            let cond_c = self.emit_expr(&pre.expr, f, 1, &mut prelude);
+            self.out.push_str(&prelude);
+            self.out.push_str(&format!(
+                "    if (!({})) {{ isurus_contract_fail(\"pre\", \"{}\", \"{}\", {}); }}\n",
+                cond_c,
+                c_escape(shown_name),
+                c_escape(&pre.raw),
+                pre.span.line
+            ));
         }
     }
 
@@ -5300,6 +5686,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 object,
                 fields,
                 value,
+                span,
                 ..
             } => {
                 let mut prelude = String::new();
@@ -5308,6 +5695,29 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 self.out.push_str(&prelude);
                 let target_c = format!("{}.{}", object, fields.join("."));
                 let val_ty = self.type_info.expr_types.get(&value.span).cloned();
+                let boxed = self
+                    .type_info
+                    .field_assign_owners
+                    .get(span)
+                    .zip(fields.last())
+                    .and_then(|(o, name)| {
+                        let ty = self.field_ty(o, name)?;
+                        Some((self.slot_box(o, true, &ty)?, ty))
+                    });
+                if let Some((bx, ty)) = boxed {
+                    let ct = self.c_type(&ty);
+                    let owned = if self.borrows(&value.kind) {
+                        format!("{ct}_inc({val_c})")
+                    } else {
+                        val_c
+                    };
+                    let tmp = self.fresh_tmp("next_box");
+                    self.out.push_str(&format!(
+                        "{pad}{{ {bx} {tmp} = {bx}_new({owned}); {bx}_dec({target_c}); {target_c} = {tmp}; }}\n"
+                    ));
+                    self.end_temp_drops(indent);
+                    return;
+                }
                 let rc_ct = val_ty
                     .filter(|t| self.is_managed_ty(t))
                     .map(|t| self.c_type(&t));
@@ -5369,7 +5779,22 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     }
                     _ => owned_c,
                 };
-                let ct = self.c_type(&place_ty);
+                let mut ct = self.c_type(&place_ty);
+                let mut owned_c = owned_c;
+                if let ExprKind::FieldAccess { object, field } = &target.kind {
+                    let owner = self
+                        .type_info
+                        .expr_types
+                        .get(&object.span)
+                        .and_then(Self::struct_name_of);
+                    if let Some(bx) = owner.and_then(|o| {
+                        let ty = self.field_ty(&o, field)?;
+                        self.slot_box(&o, true, &ty)
+                    }) {
+                        owned_c = format!("{bx}_new({owned_c})");
+                        ct = bx;
+                    }
+                }
                 let new_tmp = self.fresh_tmp("elem_new");
                 prelude.push_str(&format!("{pad}{ct} {new_tmp} = {owned_c};\n"));
                 let place = self.emit_place(target, &mut indices.into_iter(), indent, &mut prelude);
@@ -5559,6 +5984,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         .push_str(&format!("{}    int64_t {} = {};\n", pad, stmp, start_c));
                     self.out
                         .push_str(&format!("{}    int64_t {} = {};\n", pad, etmp, end_c));
+                    // Before the body, which may return.
+                    self.end_temp_drops(indent + 1);
                     if *inclusive {
                         let dtmp = self.fresh_tmp("rdone");
                         self.out
@@ -5593,7 +6020,6 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         self.out.push_str(&format!("{}    }}\n", pad));
                     }
                     self.out.push_str(&format!("{}}}\n", pad));
-                    self.end_temp_drops(indent);
                 } else {
                     let mut prelude = String::new();
                     self.begin_temp_drops();
@@ -5615,6 +6041,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 "{}    {} {} = {};\n",
                                 pad, bytes_c, btmp, iter_c
                             ));
+                            self.end_temp_drops(indent + 1);
                             self.out.push_str(&format!(
                                 "{}    for (int64_t {} = 0; {} < {}; {}++) {{\n",
                                 pad, idx_tmp, idx_tmp, n, idx_tmp
@@ -5633,7 +6060,6 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             self.loop_rc_depths.pop();
                             self.out.push_str(&format!("{}    }}\n", pad));
                             self.out.push_str(&format!("{}}}\n", pad));
-                            self.end_temp_drops(indent);
                         }
                         Type::Map(k, v) => {
                             let map_c = self.c_type(&iter_ty);
@@ -5651,6 +6077,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 "{}    {} {} = {};\n",
                                 pad, map_c, mtmp, iter_c
                             ));
+                            self.end_temp_drops(indent + 1);
                             self.out.push_str(&format!(
                                 "{}    for (int64_t {} = 0; {} < {}->len; {}++) {{\n",
                                 pad, idx_tmp, idx_tmp, mtmp, idx_tmp
@@ -5696,7 +6123,6 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             self.out.push_str(&format!("{}    }}\n", pad));
                             self.emit_dec_top_scope(indent + 1);
                             self.out.push_str(&format!("{}}}\n", pad));
-                            self.end_temp_drops(indent);
                         }
                         _ => {
                             let elem_ty = self
@@ -5721,6 +6147,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 "{}    {} {} = {};\n",
                                 pad, vec_c, vtmp, iter_c
                             ));
+                            if iter_managed {
+                                self.end_temp_drops(indent + 1);
+                            }
                             self.out.push_str(&format!(
                                 "{}    for (int64_t {} = 0; {} < {}_len({}); {}++) {{\n",
                                 pad, idx_tmp, idx_tmp, vec_c, vtmp, idx_tmp
@@ -5755,7 +6184,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             self.out.push_str(&format!("{}    }}\n", pad));
                             self.emit_dec_top_scope(indent + 1);
                             self.out.push_str(&format!("{}}}\n", pad));
-                            self.end_temp_drops(indent);
+                            if !iter_managed {
+                                self.end_temp_drops(indent);
+                            }
                         }
                     }
                 }
@@ -5793,6 +6224,15 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     "{}    {} {} = {};\n",
                     pad, scrut_ct, stmp, scrut_c
                 ));
+                // The matched value is held by now, so the temporaries that made it go
+                // before the arms, which may return. A pointer may still point into one.
+                let points = matches!(
+                    scrut_ty,
+                    Type::Ptr | Type::PtrT(_) | Type::MutPtrT(_) | Type::CStr | Type::Iter(_)
+                );
+                if !points {
+                    self.end_temp_drops(indent + 1);
+                }
                 self.rc_scopes.push(scrut_scope);
                 self.zeroize_scopes.push(Vec::new());
                 if pqc::contains_secret(&scrut_ty) {
@@ -5885,7 +6325,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 }
                 self.emit_dec_top_scope(indent + 1);
                 self.out.push_str(&format!("{}}}\n", pad));
-                self.end_temp_drops(indent);
+                if points {
+                    self.end_temp_drops(indent);
+                }
             }
             Stmt::Scope { body, .. } => {
                 let sname = self.fresh_tmp("scope");
@@ -6037,6 +6479,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 let pqc_builtin = self.pqc_builtin(callee, f);
                 let c_callee = match callee.as_str() {
                     _ if pqc_builtin.is_some() => format!("isurus_{callee}"),
+                    name if self.is_pg_builtin(name, f) => format!("isurus_stdlib_{name}"),
                     "print" => "isurus_print".to_string(),
                     "print_i64" => "isurus_print_i64".to_string(),
                     "print_bool" => "isurus_print_bool".to_string(),
@@ -6052,6 +6495,12 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     "f64_to_f32" => "isurus_f64_to_f32".to_string(),
                     "f32_to_str" => "isurus_f32_to_str".to_string(),
                     "f32_abs" => "isurus_f32_abs".to_string(),
+                    "httpd_listen" | "httpd_port" | "httpd_stop"
+                        if !self.module.functions.iter().any(|fun| fun.name == *callee) =>
+                    {
+                        self.emit_httpd_glue(callee);
+                        format!("isurus_stdlib_{callee}")
+                    }
                     other => {
                         if self.fn_locals.contains(other) || f.params.iter().any(|p| p.name == other && matches!(p.ty, Type::Fn(_, _, _))) {
                             other.to_string()
@@ -6074,7 +6523,18 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         tdef.push_str(&format!("    {call};\n"));
                     }
                 } else {
-                    tdef.push_str(&format!("    {call};\n"));
+                    // Nothing receives the result of a scoped spawn.
+                    let dropped = self
+                        .module
+                        .functions
+                        .iter()
+                        .find(|d| &d.name == callee && !d.is_extern)
+                        .filter(|d| self.is_managed_ty(&d.ret_ty))
+                        .map(|d| self.c_type(&d.ret_ty));
+                    match dropped {
+                        Some(ct) => tdef.push_str(&format!("    {ct}_dec({call});\n")),
+                        None => tdef.push_str(&format!("    {call};\n")),
+                    }
                 }
                 let owned_args: Vec<Option<String>> = args
                     .iter()
@@ -6503,6 +6963,11 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         "{}{{ isurus_str {} = {}; isurus_str_dec({}); }}\n",
                         pad, tmp, expr_c, tmp
                     ));
+                } else if let Some(ct) = self.discarded_call_owner(expr, f) {
+                    // `f()?` or `pg_exec(...)` as a statement still owns the value.
+                    self.out.push_str(&format!("{pad}{ct}_dec({expr_c});\n"));
+                } else if matches!(expr.kind, ExprKind::Try(_)) {
+                    self.out.push_str(&format!("{pad}(void){expr_c};\n"));
                 } else {
                     self.out.push_str(&format!("{}{};\n", pad, expr_c));
                 }
@@ -6609,12 +7074,12 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         .and_then(|e| e.variants.iter().find(|v| v.name == *variant))
                         .and_then(|v| v.payload.as_ref());
                     if let Some(t) = pty {
+                        let slot = format!("{val}.data.{variant}");
                         binds.push(format!(
-                            "{} {} = {}.data.{};",
+                            "{} {} = {};",
                             self.c_type(t),
                             bname,
-                            val,
-                            variant
+                            self.slot_get(enum_name, false, t, &slot)
                         ));
                     }
                 }
@@ -6632,7 +7097,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     .and_then(|e| e.variants.iter().find(|v| v.name == *variant))
                     .and_then(|v| v.payload.as_ref());
                 if let Some(t) = pty {
-                    let sub_val = format!("({}.data.{})", val, variant);
+                    let slot = format!("({}.data.{})", val, variant);
+                    let sub_val = self.slot_get(enum_name, false, t, &slot);
                     self.emit_pattern_check(inner, t, &sub_val, conds, binds);
                 }
             }
@@ -6640,7 +7106,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 if let Some(sdecl) = self.structs.get(name) {
                     for (fname, fpat) in fields {
                         if let Some(fdecl) = sdecl.fields.iter().find(|f| f.name == *fname) {
-                            let sub_val = format!("({}.{})", val, fname);
+                            let slot = format!("({}.{})", val, fname);
+                            let sub_val = self.slot_get(name, true, &fdecl.ty, &slot);
                             self.emit_pattern_check(fpat, &fdecl.ty, &sub_val, conds, binds);
                         }
                     }
@@ -6819,6 +7286,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     format!("(({fn_ct}){{ .fn = {wname}, .env = NULL }})")
                 } else if !self.fn_locals.contains(s)
                     && !f.params.iter().any(|p| p.name == *s)
+                    // A local that shadows a function name is not a function reference.
+                    && !self.type_info.expr_types.get(&expr.span).is_some_and(|t| !matches!(t, Type::Fn(..)))
                     && self.module.functions.iter().any(|fun| fun.name == *s)
                 {
                     let target_fn = self.module.functions.iter().find(|fun| fun.name == *s).unwrap().clone();
@@ -7051,6 +7520,14 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 if self.pqc_builtin(callee, f).is_some() {
                     return format!("isurus_{callee}({})", ac.join(", "));
                 }
+                if callee == "pg_text" && self.is_pg_builtin(callee, f) {
+                    let tainted = args
+                        .first()
+                        .and_then(|a| self.type_info.expr_types.get(&a.span))
+                        .is_some_and(|t| matches!(t, Type::Untrusted(_)));
+                    let value = if tainted { format!("({}).value", ac[0]) } else { ac[0].clone() };
+                    return format!("isurus_stdlib_pg_text({value})");
+                }
                 let is_intrinsic = matches!(
                     callee.as_str(),
                     "bytes_zero"
@@ -7078,6 +7555,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         | "crypto_aead_encrypt"
                         | "crypto_aead_decrypt"
                         | "crypto_kdf"
+                        | "crypto_argon2id"
                         | "honey_encrypt"
                         | "honey_decrypt"
                         | "ai_infer"
@@ -7366,6 +7844,16 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     return format!(
                         "({raw_tmp} ? isurus_res_str_str_ok({raw_tmp}) : isurus_res_str_str_err(\"authentication failed\"))"
                     );
+                }
+                if is_intrinsic && callee == "crypto_argon2id" {
+                    self.emits_argon2 = true;
+                    let pad = "    ".repeat(indent);
+                    let tmp = self.fresh_tmp("argon2");
+                    prelude.push_str(&format!(
+                        "{pad}isurus_secret_bytes_32 {tmp}; isurus_argon2id_raw({tmp}.value.data, ({}).value, ({}).data, {}, {});\n",
+                        ac[0], ac[1], ac[2], ac[3]
+                    ));
+                    return tmp;
                 }
                 if is_intrinsic && callee == "crypto_kdf" {
                     let pad = "    ".repeat(indent);
@@ -7753,6 +8241,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         self.emits_live_net = true;
                         "isurus_stdlib_pg_query".to_string()
                     }
+                    name if self.is_pg_builtin(name, f) => format!("isurus_stdlib_{name}"),
                     "redis_cmd" => {
                         self.emits_live_net = true;
                         "isurus_stdlib_redis_cmd".to_string()
@@ -7764,6 +8253,12 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     "http_live_post_json" => {
                         self.emits_live_net = true;
                         "isurus_stdlib_http_live_post_json".to_string()
+                    }
+                    "httpd_listen" | "httpd_port" | "httpd_stop" | "httpd_serve"
+                        if !self.module.functions.iter().any(|fun| fun.name == *callee) =>
+                    {
+                        self.emit_httpd_glue(callee);
+                        format!("isurus_stdlib_{callee}")
                     }
                     "http_server_bind" => {
                         self.emits_http_server_live = true;
@@ -7999,6 +8494,10 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         }
                         _ => vc,
                     };
+                    let init_c = match self.field_ty(name, fname) {
+                        Some(t) => self.slot_new(name, true, &t, init_c),
+                        None => init_c,
+                    };
                     inits.push(format!(".{} = {}", fname, init_c));
                 }
                 format!("((isurus_struct_{}){{ {} }})", name, inits.join(", "))
@@ -8018,6 +8517,15 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         }
                         _ => raw,
                     };
+                    let declared = self
+                        .enums
+                        .get(enum_name)
+                        .and_then(|e| e.variants.iter().find(|v| v.name == *variant))
+                        .and_then(|v| v.payload.clone());
+                    let pc = match declared {
+                        Some(t) => self.slot_new(enum_name, false, &t, pc),
+                        None => pc,
+                    };
                     format!(
                         "((isurus_enum_{}){{ .tag = ISURUS_TAG_{}_{}, .data = {{ .{} = {} }} }})",
                         enum_name, enum_name, variant, variant, pc
@@ -8031,7 +8539,16 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             ExprKind::FieldAccess { object, field } => {
                 let oc = self.emit_expr(object, f, indent, prelude);
                 let oc = self.maybe_materialize_temp(object, oc, indent, prelude);
-                format!("({}).{}", oc, field)
+                let slot = format!("({}).{}", oc, field);
+                let owner = self
+                    .type_info
+                    .expr_types
+                    .get(&object.span)
+                    .and_then(Self::struct_name_of);
+                match owner.and_then(|o| Some((self.field_ty(&o, field)?, o))) {
+                    Some((ty, o)) => self.slot_get(&o, true, &ty, &slot),
+                    None => slot,
+                }
             }
             ExprKind::MethodCall {
                 receiver,
@@ -8952,7 +9469,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             }
                             format!("{recv_expr}.vtable->{method}({})", call_args.join(", "))
                         } else if let Some(mangled) = self.type_info.resolved_methods.get(&(f.name.clone(), expr.span)).cloned() {
-                            let mut call_args = vec![rc];
+                            let mut call_args = vec![self.maybe_materialize_temp(receiver, rc, indent, prelude)];
                             for a in args {
                                 let raw = self.emit_expr(a, f, indent, prelude);
                                 let arg_c = self.maybe_materialize_temp(a, raw, indent, prelude);
@@ -9131,6 +9648,12 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         "str_concat" => "isurus_str_concat".to_string(),
                         "str_len" => "isurus_str_len".to_string(),
                         "str_format_i64" => "isurus_str_format_i64".to_string(),
+                        "httpd_listen" | "httpd_port" | "httpd_stop"
+                            if !self.module.functions.iter().any(|fun| fun.name == *callee) =>
+                        {
+                            self.emit_httpd_glue(callee);
+                            format!("isurus_stdlib_{callee}")
+                        }
                         other => {
                             if self.fn_locals.contains(other)
                                 || f.params.iter().any(|p| p.name == other && matches!(p.ty, Type::Fn(_, _, _)))
@@ -9188,11 +9711,15 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         prelude.push_str(&format!("{}{}->a{} = {};\n", pad, ap, i, val));
                     }
                     prelude.push_str(&format!(
-                        "{}isurus_task_handle_t {} = {{ NULL }};\n{}(void)isurus_async_spawn(__isurus_get_global_rt(), {}, {}, NULL, &{});\n",
-                        pad, th, pad, tid, ap, th
+                        "{}isurus_task_handle_t {} = isurus_async_spawn_or_run(__isurus_get_global_rt(), {}, {});\n",
+                        pad, th, tid, ap
                     ));
                 } else {
-                    let val = self.emit_expr(inner, f, indent, prelude);
+                    let mut val = self.emit_expr(inner, f, indent, prelude);
+                    // The awaiting side owns the result, so a read takes its own reference.
+                    if self.is_managed_ty(&inner_ty) && self.borrows(&inner.kind) {
+                        val = format!("{ret_c}_inc({val})");
+                    }
                     let mut tdef = format!("typedef struct {{ {} v; }} {};\n", if inner_ty == Type::Unit { "int" } else { &ret_c }, arg_struct);
                     tdef.push_str(&format!(
                         "static void* {}(void* __raw, isurus_cancel_token_t* __cancel) {{\n    (void)__cancel;\n",
@@ -9215,8 +9742,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         prelude.push_str(&format!("{}{}->v = {};\n", pad, ap, val));
                     }
                     prelude.push_str(&format!(
-                        "{}isurus_task_handle_t {} = {{ NULL }};\n{}(void)isurus_async_spawn(__isurus_get_global_rt(), {}, {}, NULL, &{});\n",
-                        pad, th, pad, tid, ap, th
+                        "{}isurus_task_handle_t {} = isurus_async_spawn_or_run(__isurus_get_global_rt(), {}, {});\n",
+                        pad, th, tid, ap
                     ));
                 }
                 th
@@ -9248,21 +9775,17 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         Type::Task(t) => *t,
                         other => other,
                     };
-                    let hv = if let ExprKind::Ident(ref name) = inner.kind {
-                        name.clone()
-                    } else {
-                        let v = self.emit_expr(inner, f, indent, prelude);
-                        let ht = self.fresh_tmp("ath");
-                        prelude.push_str(&format!("{}isurus_task_handle_t {} = {};\n", pad, ht, v));
-                        ht
-                    };
+                    let v = self.emit_expr(inner, f, indent, prelude);
+                    let ht = self.fresh_tmp("ath");
+                    prelude.push_str(&format!("{}isurus_task_handle_t {} = {};\n", pad, ht, v));
+                    let hv = ht;
                     (hv, rt)
                 };
                 let raw = self.fresh_tmp("araw");
                 let rc = self.fresh_tmp("arc");
                 prelude.push_str(&format!(
-                    "{}void* {} = NULL;\n{}int {} = isurus_async_await(&{}, &{}, -1, NULL);\n{}isurus_task_handle_release(&{});\n",
-                    pad, raw, pad, rc, h_var, raw, pad, h_var
+                    "{}void* {} = NULL;\n{}int {} = isurus_async_await(&{}, &{}, -1, NULL);\n{}if ({} == ISURUS_ASYNC_AWAITED) isurus_task_fail(\"task was already awaited\");\n",
+                    pad, raw, pad, rc, h_var, raw, pad, rc
                 ));
                 if ret_ty == Type::Unit {
                     prelude.push_str(&format!("{}(void){};\n{}(void){};\n", pad, rc, pad, raw));
@@ -9526,7 +10049,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     let pad = "    ".repeat(indent);
                     let env_tmp = self.fresh_tmp("cenv");
                     prelude.push_str(&format!(
-                        "{pad}{env_struct_name}* {env_tmp} = ({env_struct_name}*)malloc(sizeof({env_struct_name}));\n                         {pad}if (!{env_tmp}) isurus_oom();\n                         {pad}{env_tmp}->hdr.rc = 1;\n                         {pad}{env_tmp}->hdr.drop = {env_drop_name};\n                         {pad}(void)isurus_rc_add(&isurus_rc_live_allocs, 1);\n"
+                        "{pad}{env_struct_name}* {env_tmp} = ({env_struct_name}*)malloc(sizeof({env_struct_name}));\n                         {pad}if (!{env_tmp}) isurus_oom();\n                         {pad}{env_tmp}->hdr.rc = 1;\n                         {pad}{env_tmp}->hdr.drop = {env_drop_name};\n                         {pad}ISURUS_COUNT_LIVE(1);\n"
                     ));
                     for cap in &captures {
                         if self.is_managed_ty(&cap.ty) {

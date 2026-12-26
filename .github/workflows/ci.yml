@@ -30,6 +30,12 @@ on:
         required: false
         default: false
         type: boolean
+      macos_runner:
+        description: "macOS runner (use macos-15-intel when arm64 machines are short)"
+        required: false
+        default: macos-15
+        type: choice
+        options: [ macos-15, macos-15-intel ]
       run_db_integration:
         description: "Also run live Postgres & Redis service-container tests"
         required: false
@@ -304,9 +310,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ macos-15, windows-latest ]
+        os: [ "${{ inputs.macos_runner || 'macos-15' }}", windows-latest ]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -316,11 +322,19 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-          key: ${{ runner.os }}-cargo-dev-o1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'build.rs') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-dev-o1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'build.rs') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-dev-o1-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-dev-o1-
       - name: Build and run core tests
+        shell: bash # stops at the first failing command; PowerShell would not
         run: |
           cargo build --locked --bin isurus
           cargo test --locked --bin isurus
           cargo test --locked --test integration v24_async_io_reactor
+      - name: Run backend and language tests
+        shell: bash
+        run: |
+          cargo test --locked --no-fail-fast \
+            --test http_serve --test pg_driver --test task_handles --test cross_thread_values \
+            --test derive_json --test argon2id --test early_exit_temps --test trait_methods \
+            --test recursive_types --test vec_mutation

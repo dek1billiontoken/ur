@@ -1,13 +1,17 @@
 //! Which user types refer to themselves, and whether the way they do it is allowed.
 //!
-//! A struct or enum may refer to itself, directly or through other types, when
-//! every such cycle passes through a `vec[...]` or a `map[K, ...]` value. Those
-//! are copy-on-write values, so no value can contain itself. A cycle without
-//! one has no finite size, and a cycle through a shared handle (`chan`, `task`,
-//! `iter`, a function) is not covered by that argument.
+//! A struct or enum may refer to itself, directly or through other types, if it
+//! still has a finite value: a struct needs every field, an enum one variant and
+//! `res` one side, while `opt`, `vec` and `map` can be empty. A cycle through a
+//! shared handle (`chan`, `task`, `iter`, a function) is not allowed.
+//!
+//! `vec` and `map` already keep their contents on the heap. A cycle that runs
+//! only through fields, payloads, `opt` and `res` has no finite layout, so the
+//! `opt`, `res` and enum payload slots on it are boxed: each holds a pointer to
+//! a reference-counted cell that is never written after it is built.
 
 use crate::ast::{Module, Span, Type};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How one declared type refers to another. Ordered: a later kind wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,7 +29,7 @@ pub struct BadCycle {
     pub name: String,
     pub next: String,
     pub span: Span,
-    /// The handle on the cycle, or `None` when the type has no finite size.
+    /// The handle on the cycle, or `None` when the type has no finite value.
     pub handle: Option<&'static str>,
 }
 
@@ -35,6 +39,8 @@ pub struct TypeGraph {
     recursive: HashSet<String>,
     /// Types whose values can hold a recursive type, including the recursive ones.
     deep: HashSet<String>,
+    /// The component of each type on a cycle with no `vec` or `map` on it.
+    inline_cycle: HashMap<String, usize>,
 }
 
 type Edges = BTreeMap<String, Vec<(String, Edge)>>;
@@ -153,11 +159,64 @@ fn components<'a>(edges: &'a Edges, keep: impl Fn(Edge) -> bool) -> BTreeMap<&'a
     comp
 }
 
-/// The cycles to report: at most one per component, the infinite size first.
+/// True if some value of `ty` can be built from the types known to have one.
+fn has_value(ty: &Type, known: &HashSet<&str>) -> bool {
+    match ty {
+        Type::Named(n) => known.contains(n.as_str()),
+        Type::GenericInst(n, _) => known.contains(n.as_str()),
+        Type::Res(a, b) => has_value(a, known) || has_value(b, known),
+        Type::Secret(i)
+        | Type::Untrusted(i)
+        | Type::Canary(i)
+        | Type::Uncertain(i)
+        | Type::Tensor(i, _) => has_value(i, known),
+        // `opt`, `vec` and `map` can be empty. Handles are checked separately.
+        _ => true,
+    }
+}
+
+/// The declared types that have at least one finite value (least fixpoint).
+fn inhabited(module: &Module) -> HashSet<&str> {
+    let declared: HashSet<&str> = module
+        .structs
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(module.enums.iter().map(|e| e.name.as_str()))
+        .collect();
+    let mut known: HashSet<&str> = HashSet::new();
+    // A name with no declaration here is not this check's problem.
+    let has = |ty: &Type, known: &HashSet<&str>| match ty {
+        Type::Named(n) if !declared.contains(n.as_str()) => true,
+        _ => has_value(ty, known),
+    };
+    loop {
+        let before = known.len();
+        for s in &module.structs {
+            if s.fields.iter().all(|f| has(&f.ty, &known)) {
+                known.insert(s.name.as_str());
+            }
+        }
+        for e in &module.enums {
+            if e.variants.is_empty()
+                || e.variants
+                    .iter()
+                    .any(|v| v.payload.as_ref().is_none_or(|ty| has(ty, &known)))
+            {
+                known.insert(e.name.as_str());
+            }
+        }
+        if known.len() == before {
+            return known;
+        }
+    }
+}
+
+/// The cycles to report: at most one per component, the missing value first.
 pub fn bad_cycles(module: &Module) -> Vec<BadCycle> {
     let (edges, spans) = edges_of(module);
     let inline = components(&edges, |k| k == Edge::Inline);
     let all = components(&edges, |_| true);
+    let known = inhabited(module);
     let mut reported = HashSet::new();
     let mut out = Vec::new();
     for infinite in [true, false] {
@@ -168,7 +227,11 @@ pub fn bad_cycles(module: &Module) -> Vec<BadCycle> {
                 }
                 let comp = if infinite { &inline } else { &all };
                 let bad = match kind {
-                    Edge::Inline => infinite,
+                    Edge::Inline => {
+                        infinite
+                            && !known.contains(name.as_str())
+                            && !known.contains(next.as_str())
+                    }
                     Edge::Handle(_) => !infinite,
                     Edge::Container => false,
                 };
@@ -187,6 +250,19 @@ pub fn bad_cycles(module: &Module) -> Vec<BadCycle> {
         }
     }
     out
+}
+
+/// True when `ty` is a user type stored directly, with no `opt` or `res` around it.
+fn is_direct(ty: &Type) -> bool {
+    match ty {
+        Type::Named(_) | Type::GenericInst(_, _) => true,
+        Type::Secret(i)
+        | Type::Untrusted(i)
+        | Type::Canary(i)
+        | Type::Uncertain(i)
+        | Type::Tensor(i, _) => is_direct(i),
+        _ => false,
+    }
 }
 
 impl TypeGraph {
@@ -221,7 +297,41 @@ impl TypeGraph {
                 }
             }
         }
-        TypeGraph { recursive, deep }
+        let inline = components(&edges, |k| k == Edge::Inline);
+        let mut size: BTreeMap<usize, usize> = BTreeMap::new();
+        for id in inline.values() {
+            *size.entry(*id).or_default() += 1;
+        }
+        let inline_cycle = edges
+            .iter()
+            .filter(|(n, out)| {
+                size[&inline[n.as_str()]] > 1
+                    || out.iter().any(|(d, k)| d == *n && *k == Edge::Inline)
+            })
+            .map(|(n, _)| (n.clone(), inline[n.as_str()]))
+            .collect();
+        TypeGraph {
+            recursive,
+            deep,
+            inline_cycle,
+        }
+    }
+
+    /// True when the field (`is_field`) or enum payload of type `ty` in `owner`
+    /// is stored behind a box. A field that is a type itself never is: it is the
+    /// `opt`, `res` or payload elsewhere on the cycle that gets the box.
+    pub fn is_boxed(&self, owner: &str, is_field: bool, ty: &Type) -> bool {
+        let Some(component) = self.inline_cycle.get(owner) else {
+            return false;
+        };
+        if is_field && is_direct(ty) {
+            return false;
+        }
+        let mut reached = Vec::new();
+        collect(ty, Edge::Inline, &mut reached);
+        reached
+            .iter()
+            .any(|(n, k)| *k == Edge::Inline && self.inline_cycle.get(n) == Some(component))
     }
 
     pub fn is_recursive(&self, name: &str) -> bool {

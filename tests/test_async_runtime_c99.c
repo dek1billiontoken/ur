@@ -504,6 +504,104 @@ static void test_shutdown_cancel_pending(void) {
     printf("[PASS] test_shutdown_cancel_pending\n");
 }
 
+/* ============================================================================
+ * Test 7: one await per task, through any copy of the handle
+ * ============================================================================ */
+
+static void* echo_fn(void* raw, isurus_cancel_token_t* cancel) {
+    (void)cancel;
+    return raw;
+}
+
+typedef struct {
+    isurus_task_handle_t h;
+    int                  won;
+} claim_arg_t;
+
+static void* claim_fn(void* raw, isurus_cancel_token_t* cancel) {
+    claim_arg_t* a = (claim_arg_t*)raw;
+    void* res = NULL;
+    int rc = isurus_async_await(&a->h, &res, -1, NULL);
+    (void)cancel;
+    assert(rc == ISURUS_ASYNC_OK || rc == ISURUS_ASYNC_AWAITED);
+    a->won = rc == ISURUS_ASYNC_OK;
+    return NULL;
+}
+
+typedef struct {
+    isurus_async_runtime_t* rt;
+    int                     depth;
+} tree_arg_t;
+
+/* Each node awaits two children, far deeper than the pool is wide. */
+static void* tree_fn(void* raw, isurus_cancel_token_t* cancel) {
+    tree_arg_t* a = (tree_arg_t*)raw;
+    tree_arg_t child;
+    isurus_task_handle_t l, r;
+    void* lv = NULL;
+    void* rv = NULL;
+    (void)cancel;
+    if (a->depth == 0) return (void*)(intptr_t)1;
+    child.rt = a->rt;
+    child.depth = a->depth - 1;
+    l = isurus_async_spawn_or_run(a->rt, tree_fn, &child);
+    r = isurus_async_spawn_or_run(a->rt, tree_fn, &child);
+    assert(isurus_async_await(&l, &lv, -1, NULL) == ISURUS_ASYNC_OK);
+    assert(isurus_async_await(&r, &rv, -1, NULL) == ISURUS_ASYNC_OK);
+    return (void*)((intptr_t)lv + (intptr_t)rv);
+}
+
+static void test_single_claim(void) {
+    enum { N = 2000 };
+    isurus_async_runtime_t rt;
+    isurus_task_handle_t first, copy, idle;
+    tree_arg_t tree;
+    void* res = NULL;
+    int i;
+
+    assert(isurus_async_runtime_init(&rt, 4, 16) == ISURUS_ASYNC_OK);
+
+    first = isurus_async_spawn_or_run(&rt, echo_fn, (void*)(intptr_t)7);
+    copy = first;
+    assert(isurus_async_await(&first, &res, -1, NULL) == ISURUS_ASYNC_OK);
+    assert((intptr_t)res == 7);
+    assert(isurus_async_await(&first, &res, -1, NULL) == ISURUS_ASYNC_AWAITED);
+    /* The state is reused; the old handle must not see the new task. */
+    idle = isurus_async_spawn_or_run(&rt, echo_fn, (void*)(intptr_t)8);
+    assert(isurus_async_await(&copy, &res, -1, NULL) == ISURUS_ASYNC_AWAITED);
+    isurus_task_handle_release(&copy);
+    assert(isurus_async_await(&idle, &res, -1, NULL) == ISURUS_ASYNC_OK);
+    assert((intptr_t)res == 8);
+
+    for (i = 0; i < N; i++) {
+        isurus_task_handle_t target = isurus_async_spawn_or_run(&rt, echo_fn, NULL);
+        claim_arg_t a, b;
+        isurus_task_handle_t ha, hb;
+        a.h = target;
+        b.h = target;
+        a.won = b.won = 0;
+        ha = isurus_async_spawn_or_run(&rt, claim_fn, &a);
+        hb = isurus_async_spawn_or_run(&rt, claim_fn, &b);
+        assert(isurus_async_await(&ha, NULL, -1, NULL) == ISURUS_ASYNC_OK);
+        assert(isurus_async_await(&hb, NULL, -1, NULL) == ISURUS_ASYNC_OK);
+        assert(a.won + b.won == 1);
+    }
+
+    tree.rt = &rt;
+    tree.depth = 10;
+    first = isurus_async_spawn_or_run(&rt, tree_fn, &tree);
+    assert(isurus_async_await(&first, &res, -1, NULL) == ISURUS_ASYNC_OK);
+    assert((intptr_t)res == 1024);
+
+    isurus_async_runtime_shutdown(&rt, 1);
+
+    /* A task that cannot be queued runs on the caller. */
+    first = isurus_async_spawn_or_run(&rt, echo_fn, (void*)(intptr_t)9);
+    assert(isurus_async_await(&first, &res, -1, NULL) == ISURUS_ASYNC_OK);
+    assert((intptr_t)res == 9);
+    printf("[PASS] test_single_claim\n");
+}
+
 int main(void) {
     printf("=== Isurus Async Runtime C99 Suite (backend=%s) ===\n", ISURUS_ASYNC_BACKEND_NAME);
     test_work_stealing_1200_tasks();
@@ -512,6 +610,7 @@ int main(void) {
     test_select_first();
     test_tcp_loopback_fanout();
     test_shutdown_cancel_pending();
+    test_single_claim();
     printf("=== ALL TESTS PASSED ===\n");
     return 0;
 }

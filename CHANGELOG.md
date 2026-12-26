@@ -5,6 +5,41 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 
 ## [Unreleased]
 
+### Added
+- `crypto_argon2id(password, salt, memory_kib, passes)`: Argon2id (RFC 9106) for passwords (`tests/argon2id.rs`). `crypto_kdf` is not memory-hard and is not meant for them.
+- `examples/backend_api`: a notes API with login, PostgreSQL and concurrent requests, its specification, a conformance test and a load generator. `bench/backend_api` has the same API in Go and Rust.
+- PostgreSQL for backends: a connection pool (`pg_pool`, `pg_acquire`, `pg_release`), parameterised statements (`pg_exec`), transactions (`pg_begin`, `pg_commit`, `pg_rollback`), `NULL`-aware rows, `#[derive(Row)]`, SCRAM-SHA-256 sign-in and optional verified TLS through OpenSSL (`tests/pg_driver.rs`, `examples/pg_backend.isr`).
+- Recursion through `opt[...]`, `res[...]` and enum payloads, with no new syntax: `struct Tree { left: opt[Tree] }`, `enum Expr { Neg(Expr) }`. The compiler boxes what needs a box (`tests/recursive_types.rs`). `E228_CYCLIC_TYPE` is now for types with no finite value and for cycles through shared handles.
+- A concurrent HTTP server: `httpd_listen`, `httpd_port`, `httpd_serve`, `httpd_stop` and the built-in module `http_server` (types, replies, routing with path parameters). The handler is written in Isurus and runs on worker threads; request data is `untrusted[str]`; limits, timeouts and graceful shutdown are built in (`tests/http_serve.rs`, `examples/v34_http_json_api.isr`). All four need `Net.Listen`.
+
+### Changed
+- Threads that work with `str` values no longer wait for one global lock. A program that splits and joins strings on four threads ran about 9 times faster in our test. Single-threaded speed is unchanged.
+- PostgreSQL connections keep up to 64 statements prepared (`prepare=0` turns it off).
+- `vec`, `map`, and structs, enums, `opt`, `res` and channels holding them may now be passed to `spawn` (both forms). Nothing is copied at the boundary; a write copies a buffer that is still shared (`tests/cross_thread_values.rs`).
+- `E215_NON_SEND_SPAWN_ARG` now says which value may not cross, and why. It now also rejects a `fn` argument whose closure may have captured an iterator, a `dyn` value, a raw pointer or a `linear` value in a `vec` or `map`.
+- Programs that do not call `rc_reuses()` no longer count in-place reuses. With several threads writing vectors, that shared counter took most of the run time.
+- `pg_query` now refuses a host that is not in `[policy].allow_hosts`.
+
+### Fixed
+- `return` inside a `match` arm or `for` body no longer leaks the temporary values of the `match` or `for` head, as in `match pg_exec(db, sql, []) { Ok(_) => return 1, ... }`.
+- A local variable named like a top-level function was compiled as that function, and the C did not build.
+- `reactor_server_*` sockets had no timeouts, so as many silent clients as workers stopped the server, and large replies could be cut off.
+- JSON text with an escaped U+0000 (`"a\u0000b"`) is no longer cut short at that point. A derived `_from_json` returns an error for such a value, `json_get_str` returns `None`, and such a key matches nothing.
+- `json_is_valid` and derived `_from_json` now reject invalid UTF-8, as RFC 8259 requires.
+- `json_escape`, `json_quote` and derived `_to_json` now write U+FFFD for each byte that is not valid UTF-8. Before, they passed it through and the result was not valid JSON.
+- The build cache now takes `CC` and the `ISURUS_*` build variables into account. Before, a build with `ISURUS_CC_FLAGS` set, for example for TLS or a sanitizer, could return an older binary built without those flags.
+- `let t = spawn x` for a variable, field or element now takes its own reference to the value.
+- The result of a `spawn f(x)` statement is now released.
+- `pre` clauses on trait methods are now checked. Before, they were accepted and ignored.
+- A trait method called on a temporary, such as `make().total()`, no longer leaks the temporary (`tests/trait_methods.rs`).
+- A trait method that returns a struct no longer fails to compile with gcc.
+- Discarding the result of a program function call, such as `f()?`, no longer leaks a returned `vec`, `res` or struct value.
+- Awaiting a task twice, through the handle or a copy of it, no longer reads freed memory or returns zero. The program stops with `ISURUS CONCURRENCY FAILURE: task was already awaited` (exit `104`). The same applies after `async_timeout_task` and `async_race_2`.
+- A task that could not be queued was dropped silently. It now runs on the thread that spawned it.
+- Tasks that await their own subtasks no longer deadlock when they outnumber the 8 pool threads.
+- A task that spawns while `main` is returning, and a runtime failure inside a task, no longer hang the program.
+- `vec[Task[T]]` and structs with a `Task` field now compile.
+
 ## [3.3.1] - 2026-12-26
 
 ### Added

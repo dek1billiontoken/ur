@@ -93,6 +93,28 @@ static void check_decode_eq(const char* token, const char* expected, const char*
     free(dec);
 }
 
+/* Uses the decoder of the regex code, so it does not share a bug with the JSON writer. */
+static char* utf8_or_replacement(const char* s) {
+    size_t n = strlen(s), i = 0, j = 0;
+    char* out = (char*)malloc(n * 3u + 1u);
+    if (!out) abort();
+    while (i < n) {
+        uint32_t cp = 0;
+        size_t k = 0;
+        if (isurus_utf8_decode_strict((const unsigned char*)s + i, n - i, &cp, &k)) {
+            memcpy(out + j, s + i, k);
+            i += k;
+            j += k;
+        } else {
+            memcpy(out + j, "\xEF\xBF\xBD", 3u);
+            i++;
+            j += 3u;
+        }
+    }
+    out[j] = '\0';
+    return out;
+}
+
 static void test_nesting_depth(void) {
     const int depths[] = {
         1, 2, 16, ISURUS_MAX_JSON_DEPTH - 1, ISURUS_MAX_JSON_DEPTH,
@@ -226,7 +248,7 @@ static void test_malformed_unicode_and_escapes(void) {
     check_decode_eq("\"\\uDC00\\uD800\"", "\xEF\xBF\xBD\xEF\xBF\xBD", "decode swapped surrogates -> U+FFFD U+FFFD");
     check_decode_eq("\"\\uD83D\\u0041\"", "\xEF\xBF\xBD" "A", "decode high surrogate + ASCII");
     check_decode_eq("\"\\uD83D\\uD83D\\uDE00\"", "\xEF\xBF\xBD\xF0\x9F\x98\x80", "decode high + valid pair");
-    check_decode_eq("\"\\u0000\"", "", "decode \\u0000 produces leading NUL safely");
+    check_decode_eq("\"\\u0000\"", "\xEF\xBF\xBD", "decode \\u0000 gives U+FFFD and cuts nothing");
     /* Direct decode of truncated escape inside quotes (defensive path) */
     check_decode_eq("\"\\u12\"", "?", "decode truncated \\u inside quotes");
     check_decode_eq("\"\\q\"", "?", "decode unknown escape inside quotes");
@@ -487,7 +509,11 @@ static void test_prng_fuzz_1000(void) {
                     CHECK(0, "fuzz strbuf_push_json_str produced invalid JSON");
                 } else {
                     dec = isurus_jx_decode_string(enc, enc + strlen(enc));
-                    if (!dec || strcmp(dec, buf) != 0) {
+                    /* Valid UTF-8 comes back unchanged; each other byte is U+FFFD. */
+                    char* want = utf8_or_replacement(buf);
+                    int same = dec && strcmp(dec, want) == 0;
+                    free(want);
+                    if (!same) {
                         g_bugs_found++;
                         CHECK(0, "fuzz strbuf_push_json_str roundtrip mismatch");
                     }

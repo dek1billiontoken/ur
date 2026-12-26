@@ -676,6 +676,32 @@ fn feed_compiler_fingerprint(h: &mut Sha256, compiler_version: &str) {
     }
 }
 
+/// Feeds the environment that selects the C compiler and its flags. Without it,
+/// a build with `ISURUS_CC_FLAGS=-fsanitize=thread` or with TLS turned on would
+/// reuse a binary built without them. Every `ISURUS_*` variable counts, so a
+/// new one is covered by default, except those that cannot change the output.
+fn feed_build_env(h: &mut Sha256) {
+    const NO_EFFECT: [&str; 5] = [
+        "ISURUS_NO_CACHE",
+        "ISURUS_DISPLAY",
+        "ISURUS_SIGNING_KEY",
+        "ISURUS_REGISTRY",
+        "ISURUS_REGISTRY_MIRROR",
+    ];
+    let mut vars: Vec<(String, String)> = std::env::vars_os()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+        .filter(|(k, v)| {
+            !v.is_empty()
+                && (k == "CC" || (k.starts_with("ISURUS_") && !NO_EFFECT.contains(&k.as_str())))
+        })
+        .collect();
+    vars.sort();
+    for (k, v) in &vars {
+        feed(h, "env-name", k.as_bytes());
+        feed(h, "env-value", v.as_bytes());
+    }
+}
+
 /// Computes the build fingerprint. Returns `None` if the root source cannot be
 /// read (cache is bypassed and the compiler reports the error).
 #[allow(clippy::too_many_arguments)]
@@ -706,6 +732,7 @@ pub fn compute_fingerprint(
     for f in flags {
         feed(&mut h, "flag", f.as_bytes());
     }
+    feed_build_env(&mut h);
 
     feed_file_tree(&mut h, "root", root);
 

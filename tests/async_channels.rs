@@ -204,12 +204,12 @@ fn main() -> unit uses [IO] {
 fn chan_non_send_element_rejected_by_e215() {
     let src = r#"
 mod chan_e215
-fn worker(ch: chan[vec[i64]]) -> unit {
+fn worker(ch: chan[ptr]) -> unit {
     chan_close(ch)
 }
 
 fn main() -> unit {
-    let ch: chan[vec[i64]] = chan_new(2)
+    let ch: chan[ptr] = chan_new(2)
     scope {
         spawn worker(ch)
     }

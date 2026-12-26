@@ -179,7 +179,7 @@ AUDIT DIFF report -> report (risks: 2, total changes: 2)
 
 In CI, add `--autonomy-gate`. It exits with 0 if the change adds no capabilities and weakens no contracts, and 2 if a person should look.
 
-More programs are in [`examples/`](examples/), including [agent tools that stay harmless when the agent is fooled](examples/agent_tools/README.md), an [MCP firewall](examples/mcp_firewall/README.md) and an [API service](examples/api_service_kit/README.md).
+More programs are in [`examples/`](examples/), including [agent tools that stay harmless when the agent is fooled](examples/agent_tools/README.md), an [MCP firewall](examples/mcp_firewall/README.md), an [API service](examples/api_service_kit/README.md) and a [backend with login, PostgreSQL and concurrent requests](examples/backend_api/), [measured against Go and Rust](bench/backend_api/README.md).
 
 ## Use it with an AI agent
 
@@ -249,7 +249,7 @@ The SQLite and PostgreSQL packages call the native C libraries. To publish your 
 ## Known limits
 
 - **Cryptography:** no independent third-party audit covers Isurus's cryptography yet and Isurus is not FIPS validated. `runtime/isurus_crypto_audited.h` routes BLAKE2b (RFC 7693), XChaCha20-Poly1305 AEAD, and Argon2id (RFC 9106) through pinned [Monocypher 4.0.2](runtime/vendor/README.md) (with optional libsodium Argon2id); ML-KEM-768, ML-DSA-65, and X25519 come from pinned upstream sources. See the [Cryptography Audit Package](docs/CRYPTO_AUDIT_PACKAGE.md).
-- **Passwords:** use `isurus_crypto_kdf_argon2` (defaults to **Argon2id**, 64 MiB, 3 passes) for password hashing; legacy `crypto_kdf` is not memory-hard and is for non-password key derivation only.
+- **Passwords:** use `crypto_argon2id` for password hashing, as in the [example backend](examples/backend_api/); legacy `crypto_kdf` is not memory-hard and is for non-password key derivation only.
 - **Capabilities are not an OS sandbox.** The compiler checks Isurus code. C code called through `FFI` and programs started through `Proc` have all the privileges of your process.
 - **`trust(...)` is your promise.** The compiler doesn't check that you validated the value first.
 - **Fuzzing is not proof.** A clean `isurus fuzz` means it found no failing input, not that none exists.

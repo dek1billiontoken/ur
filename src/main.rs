@@ -7,6 +7,7 @@ mod cache;
 mod cap_diff;
 mod cc;
 mod cross;
+mod pg;
 mod pqc;
 mod checker;
 mod codegen_c;

@@ -90,6 +90,22 @@ fn make_binding(root: PathBuf, aliases: BTreeMap<String, PathBuf>) -> PackageBin
     }
 }
 
+/// Modules built into the compiler. A local file or a declared dependency with
+/// the same name wins over the built-in copy.
+const BUILTIN_MODULES: &[(&str, &str, &str)] = &[(
+    "http_server",
+    "<builtin>/http_server.isr",
+    include_str!("../packages/http_server/lib.isr"),
+)];
+
+fn builtin_module_path(name: &str) -> Option<PathBuf> {
+    BUILTIN_MODULES.iter().find(|m| m.0 == name).map(|m| PathBuf::from(m.1))
+}
+
+fn builtin_module_source(path: &Path) -> Option<&'static str> {
+    BUILTIN_MODULES.iter().find(|m| Path::new(m.1) == path).map(|m| m.2)
+}
+
 /// Loads a root `.isr` file and all transitively imported modules in topological DAG order.
 /// Enforces no circular imports (E211_CIRCULAR_IMPORT) and resolves `<name>.isr` relative
 /// to the importing file's directory, then declared package aliases from `LoadContext`.
@@ -109,7 +125,10 @@ pub fn collect_module_files(root_path: &str, ctx: Option<&LoadContext>) -> Vec<P
 
     dfs_load(&root, ctx, &mut visiting, &mut visited, &mut loaded, &mut diags);
     visited.insert(canonical_or_raw(&root));
-    let mut out: Vec<PathBuf> = visited.into_iter().collect();
+    let mut out: Vec<PathBuf> = visited
+        .into_iter()
+        .filter(|p| builtin_module_source(p).is_none())
+        .collect();
     out.sort();
     out
 }
@@ -443,7 +462,11 @@ fn dfs_load(
     }
 
     let path_str = path.to_string_lossy().to_string();
-    let src = match fs::read_to_string(path) {
+    let read = match builtin_module_source(path) {
+        Some(src) => Ok(src.to_string()),
+        None => fs::read_to_string(path),
+    };
+    let src = match read {
         Ok(s) => s,
         Err(e) => {
             diags.push(Diagnostic::new(
@@ -505,6 +528,9 @@ fn dfs_load(
             }
             (true, None) => sibling,
             (false, Some(target)) => target,
+            (false, None) if builtin_module_path(&imp.name).is_some() => {
+                PathBuf::from(format!("<builtin>/{}.isr", imp.name))
+            }
             (false, None) => {
                 let mut msg = format!(
                     "imported module '{}' not found (expected '{}' or a declared dependency alias)",

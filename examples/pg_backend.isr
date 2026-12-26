@@ -1,0 +1,100 @@
+mod pg_backend
+
+// A small PostgreSQL backend: a table, parameters, rows into a struct, and a
+// transaction.
+//
+//   PG_PW=secret isurus build examples/pg_backend.isr -o pg_backend && ./pg_backend
+//
+// PG_HOST, PG_PORT, PG_USER and PG_DB default to 127.0.0.1, 5432, postgres, postgres.
+#[derive(Row)]
+struct Account {
+    id: i64,
+    owner: str,
+    nick: opt[str],
+    balance: i64,
+}
+
+fn setting(name: str, fallback: str) -> str
+    uses [Env]
+{
+    return env_get(name).unwrap_or(fallback)
+}
+
+fn show(db: i64) -> res[i64, str]
+    uses [Net, IO]
+{
+    let found = pg_exec(db, "select id, owner, nick, balance from example_accounts order by id", [])?
+    for row in found.rows {
+        let a = Account_from_row(row)?
+        match a.nick {
+            Some(n) => print(f"{a.id} {a.owner} ({n}) balance={a.balance}"),
+            None => print(f"{a.id} {a.owner} balance={a.balance}"),
+        }
+    }
+    return Ok(found.rows.len())
+}
+
+// Both updates happen or neither does. Releasing the connection with the
+// transaction still open rolls it back.
+fn transfer(conn: i64, payer: i64, payee: i64, amount: i64) -> res[bool, str]
+    uses [Net]
+{
+    pg_begin(conn)?
+    let debit = pg_exec(conn, "update example_accounts set balance = balance - $1 where id = $2 and balance >= $1", [pg_int(amount), pg_int(payer)])?
+    if debit.affected != 1 {
+        return Err("insufficient funds")
+    }
+    pg_exec(conn, "update example_accounts set balance = balance + $1 where id = $2", [pg_int(amount), pg_int(payee)])?
+    return pg_commit(conn)
+}
+
+fn try_transfer(db: i64, amount: i64)
+    uses [Net, IO]
+{
+    match pg_acquire(db) {
+        Ok(conn) => {
+            match transfer(conn, 1, 2, amount) {
+                Ok(_) => print("transfer ok"),
+                Err(e) => print(f"transfer failed: {e}"),
+            }
+            pg_release(conn)
+        }
+        Err(e) => print(e),
+    }
+}
+
+fn run(db: i64) -> res[i64, str]
+    uses [Net, IO]
+{
+    pg_exec(db, "drop table if exists example_accounts", [])?
+    pg_exec(db, "create table example_accounts (id int8 primary key, owner text not null, nick text, balance int8 not null)", [])?
+    // Values travel apart from the SQL text, so untrusted input is safe here.
+    let name: untrusted[str] = untrusted("Grace")
+    let made = pg_exec(db, "insert into example_accounts values ($1, $2, $3, $4), ($5, $6, $7, $8)", [pg_int(1), pg_text("Ada"), pg_text("countess"), pg_int(100), pg_int(2), pg_text(name), pg_null(), pg_int(50)])?
+    print(f"inserted {made.affected}")
+    show(db)?
+    try_transfer(db, 500)
+    try_transfer(db, 30)
+    pg_exec(db, "update example_accounts set nick = null", [])?
+    show(db)?
+    pg_exec(db, "drop table example_accounts", [])?
+    return Ok(0)
+}
+
+fn main()
+    uses [Net, IO, Env]
+{
+    let port = json_parse_i64(setting("PG_PORT", "5432")).unwrap_or(5432)
+    let password = secret(setting("PG_PW", ""))
+    match pg_pool(setting("PG_HOST", "127.0.0.1"), port, setting("PG_USER", "postgres"), setting("PG_DB", "postgres"), password, "max=4") {
+        Ok(db) => {
+            match run(db) {
+                Ok(_) => {
+                }
+                Err(e) => print(e),
+            }
+            pg_pool_close(db)
+        }
+        Err(e) => print(e),
+    }
+}
