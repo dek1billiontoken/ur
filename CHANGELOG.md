@@ -5,22 +5,23 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 
 ## [Unreleased]
 
+### Added
+- PostgreSQL for backends: a connection pool (`pg_pool`, `pg_acquire`, `pg_release`), parameterised statements (`pg_exec`), transactions (`pg_begin`, `pg_commit`, `pg_rollback`), `NULL`-aware rows, `#[derive(Row)]`, SCRAM-SHA-256 sign-in and optional verified TLS through OpenSSL (`tests/pg_driver.rs`, `examples/pg_backend.isr`).
+- Recursion through `opt[...]`, `res[...]` and enum payloads, with no new syntax: `struct Tree { left: opt[Tree] }`, `enum Expr { Neg(Expr) }`. The compiler boxes what needs a box (`tests/recursive_types.rs`). `E228_CYCLIC_TYPE` is now for types with no finite value and for cycles through shared handles.
+
 ### Changed
 - `vec`, `map`, and structs, enums, `opt`, `res` and channels holding them may now be passed to `spawn` (both forms). Nothing is copied at the boundary; a write copies a buffer that is still shared (`tests/cross_thread_values.rs`).
 - `E215_NON_SEND_SPAWN_ARG` now says which value may not cross, and why. It now also rejects a `fn` argument whose closure may have captured an iterator, a `dyn` value, a raw pointer or a `linear` value in a `vec` or `map`.
 - Programs that do not call `rc_reuses()` no longer count in-place reuses. With several threads writing vectors, that shared counter took most of the run time.
+- `pg_query` now refuses a host that is not in `[policy].allow_hosts`.
 
 ### Fixed
 - `let t = spawn x` for a variable, field or element now takes its own reference to the value.
 - The result of a `spawn f(x)` statement is now released.
-
-### Added
-- Recursion through `opt[...]`, `res[...]` and enum payloads, with no new syntax: `struct Tree { left: opt[Tree] }`, `enum Expr { Neg(Expr) }`. The compiler boxes what needs a box (`tests/recursive_types.rs`). `E228_CYCLIC_TYPE` is now for types with no finite value and for cycles through shared handles.
-
-### Fixed
 - `pre` clauses on trait methods are now checked. Before, they were accepted and ignored.
 - A trait method called on a temporary, such as `make().total()`, no longer leaks the temporary (`tests/trait_methods.rs`).
 - A trait method that returns a struct no longer fails to compile with gcc.
+- Discarding the result of a program function call, such as `f()?`, no longer leaks a returned `vec`, `res` or struct value.
 
 ## [3.3.1] - 2026-12-26
 

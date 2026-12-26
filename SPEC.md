@@ -328,7 +328,7 @@ Existing integer literals in the `i64` range still default to `i64` without an u
 
 ## `#[derive(Json)]` / `@derive(Json)`
 
-- **Syntax & Placement** (`src/parser.rs`): Attach `#[derive(Json)]` or `@derive(Json)` (optional trailing comma inside `(...)` allowed) directly to a `struct` or `enum` declaration. Applying `#[derive(...)]` or `@derive(...)` to `extern fn`, `trait`, `impl`, `fn`, or trait methods is a parse error (`#[derive(...)] is only supported on struct and enum declarations`). Only `Json` is recognized; any other derive name is rejected with `E201_UNKNOWN_SYMBOL` (`unknown derive '<name>' on struct/enum '<Name>'`; patch hint: `supported derives: Json`).
+- **Syntax & Placement** (`src/parser.rs`): Attach `#[derive(Json)]` or `@derive(Json)` (optional trailing comma inside `(...)` allowed) directly to a `struct` or `enum` declaration. Applying `#[derive(...)]` or `@derive(...)` to `extern fn`, `trait`, `impl`, `fn`, or trait methods is a parse error (`#[derive(...)] is only supported on struct and enum declarations`). Only `Json` is recognized on enums, and `Json` and `Row` (see PostgreSQL Built-ins) on structs; any other derive name is rejected with `E201_UNKNOWN_SYMBOL` (`unknown derive '<name>' on struct/enum '<Name>'`; patch hint lists the supported derives).
 - **Generated Functions** (`src/checker.rs`, `src/codegen_c.rs`): For each valid derived type `<T>`, two pure (`uses []`, no capability required) functions are synthesized and forward-declared in C so nested derived types compile in any declaration order:
   - `<T>_to_json(v: <T>) -> str`: Encodes `<T>` as JSON (object with fields in declaration order for structs; `"Variant"` for unit enum variants, `{"Variant": payload}` for single-payload enum variants).
   - `<T>_from_json(raw: str) -> res[<T>, str]`: Strictly validates and decodes JSON into `<T>`.
@@ -351,6 +351,33 @@ Existing integer literals in the `i64` range still default to `i64` without an u
   - `secret[T]` fields/variants: Forbidden and rejected with `E202_TYPE_MISMATCH` (`secret[T] cannot be auto-serialized`).
   - Other unsupported types (e.g., `res[T, E]`, `map[K, V]` where `K != str`, non-derived structs/enums): Rejected with `E202_TYPE_MISMATCH`.
   - Generic structs and generic enums: Rejected with `E202_TYPE_MISMATCH` (`#[derive(Json)] is not supported on generic struct/enum '<T>'`). `src/mono.rs` defers derived generics past monomorphization so `check_and_register_derives` enforces this check (verified in `tests/derive_json.rs`).
+
+## PostgreSQL Built-ins
+
+Full behaviour is in `docs/language.md`.
+
+| Function | Signature | Capability |
+| --- | --- | --- |
+| `pg_pool` | `(host: str, port: i64, user: str, db: str, password: secret[str], options: str) -> res[i64, str]` | `Net` |
+| `pg_pool_close` | `(pool: i64) -> bool` | `Net` |
+| `pg_acquire` | `(pool: i64) -> res[i64, str]` | `Net` |
+| `pg_release` | `(conn: i64) -> bool` | `Net` |
+| `pg_exec` | `(pool_or_conn: i64, sql: str, params: vec[PgParam]) -> res[PgRows, str]` | `Net` |
+| `pg_begin`, `pg_commit`, `pg_rollback` | `(conn: i64) -> res[bool, str]` | `Net` |
+| `pg_text` | `(str \| untrusted[str]) -> PgParam` | pure |
+| `pg_int`, `pg_float`, `pg_bool`, `pg_null` | `(i64)`, `(f64)`, `(bool)`, `()` `-> PgParam` | pure |
+
+```text
+struct PgParam { value: untrusted[str], is_null: bool }
+struct PgRow   { columns: vec[str], values: vec[opt[str]] }
+struct PgRows  { columns: vec[str], rows: vec[PgRow], affected: i64 }
+```
+
+- `net` calls require `uses [Net]`. `pg_pool` and `pg_query` also check `[policy].allow_hosts`.
+- The SQL argument of `pg_exec` rejects `untrusted[...]` (`E223_UNTRUSTED_SINK`). `pg_pool`, `pg_exec` and `pg_text` reject `secret[T]` (`E216_SECRET_LEAK`), except the `password` argument, which requires `secret[str]`.
+- These built-ins cannot be used as values. A program's own function or type with the same name wins.
+- `#[derive(Row)]` on a non-linear, non-generic struct generates `<S>_from_row(PgRow) -> res[S, str]`.
+- Sign-in is SCRAM-SHA-256 with server signature verification. MD5, cleartext and no authentication are each opt-in. Cleartext is never sent unencrypted off loopback.
 
 ## Diagnostic Error Code Catalog (`E2xx` Supplement)
 

@@ -125,6 +125,57 @@ print_i64(await t)     // 6
 | `ai_embed`, `ml_dot`, `ml_cosine_sim` | สร้าง embedding และคำนวณ ML cosine similarity | `AI.Embed` / pure |
 | `human_approve`, `autonomy_budget_check` | ขอการอนุมัติจากมนุษย์เมื่อเกินกรอบ และตรวจโควต้าขั้นตอนอัตโนมัติ | `Human.Approve` / pure |
 
+## PostgreSQL
+
+`examples/pg_backend.isr` เป็นโปรแกรมตัวอย่างครบวงจร: สร้างตาราง ส่งพารามิเตอร์ อ่านแถวเข้า struct และใช้ transaction ส่วน `pg_query` ยังทำงานเหมือนเดิม โค้ดใหม่ควรใช้ pool
+
+| ฟังก์ชัน | ซิกเนเจอร์ | Capability |
+| --- | --- | --- |
+| `pg_pool` | `(host: str, port: i64, user: str, db: str, password: secret[str], options: str) -> res[i64, str]` | `Net` |
+| `pg_pool_close` | `(pool: i64) -> bool` | `Net` |
+| `pg_acquire` | `(pool: i64) -> res[i64, str]` | `Net` |
+| `pg_release` | `(conn: i64) -> bool` | `Net` |
+| `pg_exec` | `(pool_or_conn: i64, sql: str, params: vec[PgParam]) -> res[PgRows, str]` | `Net` |
+| `pg_begin`, `pg_commit`, `pg_rollback` | `(conn: i64) -> res[bool, str]` | `Net` |
+| `pg_text` | `(str \| untrusted[str]) -> PgParam` | pure |
+| `pg_int`, `pg_float`, `pg_bool`, `pg_null` | `(i64)`, `(f64)`, `(bool)`, `()` `-> PgParam` | pure |
+
+```text
+struct PgParam { value: untrusted[str], is_null: bool }
+struct PgRow   { columns: vec[str], values: vec[opt[str]] }
+struct PgRows  { columns: vec[str], rows: vec[PgRow], affected: i64 }
+```
+
+**พารามิเตอร์** เขียน `$1`, `$2` ใน SQL แล้วส่งค่าใน `params` ค่าจะถูกส่งแยกจากข้อความ SQL จึงใช้ค่า `untrusted[str]` ได้อย่างปลอดภัย ถ้า SQL เป็น `untrusted[str]` จะคอมไพล์ไม่ผ่าน (`E223_UNTRUSTED_SINK`) การเรียกหนึ่งครั้งรันได้หนึ่งคำสั่ง
+
+**แถว** ค่าทั้งหมดมาเป็นข้อความ `None` คือ NULL และ `Some("")` คือสตริงว่าง `affected` คือจำนวนแถวที่เซิร์ฟเวอร์รายงาน ใส่ `#[derive(Row)]` บน struct จะได้ `<Struct>_from_row(row) -> res[<Struct>, str]` จับคู่ฟิลด์ตามชื่อคอลัมน์ ชนิดฟิลด์ที่ใช้ได้คือ `i64`, `u8`, `u32`, `u64`, `f32`, `f64`, `bool`, `str`, `secret[str]`, `untrusted[str]` และ `opt[...]` ของชนิดเหล่านี้ ข้อความ error จะบอกชื่อคอลัมน์เมื่อไม่มีคอลัมน์ ชนิดไม่ตรง หรือเป็น NULL ในฟิลด์ที่ไม่ใช่ `opt`
+
+**Pool** หลาย thread หรือ task ใช้ handle ของ pool ร่วมกันได้ ส่วน handle ของ connection ใช้ได้ทีละหนึ่งผู้ใช้ ต้องคืน connection จาก `pg_acquire` ด้วย `pg_release` ทุกครั้ง ภาษาไม่มี destructor ถ้าไม่คืน connection จะค้างอยู่ ถ้าคืนขณะที่ transaction ยังเปิดอยู่ จะถูก rollback connection ที่เสียจะถูกทิ้งและสร้างใหม่ ไม่มีการลองซ้ำให้อัตโนมัติ สถานะของ session เช่น `SET` และตารางชั่วคราวไม่ถูกล้างระหว่างผู้ใช้
+
+**Transaction** ต้องใช้ connection จาก `pg_acquire` คำสั่งที่ทิ้ง transaction ค้างไว้บน handle ของ pool จะได้ error และ `pg_commit` บน transaction ที่ล้มเหลวจะ rollback แล้วคืน `Err`
+
+**ตัวเลือก** `options` เป็น `""` หรือคู่ `key=value` คั่นด้วยช่องว่าง คีย์ที่ไม่รู้จักหรือค่าที่ผิดถือเป็น error
+
+| คีย์ | ค่าเริ่มต้น | ความหมาย |
+| --- | --- | --- |
+| `max` | `4` | จำนวน connection สูงสุด 1 ถึง 256 |
+| `wait_ms` | `5000` | เวลารอ connection ว่างนานสุด |
+| `connect_ms` | `5000` | เวลาจำกัดในการเชื่อมต่อและยืนยันตัวตน |
+| `timeout_ms` | `30000` | เวลาจำกัดต่อหนึ่งคำสั่ง ถ้าเกินจะทิ้ง connection |
+| `max_result_bytes` | `16777216` | ผลลัพธ์ที่ใหญ่กว่านี้เป็น error ไม่มีการตัดทอน |
+| `tls` | `off` | `off` หรือ `verify-full` |
+| `allow_md5` | `0` | ยอมตอบคำขอแบบ MD5 |
+| `allow_cleartext` | `0` | ส่งรหัสผ่านแบบข้อความธรรมดา เฉพาะผ่าน TLS หรือไป loopback |
+| `allow_no_auth` | `0` | ยอมรับเซิร์ฟเวอร์ที่ไม่ถามรหัสผ่านที่ให้ไว้ |
+
+**การยืนยันตัวตน** ใช้ SCRAM-SHA-256 และเซิร์ฟเวอร์ต้องพิสูจน์ว่ารู้รหัสผ่านด้วย ยังไม่มี channel binding (`SCRAM-SHA-256-PLUS`) และไม่มี SASLprep รหัสผ่านที่ไม่ใช่ ASCII อาจถูกปฏิเสธ
+
+**TLS** ค่าเริ่มต้นของ `tls` คือปิด ให้ตั้ง `tls=verify-full` กับเซิร์ฟเวอร์ที่ไม่ได้อยู่บนเครื่องเดียวกัน จะตรวจทั้งใบรับรองและชื่อโฮสต์ ต้องมี OpenSSL ตอน build: `ISURUS_CC_FLAGS=-DISURUS_TLS_ENABLE_OPENSSL ISURUS_CC_LINK_FLAGS="-lssl -lcrypto"` ถ้าไม่มี การเปิด pool จะล้มเหลว ใช้ `SSL_CERT_FILE` ระบุ CA ส่วนตัว
+
+**Policy** `[policy].allow_hosts` มีผลกับโฮสต์ของ `pg_pool` และตอนนี้มีผลกับ `pg_query` ด้วย
+
+**ข้อจำกัด** ไม่มี Unix socket, `COPY`, `LISTEN`/`NOTIFY` หรือค่าแบบ binary การค้นหาชื่อโฮสต์ไม่อยู่ใน `connect_ms` ถ้าโปรแกรมมีฟังก์ชัน `pg_*` หรือชนิด `Pg*` ชื่อเดียวกัน ของโปรแกรมจะถูกใช้แทน
+
 ## รหัส Diagnostic
 
 | รหัส | เงื่อนไขที่ตรวจพบ |

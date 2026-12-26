@@ -184,6 +184,57 @@ Every invariant must have type `bool` (`E202_TYPE_MISMATCH`) and must not depend
 | `ai_embed`, `ml_dot`, `ml_cosine_sim` | Normalized embeddings and native ML vector similarity | `AI.Embed` / pure |
 | `human_approve`, `autonomy_budget_check` | Risk-tiered human escalation and autonomous step budget check | `Human.Approve` / pure |
 
+## PostgreSQL
+
+`examples/pg_backend.isr` is a complete program: a table, parameters, rows into a struct and a transaction. `pg_query` still works as before. New code should use a pool.
+
+| Function | Signature | Capability |
+| --- | --- | --- |
+| `pg_pool` | `(host: str, port: i64, user: str, db: str, password: secret[str], options: str) -> res[i64, str]` | `Net` |
+| `pg_pool_close` | `(pool: i64) -> bool` | `Net` |
+| `pg_acquire` | `(pool: i64) -> res[i64, str]` | `Net` |
+| `pg_release` | `(conn: i64) -> bool` | `Net` |
+| `pg_exec` | `(pool_or_conn: i64, sql: str, params: vec[PgParam]) -> res[PgRows, str]` | `Net` |
+| `pg_begin`, `pg_commit`, `pg_rollback` | `(conn: i64) -> res[bool, str]` | `Net` |
+| `pg_text` | `(str \| untrusted[str]) -> PgParam` | pure |
+| `pg_int`, `pg_float`, `pg_bool`, `pg_null` | `(i64)`, `(f64)`, `(bool)`, `()` `-> PgParam` | pure |
+
+```text
+struct PgParam { value: untrusted[str], is_null: bool }
+struct PgRow   { columns: vec[str], values: vec[opt[str]] }
+struct PgRows  { columns: vec[str], rows: vec[PgRow], affected: i64 }
+```
+
+**Parameters.** Write `$1`, `$2` in the SQL and pass the values in `params`. They are sent apart from the SQL text, so `untrusted[str]` values are safe there. SQL that is `untrusted[str]` does not compile (`E223_UNTRUSTED_SINK`). One call runs one statement.
+
+**Rows.** Values arrive as text. `None` is NULL and `Some("")` is an empty string. `affected` is the row count the server reports. Put `#[derive(Row)]` on a struct to get `<Struct>_from_row(row) -> res[<Struct>, str]`. Fields are matched by column name. Field types are `i64`, `u8`, `u32`, `u64`, `f32`, `f64`, `bool`, `str`, `secret[str]`, `untrusted[str]` and `opt[...]` of these. The error names the column when it is missing, has the wrong type, or is NULL for a field that is not `opt`.
+
+**Pool.** Threads and tasks may share a pool handle. A connection handle belongs to one user at a time. Every connection from `pg_acquire` must be given back with `pg_release`. There are no destructors, so a connection that is not released stays in use. Releasing a connection with an open transaction rolls it back. Broken connections are dropped and replaced. Nothing is retried for you. Session state such as `SET` and temporary tables is not reset between users.
+
+**Transactions.** They need a connection from `pg_acquire`. A statement that leaves a transaction open on a pool handle is an error. `pg_commit` on a failed transaction rolls back and returns `Err`.
+
+**Options.** `options` is `""` or `key=value` pairs separated by spaces. Unknown keys and bad values are errors.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max` | `4` | Most connections, 1 to 256 |
+| `wait_ms` | `5000` | Longest wait for a free connection |
+| `connect_ms` | `5000` | Time limit to connect and sign in |
+| `timeout_ms` | `30000` | Time limit for one statement. The connection is dropped when it passes |
+| `max_result_bytes` | `16777216` | A larger result is an error. It is never cut short |
+| `tls` | `off` | `off` or `verify-full` |
+| `allow_md5` | `0` | Answer an MD5 request |
+| `allow_cleartext` | `0` | Send a cleartext password, only over TLS or to loopback |
+| `allow_no_auth` | `0` | Accept a server that does not ask for the password you gave |
+
+**Sign-in.** SCRAM-SHA-256 is used and the server must prove it knows the password. There is no channel binding (`SCRAM-SHA-256-PLUS`) and no SASLprep, so a non-ASCII password may be refused.
+
+**TLS.** `tls` is off by default. Set `tls=verify-full` for any server that is not on this machine. It checks the certificate and the host name. It needs OpenSSL at build time: `ISURUS_CC_FLAGS=-DISURUS_TLS_ENABLE_OPENSSL ISURUS_CC_LINK_FLAGS="-lssl -lcrypto"`. Without it the pool fails to open. `SSL_CERT_FILE` names a private CA.
+
+**Policy.** `[policy].allow_hosts` applies to the host of `pg_pool`, and now also of `pg_query`.
+
+**Limits.** No Unix sockets, no `COPY`, no `LISTEN`/`NOTIFY`, no binary values. Host name lookup is not covered by `connect_ms`. A program's own `pg_*` function or `Pg*` type with the same name wins over the built-in one.
+
 ## Diagnostic codes
 
 | Code | Condition |
