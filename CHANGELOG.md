@@ -8,6 +8,11 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 ### Added
 - Recursion through `opt[...]`, `res[...]` and enum payloads, with no new syntax: `struct Tree { left: opt[Tree] }`, `enum Expr { Neg(Expr) }`. The compiler boxes what needs a box (`tests/recursive_types.rs`). `E228_CYCLIC_TYPE` is now for types with no finite value and for cycles through shared handles.
 
+### Fixed
+- `pre` clauses on trait methods are now checked. Before, they were accepted and ignored.
+- A trait method called on a temporary, such as `make().total()`, no longer leaks the temporary (`tests/trait_methods.rs`).
+- A trait method that returns a struct no longer fails to compile with gcc.
+
 ## [3.3.1] - 2026-12-26
 
 ### Added

@@ -4470,6 +4470,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 } else {
                     self.out.push_str(" {\n");
                 }
+                self.emit_preconditions(&fclone, &f.name);
                 for s in &f.body {
                     self.emit_stmt(s, &fclone, 1);
                 }
@@ -4490,11 +4491,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 if self.fn_has_frame {
                     self.out.push_str("    isurus_frame_pop();\n");
                 }
-                if matches!(f.ret_ty, Type::Unit) {
-                    self.out.push_str("}\n\n");
-                } else {
-                    self.out.push_str("    return 0;\n}\n\n");
-                }
+                self.out.push_str("}\n\n");
             }
         }
         for f in &self.module.functions {
@@ -4542,19 +4539,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 }
             }
 
-            // Pre-contract assertions
-            for pre in &f.pre {
-                let mut prelude = String::new();
-                let cond_c = self.emit_expr(&pre.expr, f, 1, &mut prelude);
-                self.out.push_str(&prelude);
-                self.out.push_str(&format!(
-                    "    if (!({})) {{ isurus_contract_fail(\"pre\", \"{}\", \"{}\", {}); }}\n",
-                    cond_c,
-                    c_escape(&f.name),
-                    c_escape(&pre.raw),
-                    pre.span.line
-                ));
-            }
+            self.emit_preconditions(f, &f.name);
 
             for stmt in &f.body {
                 self.emit_stmt(stmt, f, 1);
@@ -4833,6 +4818,22 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             }
             ExprKind::Ident(name) => self.is_immortal_str_name(name),
             _ => false,
+        }
+    }
+
+    /// Checks every `pre` clause on entry. `shown_name` is the name reported on failure.
+    fn emit_preconditions(&mut self, f: &FnDecl, shown_name: &str) {
+        for pre in &f.pre {
+            let mut prelude = String::new();
+            let cond_c = self.emit_expr(&pre.expr, f, 1, &mut prelude);
+            self.out.push_str(&prelude);
+            self.out.push_str(&format!(
+                "    if (!({})) {{ isurus_contract_fail(\"pre\", \"{}\", \"{}\", {}); }}\n",
+                cond_c,
+                c_escape(shown_name),
+                c_escape(&pre.raw),
+                pre.span.line
+            ));
         }
     }
 
@@ -9165,7 +9166,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             }
                             format!("{recv_expr}.vtable->{method}({})", call_args.join(", "))
                         } else if let Some(mangled) = self.type_info.resolved_methods.get(&(f.name.clone(), expr.span)).cloned() {
-                            let mut call_args = vec![rc];
+                            let mut call_args = vec![self.maybe_materialize_temp(receiver, rc, indent, prelude)];
                             for a in args {
                                 let raw = self.emit_expr(a, f, indent, prelude);
                                 let arg_c = self.maybe_materialize_temp(a, raw, indent, prelude);
