@@ -21,6 +21,7 @@ mod fuzz;
 mod lexer;
 mod line_map;
 mod loader;
+mod lower;
 mod lockfile;
 mod lsp;
 mod lsp_v31_hints;
@@ -4623,6 +4624,9 @@ fn main() {
                             let m = load_and_parse(&path)
                                 .map(|(_, m)| m)
                                 .unwrap_or_else(|_| ast::Module {
+                                    consts: Vec::new(),
+                                    const_exports: Default::default(),
+                                    const_pins: Default::default(),
                                     name: String::new(),
                                     imports: Vec::new(),
                                     opaque_types: Vec::new(),
@@ -4647,6 +4651,9 @@ fn main() {
                             let m = load_and_parse(&path)
                                 .map(|(_, m)| m)
                                 .unwrap_or_else(|_| ast::Module {
+                                    consts: Vec::new(),
+                                    const_exports: Default::default(),
+                                    const_pins: Default::default(),
                                     name: String::new(),
                                     imports: Vec::new(),
                                     opaque_types: Vec::new(),

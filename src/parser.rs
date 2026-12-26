@@ -3,6 +3,21 @@ use crate::diag::Diagnostic;
 use crate::lexer::{Token, TokenKind};
 
 pub fn parse_module(file: &str, tokens: &[Token]) -> Result<Module, Vec<Diagnostic>> {
+    let mut module = parse_surface(file, tokens)?;
+    // Constants imported from other modules are resolved later, by the loader.
+    let imports = Default::default();
+    let complete = module.imports.is_empty();
+    let diags = crate::lower::lower_module(file, &mut module, &imports, complete);
+    if diags.is_empty() {
+        Ok(module)
+    } else {
+        Err(diags)
+    }
+}
+
+/// Parses without lowering, so the module still mirrors the source text.
+/// Only tools that print source back, such as the formatter, want this.
+pub fn parse_surface(file: &str, tokens: &[Token]) -> Result<Module, Vec<Diagnostic>> {
     let mut p = Parser {
         file: file.to_string(),
         tokens,
@@ -128,6 +143,7 @@ impl<'a> Parser<'a> {
         let mut traits = Vec::new();
         let mut impls = Vec::new();
         let mut functions = Vec::new();
+        let mut consts = Vec::new();
 
         while !matches!(self.peek().kind, TokenKind::Eof) {
             let span = self.peek().span;
@@ -141,6 +157,16 @@ impl<'a> Parser<'a> {
             };
 
             match self.peek().kind {
+                // `const` is a keyword only here, so it stays usable as a name elsewhere.
+                TokenKind::Ident(ref s) if s == "const" => {
+                    if !attrs.derives.is_empty() {
+                        self.err(span, "#[derive(...)] is only supported on struct and enum declarations");
+                    }
+                    self.advance();
+                    if let Some(c) = self.parse_const(is_pub, span) {
+                        consts.push(c);
+                    }
+                }
                 TokenKind::Ident(ref s) if s == "opaque" => {
                     self.advance();
                     if let TokenKind::Ident(ref kw) = self.peek().kind {
@@ -331,6 +357,9 @@ impl<'a> Parser<'a> {
 
         Module {
             name,
+            consts,
+            const_exports: Default::default(),
+            const_pins: Default::default(),
             imports,
             opaque_types,
             links,
@@ -340,6 +369,28 @@ impl<'a> Parser<'a> {
             impls,
             functions,
         }
+    }
+
+    fn parse_const(&mut self, is_pub: bool, span: Span) -> Option<ConstDecl> {
+        let (name, _) = self.expect_ident("constant name")?;
+        if !self.expect(TokenKind::Colon, "':' and a type after the constant name") {
+            return None;
+        }
+        let ty = self.parse_type()?;
+        if !self.expect(TokenKind::Eq, "'='") {
+            return None;
+        }
+        let value = self.parse_expr()?;
+        if self.peek().kind == TokenKind::Semi {
+            self.advance();
+        }
+        Some(ConstDecl {
+            is_pub,
+            name,
+            ty,
+            value,
+            span,
+        })
     }
 
     fn parse_derive_args(&mut self, derives: &mut Vec<String>) {
@@ -1560,32 +1611,63 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Some(Stmt::Break { span: sp })
             }
-            TokenKind::Ident(name) if self.peek_next().kind == TokenKind::Eq => {
+            TokenKind::Ident(name)
+                if self.peek_next().kind == TokenKind::Eq
+                    || compound_op(&self.peek_next().kind).is_some() =>
+            {
                 self.advance();
-                self.advance();
-                let value = self.parse_expr()?;
+                let op_tok = self.advance().clone();
+                let op = compound_op(&op_tok.kind);
+                let mut value = self.parse_expr()?;
+                if let Some(op) = op {
+                    let place = Expr {
+                        kind: ExprKind::Ident(name.clone()),
+                        span: sp,
+                    };
+                    value = compound_value(op, place, value, op_tok.span);
+                }
                 Some(Stmt::Assign {
                     name,
                     value,
+                    op,
                     span: sp,
                 })
             }
             TokenKind::Ident(object) if self.looks_like_field_assign() => {
                 self.advance();
                 let mut fields = Vec::new();
+                let mut place = Expr {
+                    kind: ExprKind::Ident(object.clone()),
+                    span: sp,
+                };
                 while self.peek().kind == TokenKind::Dot {
-                    self.advance();
+                    let dot = self.advance().span;
                     let (field, _) = self.expect_ident("field name after '.'")?;
+                    place = Expr {
+                        kind: ExprKind::FieldAccess {
+                            object: Box::new(place),
+                            field: field.clone(),
+                        },
+                        span: dot,
+                    };
                     fields.push(field);
                 }
-                if !self.expect(TokenKind::Eq, "'=' after field path") {
+                let op_tok = self.peek().clone();
+                let op = compound_op(&op_tok.kind);
+                if op.is_some() {
+                    self.advance();
+                } else if !self.expect(TokenKind::Eq, "'=' after field path") {
                     return None;
                 }
-                let value = self.parse_expr()?;
+                let mut value = self.parse_expr()?;
+                if let Some(op) = op {
+                    value = compound_value(op, place, value, op_tok.span);
+                }
                 Some(Stmt::FieldAssign {
                     object,
                     fields,
                     value,
+                    op,
                     span: sp,
                 })
             }
@@ -1597,6 +1679,25 @@ impl<'a> Parser<'a> {
                     return Some(Stmt::IndexAssign {
                         target: expr,
                         value,
+                        op: None,
+                        span: sp,
+                    });
+                }
+                if let Some(op) = compound_op(&self.peek().kind) {
+                    let op_span = self.advance().span;
+                    let rhs = self.parse_expr()?;
+                    if !is_index_place(&expr) {
+                        self.err(
+                            op_span,
+                            "compound assignment needs a variable, field or element on the left",
+                        );
+                        return Some(Stmt::Expr { expr, span: sp });
+                    }
+                    let value = compound_value(op, expr.clone(), rhs, op_span);
+                    return Some(Stmt::IndexAssign {
+                        target: expr,
+                        value,
+                        op: Some(op),
                         span: sp,
                     });
                 }
@@ -1637,7 +1738,8 @@ impl<'a> Parser<'a> {
             saw_field = true;
             i += 2;
         }
-        saw_field && self.peek_at(i).kind == TokenKind::Eq
+        let next = &self.peek_at(i).kind;
+        saw_field && (*next == TokenKind::Eq || compound_op(next).is_some())
     }
 
     fn parse_expr(&mut self) -> Option<Expr> {
@@ -1979,13 +2081,23 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let index = self.parse_expr()?;
                     self.expect(TokenKind::RBracket, "']'");
-                    expr = Expr {
-                        kind: ExprKind::Index {
-                            object: Box::new(expr),
-                            index: Box::new(index),
+                    let object = Box::new(expr);
+                    let kind = match index.kind {
+                        ExprKind::Range {
+                            start,
+                            end,
+                            inclusive: false,
+                        } => ExprKind::MethodCall {
+                            receiver: object,
+                            method: SLICE_METHOD.to_string(),
+                            args: vec![*start, *end],
                         },
-                        span: sp,
+                        kind => ExprKind::Index {
+                            object,
+                            index: Box::new(Expr { kind, ..index }),
+                        },
                     };
+                    expr = Expr { kind, span: sp };
                 }
                 TokenKind::Question => {
                     let sp = self.peek().span;
@@ -2015,6 +2127,49 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokenKind::RParen, "')'");
         args
+    }
+
+    /// `if` in value position. Each branch is one expression and `else` is required.
+    fn parse_if_expr(&mut self) -> Option<Expr> {
+        let span = self.advance().span;
+        let cond = self.parse_expr_no_struct()?;
+        let then_expr = self.parse_branch_expr()?;
+        if self.peek().kind != TokenKind::Else {
+            let sp = self.peek().span;
+            self.err(sp, "an if expression needs an 'else' branch");
+            return None;
+        }
+        self.advance();
+        let else_expr = if self.peek().kind == TokenKind::If {
+            self.parse_if_expr()?
+        } else {
+            self.parse_branch_expr()?
+        };
+        Some(Expr {
+            kind: ExprKind::If {
+                cond: Box::new(cond),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            },
+            span,
+        })
+    }
+
+    fn parse_branch_expr(&mut self) -> Option<Expr> {
+        if !self.expect(TokenKind::LBrace, "'{'") {
+            return None;
+        }
+        // Inside braces a struct literal cannot be mistaken for a block.
+        let prev = std::mem::replace(&mut self.no_struct_lit, false);
+        let expr = self.parse_expr();
+        self.no_struct_lit = prev;
+        if !self.expect(
+            TokenKind::RBrace,
+            "'}' (each branch of an if expression is a single expression)",
+        ) {
+            return None;
+        }
+        expr
     }
 
     fn parse_primary(&mut self) -> Option<Expr> {
@@ -2340,6 +2495,7 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
+            TokenKind::If => self.parse_if_expr(),
             TokenKind::Match => {
                 self.advance();
                 let scrutinee = self.parse_expr_no_struct()?;
@@ -2590,7 +2746,7 @@ fn operand_to_string(expr: &Expr, prec: u8, is_right: bool) -> String {
         ExprKind::Binary { op, .. } => {
             op.precedence() < prec || (is_right && op.precedence() == prec)
         }
-        ExprKind::MatchExpr { .. } | ExprKind::Closure { .. } => true,
+        ExprKind::If { .. } | ExprKind::MatchExpr { .. } | ExprKind::Closure { .. } => true,
         _ => false,
     };
     if needs_parens {
@@ -2606,9 +2762,32 @@ fn postfix_base_to_string(expr: &Expr) -> String {
         ExprKind::Binary { .. }
         | ExprKind::Unary { .. }
         | ExprKind::Cast { .. }
+        | ExprKind::If { .. }
         | ExprKind::MatchExpr { .. }
         | ExprKind::Closure { .. } => parenthesized(expr),
         _ => expr_to_string(expr),
+    }
+}
+
+fn compound_op(kind: &TokenKind) -> Option<BinOp> {
+    match kind {
+        TokenKind::PlusEq => Some(BinOp::Add),
+        TokenKind::MinusEq => Some(BinOp::Sub),
+        TokenKind::StarEq => Some(BinOp::Mul),
+        TokenKind::SlashEq => Some(BinOp::Div),
+        TokenKind::PercentEq => Some(BinOp::Mod),
+        _ => None,
+    }
+}
+
+fn compound_value(op: BinOp, place: Expr, rhs: Expr, span: Span) -> Expr {
+    Expr {
+        kind: ExprKind::Binary {
+            op,
+            left: Box::new(place),
+            right: Box::new(rhs),
+        },
+        span,
     }
 }
 
@@ -2715,7 +2894,11 @@ pub fn expr_to_string(expr: &Expr) -> String {
             args,
         } => {
             let a: Vec<String> = args.iter().map(expr_to_string).collect();
-            format!("{}.{}({})", postfix_base_to_string(receiver), method, a.join(", "))
+            if method == SLICE_METHOD {
+                format!("{}[{}]", postfix_base_to_string(receiver), a.join(".."))
+            } else {
+                format!("{}.{}({})", postfix_base_to_string(receiver), method, a.join(", "))
+            }
         }
         ExprKind::Index { object, index } => {
             format!("{}[{}]", postfix_base_to_string(object), expr_to_string(index))
@@ -2744,6 +2927,21 @@ pub fn expr_to_string(expr: &Expr) -> String {
         ExprKind::ResErr(inner) => format!("Err({})", expr_to_string(inner)),
         ExprKind::Try(inner) => format!("{}?", postfix_base_to_string(inner)),
         ExprKind::Closure { .. } => crate::fmt::closure_to_string(expr),
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let tail = match else_expr.kind {
+                ExprKind::If { .. } => expr_to_string(else_expr),
+                _ => format!("{{ {} }}", expr_to_string(else_expr)),
+            };
+            format!(
+                "if {} {{ {} }} else {tail}",
+                expr_to_string(cond),
+                expr_to_string(then_expr)
+            )
+        }
         ExprKind::MatchExpr { scrutinee, arms } => {
             let a: Vec<String> = arms
                 .iter()

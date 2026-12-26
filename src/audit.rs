@@ -495,6 +495,15 @@ fn count_declassify_expr(expr: &crate::ast::Expr) -> usize {
             .sum(),
         ExprKind::StructLit { fields, .. } => fields.iter().map(|(_, e)| count_declassify_expr(e)).sum(),
         ExprKind::Closure { body, .. } => body.iter().map(count_declassify_stmt).sum(),
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            count_declassify_expr(cond)
+                + count_declassify_expr(then_expr)
+                + count_declassify_expr(else_expr)
+        }
         ExprKind::MatchExpr { scrutinee, arms } => {
             count_declassify_expr(scrutinee) + arms.iter().map(|a| count_declassify_expr(&a.expr)).sum::<usize>()
         }
@@ -624,6 +633,9 @@ mod tests {
     #[test]
     fn test_sarif_formats_w252_as_warning() {
         let m = Module {
+            consts: Vec::new(),
+            const_exports: Default::default(),
+            const_pins: Default::default(),
             name: "app".to_string(),
             imports: Vec::new(),
             opaque_types: vec![],

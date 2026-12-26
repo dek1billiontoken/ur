@@ -142,13 +142,18 @@ pub fn format_source_with_config(
 ) -> Result<String, String> {
     let (tokens, comments) = lexer::tokenize_with_comments("<source>", src)
         .map_err(|_| "the source has lexical errors".to_string())?;
+    // The caller's module has been lowered; print the one that mirrors the source.
+    let surface = parser::parse_surface("<source>", &tokens)
+        .map_err(|_| "the source has syntax errors".to_string())?;
+    debug_assert_eq!(surface.name, module.name);
+    let module = &surface;
     let formatted = Printer::new(&tokens, &comments, cfg).module(module);
 
     let unsupported = || "the formatter doesn't support some syntax in this file yet".to_string();
     let (formatted_tokens, formatted_comments) =
         lexer::tokenize_with_comments("<formatted>", &formatted).map_err(|_| unsupported())?;
     let again =
-        parser::parse_module("<formatted>", &formatted_tokens).map_err(|_| unsupported())?;
+        parser::parse_surface("<formatted>", &formatted_tokens).map_err(|_| unsupported())?;
 
     if cfg.sort_imports {
         let mut expected = module.clone();
@@ -457,6 +462,7 @@ enum FnContext {
 
 enum Item<'m> {
     Import(&'m ImportDecl),
+    Const(&'m ConstDecl),
     Opaque(&'m OpaqueTypeDecl),
     Struct(&'m StructDecl),
     Enum(&'m EnumDecl),
@@ -469,6 +475,7 @@ impl Item<'_> {
     fn position(&self) -> (usize, usize) {
         let span = match self {
             Item::Import(item) => item.span,
+            Item::Const(item) => item.span,
             Item::Opaque(item) => item.span,
             Item::Struct(item) => item.span,
             Item::Enum(item) => item.span,
@@ -512,6 +519,7 @@ impl<'a> Printer<'a> {
     fn module(&mut self, module: &Module) -> String {
         let mut items: Vec<Item> = Vec::new();
         items.extend(module.imports.iter().map(Item::Import));
+        items.extend(module.consts.iter().map(Item::Const));
         items.extend(module.opaque_types.iter().map(Item::Opaque));
         items.extend(module.structs.iter().map(Item::Struct));
         items.extend(module.enums.iter().map(Item::Enum));
@@ -569,6 +577,21 @@ impl<'a> Printer<'a> {
             }
 
             match &items[idx] {
+                Item::Const(c) => {
+                    // Constants written one after another stay together.
+                    let follows_const = idx > 0 && matches!(items[idx - 1], Item::Const(_));
+                    if !follows_const {
+                        out.push('\n');
+                    }
+                    let vis = if c.is_pub { "pub " } else { "" };
+                    let value = fmt_expr(&c.value);
+                    self.emit(
+                        &mut out,
+                        0,
+                        c.span.line,
+                        &format!("{vis}const {}: {} = {value}", c.name, c.ty.display()),
+                    );
+                }
                 Item::Opaque(o) => {
                     out.push('\n');
                     let vis = if o.is_pub { "pub " } else { "" };
@@ -886,27 +909,28 @@ impl<'a> Printer<'a> {
                     &format!("let {mut_kw}{name}{ty_ann} = {value}"),
                 );
             }
-            Stmt::Assign { name, value, .. } => {
-                let value = self.value(value, indent);
-                self.emit(out, indent, span.line, &format!("{name} = {value}"));
+            Stmt::Assign { name, value, op, .. } => {
+                let tail = self.assign_tail(value, *op, indent);
+                self.emit(out, indent, span.line, &format!("{name} {tail}"));
             }
-            Stmt::IndexAssign { target, value, .. } => {
+            Stmt::IndexAssign { target, value, op, .. } => {
                 let target = self.value(target, indent);
-                let value = self.value(value, indent);
-                self.emit(out, indent, span.line, &format!("{target} = {value}"));
+                let tail = self.assign_tail(value, *op, indent);
+                self.emit(out, indent, span.line, &format!("{target} {tail}"));
             }
             Stmt::FieldAssign {
                 object,
                 fields,
                 value,
+                op,
                 ..
             } => {
-                let value = self.value(value, indent);
+                let tail = self.assign_tail(value, *op, indent);
                 self.emit(
                     out,
                     indent,
                     span.line,
-                    &format!("{object}.{} = {value}", fields.join(".")),
+                    &format!("{object}.{} {tail}", fields.join(".")),
                 );
             }
             Stmt::If {
@@ -1122,6 +1146,16 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// `= value`, or `op= rhs` for a compound assignment.
+    fn assign_tail(&mut self, value: &Expr, op: Option<BinOp>, indent: usize) -> String {
+        match (op, &value.kind) {
+            (Some(op), ExprKind::Binary { right, .. }) => {
+                format!("{}= {}", op.symbol(), self.value(right, indent))
+            }
+            _ => format!("= {}", self.value(value, indent)),
+        }
+    }
+
     fn closure(&mut self, expr: &Expr, indent: usize) -> String {
         let ExprKind::Closure {
             params,
@@ -1250,7 +1284,7 @@ fn fmt_operand(expr: &Expr, prec: u8, is_right: bool) -> String {
         ExprKind::Binary { op, .. } => {
             op.precedence() < prec || (is_right && op.precedence() == prec)
         }
-        ExprKind::MatchExpr { .. } | ExprKind::Closure { .. } => true,
+        ExprKind::If { .. } | ExprKind::MatchExpr { .. } | ExprKind::Closure { .. } => true,
         _ => false,
     };
     if needs_parens {
@@ -1264,6 +1298,7 @@ fn fmt_postfix_base(expr: &Expr) -> String {
     match &expr.kind {
         ExprKind::Binary { .. }
         | ExprKind::Unary { .. }
+        | ExprKind::If { .. }
         | ExprKind::MatchExpr { .. }
         | ExprKind::Closure { .. } => format!("({})", fmt_expr(expr)),
         _ => fmt_expr(expr),
@@ -1354,7 +1389,11 @@ fn fmt_expr(expr: &Expr) -> String {
             args,
         } => {
             let a: Vec<String> = args.iter().map(fmt_expr).collect();
-            format!("{}.{}({})", fmt_postfix_base(receiver), method, a.join(", "))
+            if method == SLICE_METHOD {
+                format!("{}[{}]", fmt_postfix_base(receiver), a.join(".."))
+            } else {
+                format!("{}.{}({})", fmt_postfix_base(receiver), method, a.join(", "))
+            }
         }
         ExprKind::Index { object, index } => {
             format!("{}[{}]", fmt_postfix_base(object), fmt_expr(index))
@@ -1381,6 +1420,21 @@ fn fmt_expr(expr: &Expr) -> String {
         ExprKind::ResErr(inner) => format!("Err({})", fmt_expr(inner)),
         ExprKind::Try(inner) => format!("{}?", fmt_postfix_base(inner)),
         ExprKind::Closure { .. } => closure_to_string(expr),
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let tail = match else_expr.kind {
+                ExprKind::If { .. } => fmt_expr(else_expr),
+                _ => format!("{{ {} }}", fmt_expr(else_expr)),
+            };
+            format!(
+                "if {} {{ {} }} else {tail}",
+                fmt_expr(cond),
+                fmt_expr(then_expr)
+            )
+        }
         ExprKind::MatchExpr { scrutinee, arms } => {
             let a: Vec<String> = arms
                 .iter()

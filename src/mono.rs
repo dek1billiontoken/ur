@@ -187,6 +187,15 @@ fn subst_expr(expr: &mut Expr, subst: &HashMap<String, Type>) {
                 subst_stmt(st, subst);
             }
         }
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            subst_expr(cond, subst);
+            subst_expr(then_expr, subst);
+            subst_expr(else_expr, subst);
+        }
         ExprKind::MatchExpr { scrutinee, arms } => {
             subst_expr(scrutinee, subst);
             for arm in arms {
@@ -297,6 +306,7 @@ struct MonoCtx {
     enum_variants: HashMap<String, HashMap<String, Option<Type>>>,
     mangled_origin: HashMap<String, (String, Vec<Type>)>,
     fn_rets: HashMap<String, Type>,
+    const_pins: HashMap<Span, Type>,
     generated_fns: HashSet<String>,
     generated_types: HashSet<String>,
     out_structs: Vec<StructDecl>,
@@ -308,6 +318,9 @@ struct MonoCtx {
 
 impl MonoCtx {
     fn infer_quick_type(&self, expr: &Expr, env: &HashMap<String, Type>) -> Option<Type> {
+        if let Some(ty) = self.const_pins.get(&expr.span) {
+            return Some(ty.clone());
+        }
         match &expr.kind {
             ExprKind::Int(_) => Some(Type::I64),
             ExprKind::UInt(_) => Some(Type::U64),
@@ -315,6 +328,7 @@ impl MonoCtx {
             ExprKind::Bool(_) => Some(Type::Bool),
             ExprKind::Str(_) => Some(Type::Str),
             ExprKind::Ident(n) => env.get(n).cloned(),
+            ExprKind::If { then_expr, .. } => self.infer_quick_type(then_expr, env),
             ExprKind::StructLit {
                 name, type_args, ..
             } => {
@@ -871,6 +885,15 @@ impl MonoCtx {
                     self.rewrite_stmt(st, &mut inner_env, Some(&ret_clone));
                 }
             }
+            ExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.rewrite_expr(cond, env, Some(&Type::Bool));
+                self.rewrite_expr(then_expr, env, expected_ty);
+                self.rewrite_expr(else_expr, env, expected_ty);
+            }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 self.rewrite_expr(scrutinee, env, None);
                 let scr_ty = self.infer_quick_type(scrutinee, env);
@@ -1121,6 +1144,7 @@ pub fn monomorphize_module(module: &mut Module) {
         enum_variants,
         mangled_origin: HashMap::new(),
         fn_rets,
+        const_pins: module.const_pins.clone(),
         generated_fns: HashSet::new(),
         generated_types: HashSet::new(),
         out_structs: Vec::new(),

@@ -276,9 +276,40 @@ pub struct OpaqueTypeDecl {
     pub span: Span,
 }
 
+/// `[pub] const NAME: T = expr`.
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: Type,
+    pub value: Expr,
+    pub span: Span,
+}
+
+/// The evaluated value of a constant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstValue {
+    pub ty: Type,
+    pub data: ConstData,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConstData {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct Module {
     pub name: String,
+    pub consts: Vec<ConstDecl>,
+    /// Constants an importer of this module can see, filled in by `lower`.
+    pub const_exports: std::collections::BTreeMap<String, ConstValue>,
+    /// Types of the literals that replaced constant names, so that a typed
+    /// constant does not adapt to its context the way a literal does.
+    pub const_pins: std::collections::HashMap<Span, Type>,
     pub imports: Vec<ImportDecl>,
     pub opaque_types: Vec<OpaqueTypeDecl>,
     pub links: Vec<LinkSpec>,
@@ -488,12 +519,16 @@ pub enum Stmt {
     Assign {
         name: String,
         value: Expr,
+        /// `Some` for `x += e`; `value` is then `x + e`.
+        op: Option<BinOp>,
         span: Span,
     },
     FieldAssign {
         object: String,
         fields: Vec<String>,
         value: Expr,
+        /// `Some` for `s.f += e`; `value` is then `s.f + e`.
+        op: Option<BinOp>,
         span: Span,
     },
     /// `v[i] = x`, `grid[r][c] = x`, `s.items[i] = x`, `v[i].field = x`.
@@ -501,6 +536,9 @@ pub enum Stmt {
     IndexAssign {
         target: Expr,
         value: Expr,
+        /// `Some` for `v[i] += e`; `value` is then `v[i] + e`. `lower` has
+        /// already bound any index with side effects to a temporary.
+        op: Option<BinOp>,
         span: Span,
     },
     If {
@@ -629,6 +667,9 @@ pub enum UnaryOp {
     BitNot,
 }
 
+/// The method name the parser gives `v[a..b]`. No source method can have it.
+pub const SLICE_METHOD: &str = "[..]";
+
 #[derive(Debug, Clone)]
 pub struct Expr {
     pub kind: ExprKind,
@@ -709,6 +750,12 @@ pub enum ExprKind {
     ResOk(Box<Expr>),
     ResErr(Box<Expr>),
     Try(Box<Expr>),
+    /// `if a { x } else { y }` as a value. `else if` nests in `else_expr`.
+    If {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
     MatchExpr {
         scrutinee: Box<Expr>,
         arms: Vec<MatchExprArm>,

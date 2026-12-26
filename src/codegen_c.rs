@@ -686,6 +686,15 @@ impl<'a> CGen<'a> {
             ExprKind::OptSome(inner) | ExprKind::ResOk(inner) | ExprKind::ResErr(inner) => {
                 self.expr_is_pure_leaf(inner)
             }
+            ExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.expr_is_pure_leaf(cond)
+                    && self.expr_is_pure_leaf(then_expr)
+                    && self.expr_is_pure_leaf(else_expr)
+            }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 self.expr_is_pure_leaf(scrutinee)
                     && arms.iter().all(|a| self.expr_is_pure_leaf(&a.expr))
@@ -3030,6 +3039,8 @@ impl<'a> CGen<'a> {
                     "ISURUS_DEFINE_VEC({}, {}, {}, {}, {})\n",
                     name, inner_c, opt_c, e_inc, e_dec
                 ));
+                self.out
+                    .push_str(&format!("ISURUS_DEFINE_VEC_SORT_BY({name}, {inner_c})\n"));
                 if inner.is_sortable() {
                     let less = match inner.as_ref() {
                         Type::Str => "ISURUS_LESS_STR",
@@ -6084,6 +6095,30 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 self.begin_temp_drops();
                 let expr_c = self.emit_expr(expr, f, indent, &mut prelude);
                 self.out.push_str(&prelude);
+                // `v.remove(i)` as a statement still owns what it took out.
+                let removed_ty = match &expr.kind {
+                    ExprKind::MethodCall { receiver, method, .. }
+                        if method == "remove"
+                            && matches!(self.type_info.expr_types.get(&receiver.span), Some(Type::Vec(_)))
+                            && !self
+                                .type_info
+                                .resolved_methods
+                                .contains_key(&(f.name.clone(), expr.span)) =>
+                    {
+                        self.type_info.expr_types.get(&expr.span).cloned()
+                    }
+                    _ => None,
+                };
+                if let Some(ty) = removed_ty {
+                    if self.is_managed_ty(&ty) {
+                        let ct = self.c_type(&ty);
+                        self.out.push_str(&format!("{pad}{ct}_dec({expr_c});\n"));
+                    } else {
+                        self.out.push_str(&format!("{pad}(void){expr_c};\n"));
+                    }
+                    self.end_temp_drops(indent);
+                    return;
+                }
                 let is_discarded_owned_str = self
                     .type_info
                     .expr_types
@@ -7650,7 +7685,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     );
                 }
                 if matches!(&recv_ty, Type::Vec(_))
-                    && matches!(method.as_str(), "swap" | "sort")
+                    && matches!(method.as_str(), "swap" | "sort" | "sort_by" | "insert" | "remove")
                     && !self
                         .type_info
                         .resolved_methods
@@ -7659,16 +7694,69 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     let mut indices = Vec::new();
                     self.emit_place_indices(receiver, f, indent, prelude, &mut indices);
                     let mut call_args = String::new();
-                    for a in args {
+                    // The comparator is made before the place is taken, so that
+                    // anything it captures still shares the vector and forces a copy.
+                    for a in args.iter().filter(|_| method == "sort_by") {
+                        let cc = self.emit_expr(a, f, indent, prelude);
+                        let fn_ct = self
+                            .type_info
+                            .expr_types
+                            .get(&a.span)
+                            .map(|t| self.c_type(t))
+                            .unwrap_or_else(|| "void*".to_string());
+                        let tmp = self.fresh_tmp("cmp");
+                        prelude.push_str(&format!("{pad}{fn_ct} {tmp} = {cc};\n"));
+                        call_args.push_str(&format!(", {tmp}.env, {tmp}.fn"));
+                        if !Self::is_borrowed_alias(&a.kind) {
+                            if let Some(top) = self.temp_drops.last_mut() {
+                                top.push((tmp, fn_ct));
+                            }
+                        }
+                    }
+                    for a in args.iter().filter(|_| method == "swap") {
                         let ac = self.emit_expr(a, f, indent, prelude);
                         let tmp = self.fresh_tmp("swap_idx");
                         prelude.push_str(&format!("{pad}int64_t {tmp} = {ac};\n"));
                         call_args.push_str(&format!(", {tmp}"));
                     }
+                    // Arguments are held in variables, so that they are read before
+                    // the place is made writable.
+                    for (i, a) in args.iter().enumerate() {
+                        if method != "insert" && method != "remove" {
+                            break;
+                        }
+                        let ac = self.emit_expr(a, f, indent, prelude);
+                        let ct = match &recv_ty {
+                            Type::Vec(elem) if i == 1 => self.c_type(elem),
+                            _ => "int64_t".to_string(),
+                        };
+                        let ac = self.maybe_materialize_temp(a, ac, indent, prelude);
+                        let tmp = self.fresh_tmp("edit_arg");
+                        prelude.push_str(&format!("{pad}{ct} {tmp} = {ac};\n"));
+                        call_args.push_str(&format!(", {tmp}"));
+                    }
                     let place = self.emit_place(receiver, &mut indices.into_iter(), indent, prelude);
-                    return format!("{}_{}(&({}){})", self.c_type(&recv_ty), method, place, call_args);
+                    let call = format!("{}_{}(&({}){})", self.c_type(&recv_ty), method, place, call_args);
+                    return match &recv_ty {
+                        Type::Vec(elem) if method == "remove" => {
+                            let ct = self.c_type(elem);
+                            let tmp = self.fresh_tmp("removed");
+                            prelude.push_str(&format!("{pad}{ct} {tmp} = {call};\n"));
+                            tmp
+                        }
+                        _ => call,
+                    };
                 }
                 let rc = self.emit_expr(receiver, f, indent, prelude);
+                if matches!(recv_ty, Type::Vec(_)) && method == SLICE_METHOD {
+                    let rc = self.maybe_materialize_temp(receiver, rc, indent, prelude);
+                    let start = self.emit_expr(&args[0], f, indent, prelude);
+                    let end = self.emit_expr(&args[1], f, indent, prelude);
+                    let ct = self.c_type(&recv_ty);
+                    let tmp = self.fresh_tmp("slice");
+                    prelude.push_str(&format!("{pad}{ct} {tmp} = {ct}_slice({rc}, {start}, {end});\n"));
+                    return tmp;
+                }
                 match (&recv_ty, method.as_str()) {
                     (Type::Tensor(_, dims), "rank") => format!("((void)({rc}), (int64_t){})", dims.len()),
                     (Type::Tensor(_, dims), "len") => {
@@ -8503,6 +8591,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     .cloned()
                     .unwrap_or_else(|| Type::Vec(Box::new(Type::I64)));
                 let oc = self.emit_expr(object, f, indent, prelude);
+                let oc = self.release_indexed_temporary(object, &obj_ty, oc, &pad, prelude);
                 let ic = self.emit_expr(index, f, indent, prelude);
                 if matches!(obj_ty, Type::Vec(_)) && self.range_plan.can_elide_bounds(expr.span) {
                     format!("{}_at_unchecked({}, {})", self.c_type(&obj_ty), oc, ic)
@@ -9013,6 +9102,10 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     body: body.clone(),
                     span: expr.span,
                 };
+                // A closure need not use every argument it is given.
+                for p in params {
+                    self.out.push_str(&format!("    (void){};\n", p.name));
+                }
                 for st in body {
                     self.emit_stmt(st, &closure_fn, 1);
                 }
@@ -9066,6 +9159,29 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     }
                     format!("(({fn_ct}){{ .fn = {cname}, .env = (void*){env_tmp} }})")
                 }
+            }
+            // Each branch retains what it borrows, so the result is always owned
+            // and `collect_returned_vars` need not look inside.
+            ExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let res_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&expr.span)
+                    .cloned()
+                    .unwrap_or(Type::I64);
+                let rct = self.c_type(&res_ty);
+                let cc = self.emit_expr(cond, f, indent, prelude);
+                let rtmp = self.fresh_tmp("ifres");
+                prelude.push_str(&format!("{pad}{rct} {rtmp};\n{pad}if ({cc}) {{\n"));
+                self.emit_branch_value(then_expr, &res_ty, &rtmp, f, indent + 1, prelude);
+                prelude.push_str(&format!("{pad}}} else {{\n"));
+                self.emit_branch_value(else_expr, &res_ty, &rtmp, f, indent + 1, prelude);
+                prelude.push_str(&format!("{pad}}}\n"));
+                rtmp
             }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 let scrut_ty = self
@@ -9195,6 +9311,60 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             }
             ExprKind::Range { .. } => "0".to_string(),
         }
+    }
+
+    /// Indexing a vector that an `if`, a slice or `remove` produced must release it,
+    /// at the end of the statement: the element read from it is borrowed until
+    /// its consumer has taken a reference of its own.
+    fn release_indexed_temporary(
+        &mut self,
+        object: &Expr,
+        ty: &Type,
+        value: String,
+        pad: &str,
+        prelude: &mut String,
+    ) -> String {
+        let made_here = match &object.kind {
+            ExprKind::If { .. } => true,
+            ExprKind::MethodCall { method, .. } => method == SLICE_METHOD || method == "remove",
+            _ => false,
+        };
+        if !matches!(ty, Type::Vec(_)) || !made_here {
+            return value;
+        }
+        let ct = self.c_type(ty);
+        let tmp = self.fresh_tmp("stmp");
+        prelude.push_str(&format!("{pad}{ct} {tmp} = {value};\n"));
+        if let Some(top) = self.temp_drops.last_mut() {
+            top.push((tmp.clone(), ct));
+        }
+        tmp
+    }
+
+    /// Evaluates one branch of an `if` expression into `result`, with its own
+    /// temporaries, so that only the taken branch runs.
+    fn emit_branch_value(
+        &mut self,
+        branch: &Expr,
+        ty: &Type,
+        result: &str,
+        f: &FnDecl,
+        indent: usize,
+        prelude: &mut String,
+    ) {
+        let pad = "    ".repeat(indent);
+        self.begin_temp_drops();
+        let mut branch_pre = String::new();
+        let value = self.emit_expr(branch, f, indent, &mut branch_pre);
+        prelude.push_str(&branch_pre);
+        let immortal = *ty == Type::Str && self.is_immortal_str_expr(&branch.kind);
+        if self.is_managed_ty(ty) && Self::is_borrowed_alias(&branch.kind) && !immortal {
+            let ct = self.c_type(ty);
+            prelude.push_str(&format!("{pad}{result} = {ct}_inc({value});\n"));
+        } else {
+            prelude.push_str(&format!("{pad}{result} = {value};\n"));
+        }
+        self.emit_temp_drops_into(prelude, indent);
     }
 
     fn emit_bit_count(&self, expr: &Expr, value: &str) -> String {

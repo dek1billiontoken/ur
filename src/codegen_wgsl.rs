@@ -912,6 +912,7 @@ mod tests {
                     iter: call("range", vec![uint(0), ident("n")]),
                     invariants: Vec::new(),
                     body: vec![Stmt::Assign {
+                        op: None,
                         name: "acc".to_string(),
                         value: bin(
                             BinOp::Add,
@@ -1028,6 +1029,7 @@ mod tests {
                             iter: call("range", vec![uint(0), ident("k")]),
                             invariants: Vec::new(),
                             body: vec![Stmt::Assign {
+                                op: None,
                                 name: "sum".to_string(),
                                 value: bin(
                                     BinOp::Add,
@@ -1129,6 +1131,9 @@ mod tests {
     #[test]
     fn test_i64_lowers_to_i32_and_module_emits_struct() {
         let m = Module {
+            consts: Vec::new(),
+            const_exports: Default::default(),
+            const_pins: Default::default(),
             name: "shoal_gpu".to_string(),
             imports: vec![],
             opaque_types: vec![],

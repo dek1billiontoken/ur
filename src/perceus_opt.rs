@@ -512,6 +512,14 @@ impl<'a> EscapeCtx<'a> {
             } if matches!(method.as_str(), "get" | "at") => {
                 self.collect_expr_param_sources(receiver, out);
             }
+            ExprKind::If {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.collect_expr_param_sources(then_expr, out);
+                self.collect_expr_param_sources(else_expr, out);
+            }
             ExprKind::MatchExpr { arms, .. } => {
                 for arm in arms {
                     self.collect_expr_param_sources(&arm.expr, out);
@@ -782,6 +790,15 @@ impl<'a> EscapeCtx<'a> {
                 self.visit_expr(object, escaping);
                 self.visit_expr(index, false);
             }
+            ExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.visit_expr(cond, false);
+                self.visit_expr(then_expr, escaping);
+                self.visit_expr(else_expr, escaping);
+            }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 let mut scr_params = HashSet::new();
                 self.collect_expr_param_sources(scrutinee, &mut scr_params);
@@ -1023,6 +1040,15 @@ fn collect_free_vars_in_expr(
                 }
             }
         }
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_free_vars_in_expr(cond, bound, free);
+            collect_free_vars_in_expr(then_expr, bound, free);
+            collect_free_vars_in_expr(else_expr, bound, free);
+        }
         ExprKind::MatchExpr { scrutinee, arms } => {
             collect_free_vars_in_expr(scrutinee, bound, free);
             for arm in arms {
@@ -1226,6 +1252,15 @@ fn collect_loop_hints_in_expr(
                 }
             }
         }
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            for e in [cond, then_expr, else_expr] {
+                collect_loop_hints_in_expr(fn_name, e, borrowed_params, in_loop, seen, hints);
+            }
+        }
         ExprKind::MatchExpr { scrutinee, arms } => {
             collect_loop_hints_in_expr(fn_name, scrutinee, borrowed_params, in_loop, seen, hints);
             for arm in arms {
@@ -1345,7 +1380,7 @@ fn analyze_block_reuse(
 
     for (i, stmt) in stmts.iter().enumerate() {
         match stmt {
-            Stmt::Assign { name, value, span } => {
+            Stmt::Assign { name, value, span, .. } => {
                 // Pattern 1: Self-overwrite `x = Alloc(...)` where `x` is owned and compatible.
                 if !borrowed_params.contains(name) {
                     if let (Some(var_shape), Some((alloc_shape, kind))) =
@@ -1738,6 +1773,9 @@ mod tests {
 
     fn make_module(structs: Vec<StructDecl>, functions: Vec<FnDecl>) -> Module {
         Module {
+            consts: Vec::new(),
+            const_exports: Default::default(),
+            const_pins: Default::default(),
             opaque_types: vec![],
             links: vec![],
             name: "test".to_string(),
@@ -2091,6 +2129,7 @@ mod tests {
                     span: sp(3, 1),
                 },
                 Stmt::Assign {
+                    op: None,
                     name: "n".to_string(),
                     value: alloc_expr,
                     span: sp(5, 1),

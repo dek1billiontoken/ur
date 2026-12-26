@@ -195,10 +195,16 @@ pub type RangeEnv = BTreeMap<String, Interval>;
 struct SymState {
     env: RangeEnv,
     len_lt: BTreeMap<String, HashSet<String>>,
+    /// Names that shadow another binding somewhere in the function. Facts are
+    /// keyed by name, so none are trusted for these.
+    shadowed: std::rc::Rc<HashSet<String>>,
 }
 
 impl SymState {
     fn get_iv(&self, name: &str) -> Interval {
+        if self.shadowed.contains(name) {
+            return Interval::TOP;
+        }
         self.env.get(name).copied().unwrap_or(Interval::TOP)
     }
 
@@ -222,9 +228,12 @@ impl SymState {
     }
 
     fn has_len_lt(&self, idx_var: &str, col_name: &str) -> bool {
-        self.len_lt
-            .get(idx_var)
-            .map_or(false, |s| s.contains(col_name))
+        !self.shadowed.contains(idx_var)
+            && !self.shadowed.contains(col_name)
+            && self
+                .len_lt
+                .get(idx_var)
+                .map_or(false, |s| s.contains(col_name))
     }
 }
 
@@ -275,6 +284,7 @@ fn join_states(a: &SymState, b: &SymState) -> SymState {
     SymState {
         env: join_envs(&a.env, &b.env),
         len_lt: intersect_len_lt(&a.len_lt, &b.len_lt),
+        shadowed: a.shadowed.clone(),
     }
 }
 
@@ -282,6 +292,7 @@ fn widen_states(old: &SymState, next: &SymState) -> SymState {
     SymState {
         env: widen_envs(&old.env, &next.env),
         len_lt: intersect_len_lt(&old.len_lt, &next.len_lt),
+        shadowed: old.shadowed.clone(),
     }
 }
 
@@ -373,7 +384,13 @@ pub fn analyze_module(module: &Module) -> RangePlan {
 }
 
 pub fn analyze_fn(func: &FnDecl, plan: &mut RangePlan) {
-    let mut state = SymState::default();
+    let mut visible: Vec<String> = func.params.iter().map(|p| p.name.clone()).collect();
+    let mut shadowed = HashSet::new();
+    collect_shadowed(&func.body, &mut visible, &mut shadowed);
+    let mut state = SymState {
+        shadowed: std::rc::Rc::new(shadowed),
+        ..SymState::default()
+    };
     for p in &func.params {
         state.env.insert(p.name.clone(), Interval::TOP);
     }
@@ -738,8 +755,177 @@ fn refine_state(state: &SymState, cond: &Expr, truth: bool) -> Option<SymState> 
     }
 }
 
+/// Finds names that are bound while the same name is already in scope.
+fn collect_shadowed(stmts: &[Stmt], visible: &mut Vec<String>, out: &mut HashSet<String>) {
+    fn bind(name: &str, visible: &mut Vec<String>, out: &mut HashSet<String>) {
+        if visible.iter().any(|v| v == name) {
+            out.insert(name.to_string());
+        }
+        visible.push(name.to_string());
+    }
+    let outer = visible.len();
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, .. } => bind(name, visible, out),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_shadowed(then_body, visible, out);
+                collect_shadowed(else_body, visible, out);
+            }
+            Stmt::For {
+                var, val_var, body, ..
+            } => {
+                let mark = visible.len();
+                bind(var, visible, out);
+                if let Some(v) = val_var {
+                    bind(v, visible, out);
+                }
+                collect_shadowed(body, visible, out);
+                visible.truncate(mark);
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    let mark = visible.len();
+                    let mut names = Vec::new();
+                    arm.pattern.collect_bindings(&mut names);
+                    for n in names {
+                        bind(&n, visible, out);
+                    }
+                    collect_shadowed(&arm.body, visible, out);
+                    visible.truncate(mark);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::Scope { body, .. } | Stmt::Mock { body, .. } => {
+                collect_shadowed(body, visible, out);
+            }
+            Stmt::Assign { .. }
+            | Stmt::FieldAssign { .. }
+            | Stmt::IndexAssign { .. }
+            | Stmt::Spawn { .. }
+            | Stmt::Return { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Break { .. }
+            | Stmt::Expr { .. } => {}
+        }
+    }
+    visible.truncate(outer);
+}
+
+/// The expressions a statement evaluates itself, not those in nested blocks.
+fn direct_exprs(stmt: &Stmt) -> Vec<&Expr> {
+    match stmt {
+        Stmt::Let { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::FieldAssign { value, .. } => vec![value],
+        Stmt::IndexAssign { target, value, .. } => vec![target, value],
+        Stmt::If { cond, .. } | Stmt::While { cond, .. } => vec![cond],
+        Stmt::For { iter, .. } => vec![iter],
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => std::iter::once(scrutinee)
+            .chain(arms.iter().filter_map(|a| a.guard.as_ref()))
+            .collect(),
+        Stmt::Mock { handlers, .. } => handlers.iter().map(|h| &h.handler).collect(),
+        Stmt::Spawn { args, .. } => args.iter().collect(),
+        Stmt::Return { value, .. } => value.iter().collect(),
+        Stmt::Expr { expr, .. } => vec![expr],
+        Stmt::Scope { .. } | Stmt::Continue { .. } | Stmt::Break { .. } => Vec::new(),
+    }
+}
+
+/// Names every vector that a method call anywhere inside `expr` might resize.
+fn mutated_receivers(expr: &Expr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            if let ExprKind::Ident(name) = &receiver.kind {
+                if !matches!(method.as_str(), "len" | "at" | "get" | "push" | "insert" | "[..]" | "swap" | "sort" | "sort_by") {
+                    out.insert(name.clone());
+                }
+            }
+            mutated_receivers(receiver, out);
+            args.iter().for_each(|a| mutated_receivers(a, out));
+        }
+        ExprKind::Call { args, .. } => args.iter().for_each(|a| mutated_receivers(a, out)),
+        ExprKind::Binary { left, right, .. } => {
+            mutated_receivers(left, out);
+            mutated_receivers(right, out);
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::OptSome(expr)
+        | ExprKind::ResOk(expr)
+        | ExprKind::ResErr(expr)
+        | ExprKind::Try(expr)
+        | ExprKind::Spawn(expr)
+        | ExprKind::Await(expr) => mutated_receivers(expr, out),
+        ExprKind::FieldAccess { object, .. } => mutated_receivers(object, out),
+        ExprKind::Index { object, index } => {
+            mutated_receivers(object, out);
+            mutated_receivers(index, out);
+        }
+        ExprKind::StructLit { fields, .. } => {
+            fields.iter().for_each(|(_, v)| mutated_receivers(v, out))
+        }
+        ExprKind::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                mutated_receivers(p, out);
+            }
+        }
+        ExprKind::VecLit { elems, .. } => elems.iter().for_each(|e| mutated_receivers(e, out)),
+        ExprKind::Range { start, end, .. } => {
+            mutated_receivers(start, out);
+            mutated_receivers(end, out);
+        }
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            mutated_receivers(cond, out);
+            mutated_receivers(then_expr, out);
+            mutated_receivers(else_expr, out);
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            mutated_receivers(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    mutated_receivers(g, out);
+                }
+                mutated_receivers(&arm.expr, out);
+            }
+        }
+        ExprKind::FStr(parts) => {
+            for part in parts {
+                if let crate::ast::FStrPart::Expr(e) = part {
+                    mutated_receivers(e, out);
+                }
+            }
+        }
+        // A closure only ever changes its own copies.
+        ExprKind::Closure { .. }
+        | ExprKind::Int(_)
+        | ExprKind::UInt(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Ident(_)
+        | ExprKind::MapLit { .. }
+        | ExprKind::OptNone => {}
+    }
+}
+
 fn collect_assigned_vars(stmts: &[Stmt], out: &mut HashSet<String>) {
     for stmt in stmts {
+        for expr in direct_exprs(stmt) {
+            mutated_receivers(expr, out);
+        }
         match stmt {
             Stmt::Let { name, .. } | Stmt::Assign { name, .. } => {
                 out.insert(name.clone());
@@ -768,44 +954,40 @@ fn collect_assigned_vars(stmts: &[Stmt], out: &mut HashSet<String>) {
                     collect_assigned_vars(&arm.body, out);
                 }
             }
-            Stmt::Spawn { .. } | Stmt::Return { .. } | Stmt::Continue { .. } | Stmt::Break { .. } | Stmt::Expr { .. } => {}
+            Stmt::Spawn { .. }
+            | Stmt::Return { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Break { .. }
+            | Stmt::Expr { .. } => {}
         }
     }
 }
 
-fn expr_mutates_collection(expr: &Expr, state: &mut SymState) {
-    match &expr.kind {
-        ExprKind::MethodCall {
-            receiver,
-            method,
-            args,
-        } => {
-            if let ExprKind::Ident(name) = &receiver.kind {
-                if !matches!(method.as_str(), "len" | "at" | "get" | "push" | "swap" | "sort") {
-                    state.invalidate_collection(name);
-                }
-            }
-            expr_mutates_collection(receiver, state);
-            for a in args {
-                expr_mutates_collection(a, state);
-            }
-        }
-        ExprKind::Call { args, .. } => {
-            for a in args {
-                expr_mutates_collection(a, state);
-            }
-        }
-        ExprKind::Binary { left, right, .. } => {
-            expr_mutates_collection(left, state);
-            expr_mutates_collection(right, state);
-        }
-        ExprKind::Unary { expr: inner, .. } => expr_mutates_collection(inner, state),
-        ExprKind::Index { object, index } => {
-            expr_mutates_collection(object, state);
-            expr_mutates_collection(index, state);
-        }
-        _ => {}
+/// Whether a `break` or `continue` can leave the loop body part way through.
+fn has_loop_exit(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Break { .. } | Stmt::Continue { .. } => true,
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => has_loop_exit(then_body) || has_loop_exit(else_body),
+        Stmt::Match { arms, .. } => arms.iter().any(|a| has_loop_exit(&a.body)),
+        Stmt::Scope { body, .. } | Stmt::Mock { body, .. } => has_loop_exit(body),
+        _ => false,
+    })
+}
+
+/// `refine_state` for a condition that may itself resize a vector: whatever it
+/// says about that vector's length no longer holds once it has run.
+fn refine_after(state: &SymState, cond: &Expr, truth: bool) -> Option<SymState> {
+    let mut out = refine_state(state, cond, truth)?;
+    let mut resized = HashSet::new();
+    mutated_receivers(cond, &mut resized);
+    for name in &resized {
+        out.invalidate_collection(name);
     }
+    Some(out)
 }
 
 fn analyze_block(
@@ -826,6 +1008,15 @@ fn analyze_stmt(
     plan: &mut RangePlan,
     record: bool,
 ) -> Option<SymState> {
+    // A resize anywhere in the statement may run before an index in it, so
+    // forget those lengths before looking at any of its expressions.
+    let mut resized = HashSet::new();
+    for expr in direct_exprs(stmt) {
+        mutated_receivers(expr, &mut resized);
+    }
+    for name in &resized {
+        state.invalidate_collection(name);
+    }
     match stmt {
         Stmt::Let { name, value, .. } => {
             let iv = if record {
@@ -835,7 +1026,7 @@ fn analyze_stmt(
                 let mut p = None;
                 eval_expr(value, &state, &mut p)
             };
-            expr_mutates_collection(value, &mut state);
+            state.invalidate_collection(name);
             state.set_iv(name.clone(), iv);
             Some(state)
         }
@@ -847,7 +1038,6 @@ fn analyze_stmt(
                 let mut p = None;
                 eval_expr(value, &state, &mut p)
             };
-            expr_mutates_collection(value, &mut state);
             state.invalidate_collection(name);
             state.set_iv(name.clone(), iv);
             Some(state)
@@ -857,7 +1047,6 @@ fn analyze_stmt(
                 let mut p = Some(&mut *plan);
                 let _ = eval_expr(value, &state, &mut p);
             }
-            expr_mutates_collection(value, &mut state);
             state.invalidate_collection(object);
             state.set_iv(object.clone(), Interval::TOP);
             Some(state)
@@ -868,8 +1057,6 @@ fn analyze_stmt(
                 let _ = eval_expr(target, &state, &mut p);
                 let _ = eval_expr(value, &state, &mut p);
             }
-            expr_mutates_collection(target, &mut state);
-            expr_mutates_collection(value, &mut state);
             Some(state)
         }
         Stmt::If {
@@ -882,11 +1069,11 @@ fn analyze_stmt(
                 let mut p = Some(&mut *plan);
                 let _ = eval_expr(cond, &state, &mut p);
             }
-            let then_out = match refine_state(&state, cond, true) {
+            let then_out = match refine_after(&state, cond, true) {
                 Some(t_state) => analyze_block(then_body, t_state, plan, record),
                 None => None,
             };
-            let else_out = match refine_state(&state, cond, false) {
+            let else_out = match refine_after(&state, cond, false) {
                 Some(e_state) => analyze_block(else_body, e_state, plan, record),
                 None => None,
             };
@@ -902,7 +1089,7 @@ fn analyze_stmt(
             const MAX_ITERS: usize = 8;
             let mut converged = false;
             for _ in 0..MAX_ITERS {
-                let Some(body_entry) = refine_state(&header_state, cond, true) else {
+                let Some(body_entry) = refine_after(&header_state, cond, true) else {
                     converged = true;
                     break;
                 };
@@ -917,7 +1104,8 @@ fn analyze_stmt(
                 }
                 header_state = next_header;
             }
-            if !converged {
+            // Facts come from the end of the body, which these can skip.
+            if !converged || has_loop_exit(body) {
                 let mut mutated = HashSet::new();
                 collect_assigned_vars(body, &mut mutated);
                 for v in mutated {
@@ -930,11 +1118,11 @@ fn analyze_stmt(
                 let mut p = Some(&mut *plan);
                 let _ = eval_expr(cond, &header_state, &mut p);
             }
-            if let Some(body_entry) = refine_state(&header_state, cond, true) {
+            if let Some(body_entry) = refine_after(&header_state, cond, true) {
                 let _ = analyze_block(body, body_entry, plan, record);
             }
 
-            refine_state(&header_state, cond, false)
+            refine_after(&header_state, cond, false)
         }
         Stmt::For { var, val_var, iter, body, .. } => {
             if record {
@@ -984,6 +1172,7 @@ fn analyze_stmt(
                 state.invalidate_collection(v);
                 state.set_iv(v.clone(), Interval::TOP);
             }
+            state.invalidate_collection(var);
             state.set_iv(var.clone(), elem_iv);
             if let Some(col) = range_len_col {
                 if !mutated.contains(col) {
@@ -991,6 +1180,7 @@ fn analyze_stmt(
                 }
             }
             if let Some(vv) = val_var {
+                state.invalidate_collection(vv);
                 state.set_iv(vv.clone(), Interval::TOP);
             }
             let _ = analyze_block(body, state.clone(), plan, record);
@@ -1003,7 +1193,14 @@ fn analyze_stmt(
             }
             let mut joined: Option<SymState> = None;
             for arm in arms {
-                if let Some(out) = analyze_block(&arm.body, state.clone(), plan, record) {
+                let mut arm_state = state.clone();
+                let mut bound = Vec::new();
+                arm.pattern.collect_bindings(&mut bound);
+                for name in bound {
+                    arm_state.invalidate_collection(&name);
+                    arm_state.set_iv(name, Interval::TOP);
+                }
+                if let Some(out) = analyze_block(&arm.body, arm_state, plan, record) {
                     joined = Some(match joined {
                         Some(acc) => join_states(&acc, &out),
                         None => out,
@@ -1049,7 +1246,6 @@ fn analyze_stmt(
                 let mut p = Some(&mut *plan);
                 let _ = eval_expr(expr, &state, &mut p);
             }
-            expr_mutates_collection(expr, &mut state);
             Some(state)
         }
     }
@@ -1142,6 +1338,7 @@ mod tests {
                     },
                     invariants: Vec::new(),
                     body: vec![Stmt::Assign {
+                        op: None,
                         name: "i".to_string(),
                         value: Expr {
                             kind: ExprKind::Binary {
@@ -1217,6 +1414,7 @@ mod tests {
                     },
                     invariants: Vec::new(),
                     body: vec![Stmt::Assign {
+                        op: None,
                         name: "i".to_string(),
                         value: Expr {
                             kind: ExprKind::Binary {
@@ -1313,6 +1511,7 @@ mod tests {
                     cond: bin(BinOp::Le, id("i", s(22, 1)), id("n", s(22, 2)), s(22, 0)),
                     invariants: Vec::new(),
                     body: vec![Stmt::Assign {
+                        op: None,
                         name: "i".to_string(),
                         value: bin(BinOp::Add, id("i", s(23, 1)), lit(1, s(23, 2)), inc_span),
                         span: s(23, 0),
@@ -1513,6 +1712,7 @@ mod tests {
                             span: s(50, 8),
                         },
                         Stmt::Assign {
+                            op: None,
                             name: "i".to_string(),
                             value: bin(BinOp::Add, id("i", s(50, 9)), lit(1, s(50, 10)), s(50, 11)),
                             span: s(50, 12),

@@ -323,7 +323,7 @@ impl<'a> NoHeapChecker<'a> {
             Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } => {
                 self.check_expr(fn_name, value);
             }
-            Stmt::IndexAssign { target, value, span } => {
+            Stmt::IndexAssign { target, value, span, .. } => {
                 self.emit(
                     span.line,
                     span.col,
@@ -629,6 +629,15 @@ impl<'a> NoHeapChecker<'a> {
                     self.check_expr(fn_name, p);
                 }
             }
+            ExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.check_expr(fn_name, cond);
+                self.check_expr(fn_name, then_expr);
+                self.check_expr(fn_name, else_expr);
+            }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 self.check_expr(fn_name, scrutinee);
                 for arm in arms {
@@ -655,6 +664,9 @@ mod tests {
 
     fn empty_module(structs: Vec<StructDecl>, functions: Vec<FnDecl>) -> Module {
         Module {
+            consts: Vec::new(),
+            const_exports: Default::default(),
+            const_pins: Default::default(),
             opaque_types: vec![],
             links: vec![],
             name: "test".to_string(),

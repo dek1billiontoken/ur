@@ -2487,6 +2487,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
             .unwrap_or(&[]);
         let mut checker = FnChecker {
             file,
+            const_pins: &module.const_pins,
             current_fn: f.name.clone(),
             fns: &fns,
             fn_contracts: &fn_contracts,
@@ -2571,6 +2572,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
         for f in &im.methods {
             let mut fc = FnChecker {
                 file,
+                const_pins: &module.const_pins,
                 current_fn: format!("__trait_{}_{}_{}", im.trait_name, im.target_ty.c_mangled(), f.name),
                 fns: &fns,
                 fn_contracts: &fn_contracts,
@@ -3459,6 +3461,7 @@ fn validate_type_ctx(
 
 struct FnChecker<'a> {
     file: &'a str,
+    const_pins: &'a HashMap<Span, Type>,
     current_fn: String,
     fns: &'a HashMap<String, FnSig>,
     fn_contracts: &'a HashMap<String, FnContract>,
@@ -3840,7 +3843,7 @@ impl<'a> FnChecker<'a> {
                 self.insert_var(name.clone(), final_ty, *mutable);
                 self.set_interval(name.clone(), iv);
             }
-            Stmt::Assign { name, value, span } => {
+            Stmt::Assign { name, value, span, .. } => {
                 let Some(info) = self.lookup_var(name) else {
                     self.err(
                         *span,
@@ -3880,6 +3883,7 @@ impl<'a> FnChecker<'a> {
                 fields,
                 value,
                 span,
+                ..
             } => {
                 let field_path = fields.join(".");
                 let Some(info) = self.lookup_var(object) else {
@@ -3954,7 +3958,7 @@ impl<'a> FnChecker<'a> {
                     }
                 }
             }
-            Stmt::IndexAssign { target, value, span } => {
+            Stmt::IndexAssign { target, value, span, .. } => {
                 let expected = self.check_place(target, "assign to an element of");
                 let Some(expected) = expected else {
                     let _ = self.check_expr(value, None);
@@ -3981,22 +3985,7 @@ impl<'a> FnChecker<'a> {
                 else_body,
                 ..
             } => {
-                if let Some(t) = self.check_expr(cond, Some(&Type::Bool)) {
-                    if matches!(t, Type::Secret(_)) {
-                        self.err_patch(
-                            cond.span,
-                            "E217_SECRET_IN_CONTROL_FLOW",
-                            format!("secret value of type {} cannot be used in an if condition (timing side-channel)", t.display()),
-                            "use ct_eq(...) or explicitly call declassify(...) only after constant-time checks",
-                        );
-                    } else if t != Type::Bool {
-                        self.err(
-                            cond.span,
-                            "E202_TYPE_MISMATCH",
-                            format!("if condition must be bool, got {}", t.display()),
-                        );
-                    }
-                }
+                self.check_if_condition(cond);
                 let base_intervals = self.intervals.clone();
 
                 self.scopes.push(HashMap::new());
@@ -4666,6 +4655,64 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Checks an element position: an `i64` that is not secret.
+    fn check_position(&mut self, index: &Expr) {
+        match self.check_expr(index, Some(&Type::I64)) {
+            Some(Type::I64) | None => {}
+            Some(t @ Type::Secret(_)) => self.err_patch(
+                index.span,
+                "E217_SECRET_IN_CONTROL_FLOW",
+                format!("secret value of type {} cannot be used as an index (cache timing side-channel)", t.display()),
+                "avoid secret-dependent indexing or explicitly call declassify(...)",
+            ),
+            Some(t) => self.err(
+                index.span,
+                "E202_TYPE_MISMATCH",
+                format!("vec index must be i64, got {}", t.display()),
+            ),
+        }
+    }
+
+    /// Checks the `fn(T, T) -> bool` given to `vec.sort_by`. It is called here,
+    /// so the caller needs whatever capabilities it uses.
+    fn check_comparator(&mut self, elem: &Type, before: &Expr) {
+        let hint = Type::Fn(
+            vec![elem.clone(), elem.clone()],
+            Box::new(Type::Bool),
+            Vec::new(),
+        );
+        let Some(found) = self.check_expr(before, Some(&hint)) else {
+            return;
+        };
+        match &found {
+            Type::Fn(params, ret, uses)
+                if params.len() == 2
+                    && params.iter().all(|p| p == elem)
+                    && **ret == Type::Bool =>
+            {
+                for req in uses {
+                    if !self.allowed_caps.iter().any(|a| cap_satisfies(a, req)) {
+                        self.err_patch(
+                            before.span,
+                            "E204_MISSING_CAPABILITY",
+                            format!("vec.sort_by() calls a comparator that requires capability '{req}'"),
+                            format!("add '{req}' to caller signature: uses [{req}]"),
+                        );
+                    }
+                }
+            }
+            _ => self.err(
+                before.span,
+                "E202_TYPE_MISMATCH",
+                format!(
+                    "vec.sort_by() expects fn({0}, {0}) -> bool, got {1}",
+                    elem.display(),
+                    found.display()
+                ),
+            ),
+        }
+    }
+
     /// Whether an `impl` block gives `ty` its own method called `method`.
     fn has_user_method(&self, ty: &Type, method: &str) -> bool {
         self.trait_methods
@@ -5113,6 +5160,8 @@ impl<'a> FnChecker<'a> {
     }
 
     fn check_expr(&mut self, expr: &Expr, expected: Option<&Type>) -> Option<Type> {
+        // A literal that stands for a typed constant keeps the declared type.
+        let expected = self.const_pins.get(&expr.span).or(expected);
         let ty = self.check_expr_inner(expr, expected);
         if let Some(t) = &ty {
             self.type_info.expr_types.insert(expr.span, t.clone());
@@ -6901,6 +6950,104 @@ impl<'a> FnChecker<'a> {
                         }
                         Some(Type::Unit)
                     }
+                    (Type::Vec(elem), "sort_by") if !self.has_user_method(&recv_ty, "sort_by") => {
+                        self.check_place(receiver, "call sort_by() on");
+                        if args.len() != 1 {
+                            self.err(
+                                expr.span,
+                                "E205_ARITY_MISMATCH",
+                                "vec.sort_by(before) expects 1 argument",
+                            );
+                            for a in args {
+                                let _ = self.check_expr(a, None);
+                            }
+                            return Some(Type::Unit);
+                        }
+                        if self.is_linear_type(elem) {
+                            self.err(
+                                expr.span,
+                                "E202_TYPE_MISMATCH",
+                                format!(
+                                    "vec.sort_by() passes elements to the comparator by copy, which linear {} does not allow",
+                                    elem.display()
+                                ),
+                            );
+                        }
+                        self.check_comparator(elem, &args[0]);
+                        Some(Type::Unit)
+                    }
+                    (Type::Vec(elem), "insert") if !self.has_user_method(&recv_ty, "insert") => {
+                        self.check_place(receiver, "call insert() on");
+                        if args.len() != 2 {
+                            self.err(
+                                expr.span,
+                                "E205_ARITY_MISMATCH",
+                                "vec.insert(i, x) expects 2 arguments",
+                            );
+                            for a in args {
+                                let _ = self.check_expr(a, None);
+                            }
+                            return Some(Type::Unit);
+                        }
+                        self.check_position(&args[0]);
+                        if let Some(at) = self.check_expr(&args[1], Some(elem)) {
+                            let boxes_into_dyn =
+                                matches!(**elem, Type::DynTrait(_)) && at != **elem;
+                            if boxes_into_dyn || !self.can_assign(elem, &at) {
+                                self.err(
+                                    args[1].span,
+                                    "E202_TYPE_MISMATCH",
+                                    format!(
+                                        "vec.insert() expects {}, got {}",
+                                        elem.display(),
+                                        at.display()
+                                    ),
+                                );
+                            }
+                        }
+                        Some(Type::Unit)
+                    }
+                    (Type::Vec(elem), "remove") if !self.has_user_method(&recv_ty, "remove") => {
+                        self.check_place(receiver, "call remove() on");
+                        if args.len() != 1 {
+                            self.err(
+                                expr.span,
+                                "E205_ARITY_MISMATCH",
+                                "vec.remove(i) expects 1 argument",
+                            );
+                        }
+                        for a in args {
+                            self.check_position(a);
+                        }
+                        Some((**elem).clone())
+                    }
+                    (Type::Vec(elem), SLICE_METHOD) => {
+                        for a in args {
+                            self.check_position(a);
+                        }
+                        if self.is_linear_type(elem) {
+                            self.err(
+                                expr.span,
+                                "E202_TYPE_MISMATCH",
+                                format!(
+                                    "a slice copies its elements, which linear {} does not allow",
+                                    elem.display()
+                                ),
+                            );
+                        }
+                        Some(recv_ty.clone())
+                    }
+                    (_, SLICE_METHOD) => {
+                        for a in args {
+                            self.check_position(a);
+                        }
+                        self.err(
+                            expr.span,
+                            "E202_TYPE_MISMATCH",
+                            format!("only a vec can be sliced, got {}", recv_ty.display()),
+                        );
+                        None
+                    }
                     (Type::Map(_, _), "len") => {
                         if !args.is_empty() {
                             self.err(expr.span, "E205_ARITY_MISMATCH", "map.len() takes 0 arguments");
@@ -8265,6 +8412,11 @@ impl<'a> FnChecker<'a> {
                 self.loop_depth = saved_loop_depth;
                 Some(Type::Fn(resolved_params, Box::new(resolved_ret), uses.clone()))
             }
+            ExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => self.check_if_expr(expr.span, cond, then_expr, else_expr, expected),
             ExprKind::MatchExpr { scrutinee, arms } => {
                 let scrut_ty = self.check_expr(scrutinee, None)?;
                 if matches!(scrut_ty, Type::Secret(_)) {
@@ -8336,6 +8488,81 @@ impl<'a> FnChecker<'a> {
 
                 self.check_exhaustiveness(&scrut_ty, expr.span, &covered, has_wildcard);
                 result_ty
+            }
+        }
+    }
+
+    /// Checks `if` in value position with the same rules as the statement form:
+    /// no secret condition, and both branches are checked for moves and capabilities.
+    fn check_if_expr(
+        &mut self,
+        span: Span,
+        cond: &Expr,
+        then_expr: &Expr,
+        else_expr: &Expr,
+        expected: Option<&Type>,
+    ) -> Option<Type> {
+        self.check_if_condition(cond);
+        let base = self.intervals.clone();
+        let then_ty = self.check_branch(cond, false, then_expr, expected);
+        self.intervals = base.clone();
+        let else_ty = self.check_branch(cond, true, else_expr, then_ty.as_ref().or(expected));
+        self.intervals = base;
+        let (then_ty, else_ty) = (then_ty?, else_ty?);
+        if then_ty != else_ty {
+            self.err(
+                span,
+                "E202_TYPE_MISMATCH",
+                format!(
+                    "if branch type mismatch: expected {}, got {}",
+                    then_ty.display(),
+                    else_ty.display()
+                ),
+            );
+        } else if then_ty == Type::Unit {
+            self.err_patch(
+                span,
+                "E202_TYPE_MISMATCH",
+                "an if expression needs branches that produce a value",
+                "use an 'if' statement",
+            );
+        }
+        Some(then_ty)
+    }
+
+    fn check_branch(
+        &mut self,
+        cond: &Expr,
+        negated: bool,
+        branch: &Expr,
+        expected: Option<&Type>,
+    ) -> Option<Type> {
+        self.scopes.push(HashMap::new());
+        self.intervals.push(HashMap::new());
+        if let Some((name, iv)) = self.narrow_cond(cond, negated) {
+            self.set_interval(name, Some(iv));
+        }
+        let ty = self.check_expr(branch, expected);
+        self.intervals.pop();
+        self.scopes.pop();
+        ty
+    }
+
+    fn check_if_condition(&mut self, cond: &Expr) {
+        if let Some(t) = self.check_expr(cond, Some(&Type::Bool)) {
+            if matches!(t, Type::Secret(_)) {
+                self.err_patch(
+                    cond.span,
+                    "E217_SECRET_IN_CONTROL_FLOW",
+                    format!("secret value of type {} cannot be used in an if condition (timing side-channel)", t.display()),
+                    "use ct_eq(...) or explicitly call declassify(...) only after constant-time checks",
+                );
+            } else if t != Type::Bool {
+                self.err(
+                    cond.span,
+                    "E202_TYPE_MISMATCH",
+                    format!("if condition must be bool, got {}", t.display()),
+                );
             }
         }
     }
@@ -9014,6 +9241,15 @@ fn collect_free_vars_expr(expr: &Expr, bound: &HashSet<String>, out: &mut Vec<St
         }
         ExprKind::EnumLit { payload: Some(inner), .. } => {
             collect_free_vars_expr(inner, bound, out);
+        }
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_free_vars_expr(cond, bound, out);
+            collect_free_vars_expr(then_expr, bound, out);
+            collect_free_vars_expr(else_expr, bound, out);
         }
         ExprKind::MatchExpr { scrutinee, arms } => {
             collect_free_vars_expr(scrutinee, bound, out);

@@ -2213,23 +2213,34 @@ fn try_interval_prove(f: &FnDecl) -> Option<(String, String)> {
     }
 }
 
+/// Whether any part of a body writes into a vector in a way the model does not
+/// follow: element assignment, or a mutating method anywhere in an expression.
 fn mutates_vec_elements(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|s| match s {
-        Stmt::IndexAssign { .. } => true,
-        Stmt::Expr { expr, .. } => matches!(
-            &expr.kind,
-            ExprKind::MethodCall { method, .. } if matches!(method.as_str(), "swap" | "sort")
-        ),
-        Stmt::If { then_body, else_body, .. } => {
-            mutates_vec_elements(then_body) || mutates_vec_elements(else_body)
+    let mut found = false;
+    for stmt in &mut stmts.to_vec() {
+        stmt_mutates_vec(stmt, &mut found);
+    }
+    found
+}
+
+fn stmt_mutates_vec(stmt: &mut Stmt, found: &mut bool) {
+    *found |= matches!(stmt, Stmt::IndexAssign { .. });
+    let mut in_blocks = false;
+    crate::lower::each_in_stmt(stmt, &mut |e| expr_mutates_vec(e, found), &mut |block| {
+        for s in block {
+            stmt_mutates_vec(s, &mut in_blocks);
         }
-        Stmt::While { body, .. }
-        | Stmt::For { body, .. }
-        | Stmt::Scope { body, .. }
-        | Stmt::Mock { body, .. } => mutates_vec_elements(body),
-        Stmt::Match { arms, .. } => arms.iter().any(|arm| mutates_vec_elements(&arm.body)),
-        _ => false,
-    })
+    });
+    *found |= in_blocks;
+}
+
+fn expr_mutates_vec(expr: &mut Expr, found: &mut bool) {
+    *found |= matches!(
+        &expr.kind,
+        ExprKind::MethodCall { method, .. }
+            if matches!(method.as_str(), "swap" | "sort" | "sort_by" | "insert" | "remove")
+    );
+    crate::lower::each_child(expr, &mut |child| expr_mutates_vec(child, found));
 }
 
 pub fn prove_module(module: &Module, target_fn: Option<&str>, emit_only: bool) -> Vec<ProveResult> {
@@ -2259,7 +2270,7 @@ pub fn prove_module_with_options(
                 fn_name: f.name.clone(),
                 status: "unsupported".to_string(),
                 smt2: String::new(),
-                detail: "vec element mutation (v[i] = x, swap, sort) not supported in prover".to_string(),
+                detail: "vec element mutation (v[i] = x, swap, sort, insert, remove) not supported in prover".to_string(),
             });
             continue;
         }

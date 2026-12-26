@@ -2263,6 +2263,50 @@ static inline void isurus_closure_env_dec(void* env) {
         ELEM_T tmp = *a; \
         *a = *b; \
         *b = tmp; \
+    } \
+    static inline void NAME##_insert(NAME* vp, int64_t idx, ELEM_T elem) { \
+        NAME v = *vp; \
+        if (!v || idx < 0 || idx > v->len) isurus_bounds_fail(idx, v ? v->len : 0); \
+        ELEM_INC(elem); \
+        v = NAME##_ensure_unique(v); \
+        *vp = v; \
+        if (v->len >= v->cap) { \
+            int64_t ncap = v->cap == 0 ? 4 : v->cap * 2; \
+            ELEM_T* ndata = (ELEM_T*)realloc(v->data, (size_t)ncap * sizeof(ELEM_T)); \
+            if (!ndata) isurus_oom(); \
+            v->data = ndata; \
+            v->cap = ncap; \
+        } \
+        memmove(v->data + idx + 1, v->data + idx, (size_t)(v->len - idx) * sizeof(ELEM_T)); \
+        v->data[idx] = elem; \
+        v->len++; \
+    } \
+    /* The caller takes over the vector's reference to the removed element. */ \
+    static inline ELEM_T NAME##_remove(NAME* vp, int64_t idx) { \
+        NAME v = *vp; \
+        if (!v || idx < 0 || idx >= v->len) isurus_bounds_fail(idx, v ? v->len : 0); \
+        v = NAME##_ensure_unique(v); \
+        *vp = v; \
+        ELEM_T out = v->data[idx]; \
+        memmove(v->data + idx, v->data + idx + 1, (size_t)(v->len - idx - 1) * sizeof(ELEM_T)); \
+        v->len--; \
+        return out; \
+    } \
+    static inline NAME NAME##_slice(NAME v, int64_t start, int64_t end) { \
+        int64_t len = v ? v->len : 0; \
+        if (end < 0 || end > len) isurus_bounds_fail(end, len); \
+        if (start < 0 || start > end) isurus_bounds_fail(start, end); \
+        NAME out = NAME##_new(); \
+        if (end > start) { \
+            int64_t n = end - start; \
+            out->data = (ELEM_T*)malloc((size_t)n * sizeof(ELEM_T)); \
+            if (!out->data) isurus_oom(); \
+            memcpy(out->data, v->data + start, (size_t)n * sizeof(ELEM_T)); \
+            out->len = n; \
+            out->cap = n; \
+            for (int64_t i = 0; i < n; i++) { ELEM_INC(out->data[i]); } \
+        } \
+        return out; \
     }
 
 /* Ascending order for vec.sort(). NaN sorts after every other float; str compares bytes. */
@@ -2308,6 +2352,49 @@ static inline void isurus_closure_env_dec(void* env) {
             ELEM_T* t = src; src = dst; dst = t; \
         } \
         if (src != a) memcpy(a, src, (size_t)n * sizeof(ELEM_T)); \
+        free(buf); \
+    }
+
+/* sort_by: the same merge sort with a caller's comparator. It runs on a copy of the
+   element handles, so the vector stays readable and unchanged while the comparator
+   runs, and every step yields a permutation however inconsistent the answers are. */
+#define ISURUS_DEFINE_VEC_SORT_BY(NAME, ELEM_T) \
+    static inline void NAME##_sort_by(NAME* vp, void* env, bool (*less)(void*, ELEM_T, ELEM_T)) { \
+        const int64_t run = 16; \
+        if (!*vp || (*vp)->len < 2) return; \
+        NAME v = NAME##_ensure_unique(*vp); \
+        *vp = v; \
+        int64_t n = v->len; \
+        ELEM_T* a = (ELEM_T*)malloc((size_t)n * sizeof(ELEM_T)); \
+        ELEM_T* buf = (ELEM_T*)malloc((size_t)n * sizeof(ELEM_T)); \
+        if (!a || !buf) isurus_oom(); \
+        memcpy(a, v->data, (size_t)n * sizeof(ELEM_T)); \
+        for (int64_t lo = 0; lo < n; lo += run) { \
+            int64_t hi = n - lo < run ? n : lo + run; \
+            for (int64_t i = lo + 1; i < hi; i++) { \
+                ELEM_T x = a[i]; \
+                int64_t j = i; \
+                while (j > lo && less(env, x, a[j - 1])) { a[j] = a[j - 1]; j--; } \
+                a[j] = x; \
+            } \
+        } \
+        ELEM_T* src = a; \
+        ELEM_T* dst = buf; \
+        for (int64_t w = run; w < n; w *= 2) { \
+            for (int64_t lo = 0; lo < n; lo += 2 * w) { \
+                int64_t mid = n - lo < w ? n : lo + w; \
+                int64_t hi = n - lo < 2 * w ? n : lo + 2 * w; \
+                int64_t i = lo, j = mid, k = lo; \
+                while (i < mid && j < hi) { \
+                    if (less(env, src[j], src[i])) { dst[k++] = src[j++]; } else { dst[k++] = src[i++]; } \
+                } \
+                while (i < mid) dst[k++] = src[i++]; \
+                while (j < hi) dst[k++] = src[j++]; \
+            } \
+            ELEM_T* t = src; src = dst; dst = t; \
+        } \
+        memcpy(v->data, src, (size_t)n * sizeof(ELEM_T)); \
+        free(a); \
         free(buf); \
     }
 
