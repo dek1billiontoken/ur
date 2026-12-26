@@ -260,7 +260,7 @@ fn expr_fallback_reason(expr: &Expr) -> Option<String> {
         ExprKind::Call { args, .. } => args.iter().find_map(expr_fallback_reason),
         ExprKind::StructLit { fields, .. } => fields.iter().find_map(|(_, v)| expr_fallback_reason(v)),
         ExprKind::EnumLit { payload, .. } => payload.as_deref().and_then(expr_fallback_reason),
-        ExprKind::MethodCall { method, .. } if matches!(method.as_str(), "swap" | "sort") => {
+        ExprKind::MethodCall { method, .. } if matches!(method.as_str(), "swap" | "sort" | "sort_by") => {
             Some(format!("method '{}'", method))
         }
         ExprKind::MethodCall { receiver, args, .. } => {

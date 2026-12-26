@@ -2218,7 +2218,7 @@ fn mutates_vec_elements(stmts: &[Stmt]) -> bool {
         Stmt::IndexAssign { .. } => true,
         Stmt::Expr { expr, .. } => matches!(
             &expr.kind,
-            ExprKind::MethodCall { method, .. } if matches!(method.as_str(), "swap" | "sort")
+            ExprKind::MethodCall { method, .. } if matches!(method.as_str(), "swap" | "sort" | "sort_by")
         ),
         Stmt::If { then_body, else_body, .. } => {
             mutates_vec_elements(then_body) || mutates_vec_elements(else_body)

@@ -4655,6 +4655,46 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Checks the `fn(T, T) -> bool` given to `vec.sort_by`. It is called here,
+    /// so the caller needs whatever capabilities it uses.
+    fn check_comparator(&mut self, elem: &Type, before: &Expr) {
+        let hint = Type::Fn(
+            vec![elem.clone(), elem.clone()],
+            Box::new(Type::Bool),
+            Vec::new(),
+        );
+        let Some(found) = self.check_expr(before, Some(&hint)) else {
+            return;
+        };
+        match &found {
+            Type::Fn(params, ret, uses)
+                if params.len() == 2
+                    && params.iter().all(|p| p == elem)
+                    && **ret == Type::Bool =>
+            {
+                for req in uses {
+                    if !self.allowed_caps.iter().any(|a| cap_satisfies(a, req)) {
+                        self.err_patch(
+                            before.span,
+                            "E204_MISSING_CAPABILITY",
+                            format!("vec.sort_by() calls a comparator that requires capability '{req}'"),
+                            format!("add '{req}' to caller signature: uses [{req}]"),
+                        );
+                    }
+                }
+            }
+            _ => self.err(
+                before.span,
+                "E202_TYPE_MISMATCH",
+                format!(
+                    "vec.sort_by() expects fn({0}, {0}) -> bool, got {1}",
+                    elem.display(),
+                    found.display()
+                ),
+            ),
+        }
+    }
+
     /// Whether an `impl` block gives `ty` its own method called `method`.
     fn has_user_method(&self, ty: &Type, method: &str) -> bool {
         self.trait_methods
@@ -6890,6 +6930,32 @@ impl<'a> FnChecker<'a> {
                                 ),
                             );
                         }
+                        Some(Type::Unit)
+                    }
+                    (Type::Vec(elem), "sort_by") if !self.has_user_method(&recv_ty, "sort_by") => {
+                        self.check_place(receiver, "call sort_by() on");
+                        if args.len() != 1 {
+                            self.err(
+                                expr.span,
+                                "E205_ARITY_MISMATCH",
+                                "vec.sort_by(before) expects 1 argument",
+                            );
+                            for a in args {
+                                let _ = self.check_expr(a, None);
+                            }
+                            return Some(Type::Unit);
+                        }
+                        if self.is_linear_type(elem) {
+                            self.err(
+                                expr.span,
+                                "E202_TYPE_MISMATCH",
+                                format!(
+                                    "vec.sort_by() passes elements to the comparator by copy, which linear {} does not allow",
+                                    elem.display()
+                                ),
+                            );
+                        }
+                        self.check_comparator(elem, &args[0]);
                         Some(Type::Unit)
                     }
                     (Type::Map(_, _), "len") => {

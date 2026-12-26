@@ -23,6 +23,11 @@ const IF_EXPR: (&str, &str) = (
     include_str!("fixtures/everyday_if.expected"),
 );
 
+const SORT_BY: (&str, &str) = (
+    include_str!("fixtures/everyday_sort_by.isr"),
+    include_str!("fixtures/everyday_sort_by.expected"),
+);
+
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("isurus_everyday_{}_{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -349,6 +354,7 @@ fn generated_c_is_strict_c99() {
     assert_strict_c99("compound", &[("main.isr", COMPOUND.0)]);
     assert_strict_c99("consts", &consts_files());
     assert_strict_c99("if_expr", &[("main.isr", IF_EXPR.0)]);
+    assert_strict_c99("sort_by", &[("main.isr", SORT_BY.0)]);
 }
 
 #[test]
@@ -419,4 +425,53 @@ fn elided_bounds_checks_follow_the_vector() {
         let src = format!("mod m\n\npub fn main()\n    uses [IO]\n{{\n    {body}\n}}\n");
         assert_traps(&format!("elide_{name}"), &src, 102);
     }
+}
+
+#[test]
+fn sort_by_runs() {
+    assert_runs("sort_by", &[("main.isr", SORT_BY.0)], SORT_BY.1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sort_by_is_clean_under_sanitizers() {
+    assert_sanitized("sort_by", &[("main.isr", SORT_BY.0)], SORT_BY.1);
+}
+
+#[test]
+fn sort_by_is_checked() {
+    let mismatch = "E202_TYPE_MISMATCH";
+    let body = |b: &str| format!("mod m\n\nfn lt(a: i64, b: i64) -> bool\n    uses [IO]\n{{\n    print(\"x\")\n    return a < b\n}}\n\nfn f() {{\n    {b}\n}}\n");
+    let less = "|a: i64, b: i64| a < b";
+    for (name, stmts, code) in [
+        ("immutable", format!("let v = [1]\n    v.sort_by({less})"), "E203"),
+        ("arity", "let mut v = [1]\n    v.sort_by()".to_string(), "E205"),
+        ("one_param", "let mut v = [1]\n    v.sort_by(|a: i64| a < 1)".to_string(), mismatch),
+        ("not_bool", "let mut v = [1]\n    v.sort_by(|a: i64, b: i64| a - b)".to_string(), mismatch),
+        ("wrong_elem", "let mut v = [1]\n    v.sort_by(|a: str, b: str| true)".to_string(), mismatch),
+        ("not_fn", "let mut v = [1]\n    v.sort_by(3)".to_string(), mismatch),
+        ("capability", "let mut v = [1]\n    v.sort_by(lt)".to_string(), "E204"),
+        ("secret", "let mut v = [secret(1)]\n    v.sort_by(|a: secret[i64], b: secret[i64]| a < b)".to_string(), "E217"),
+        ("captured", format!("let mut v = [1]\n    v.sort_by(|a: i64, b: i64| a < v[0])"), "E256"),
+    ] {
+        assert_rejected(&format!("sort_by_{name}"), &body(&stmts), code);
+    }
+}
+
+#[test]
+fn user_defined_sort_by_wins() {
+    let src = "mod m\n\ntrait S {\n    fn sort_by(self: Self, k: i64) -> i64\n}\n\nimpl S for vec[i64] {\n    fn sort_by(self: vec[i64], k: i64) -> i64 {\n        return self.len() + k\n    }\n}\n\npub fn main()\n    uses [IO]\n{\n    let v = [1, 2]\n    print_i64(v.sort_by(10))\n}\n";
+    assert_runs("user_sort_by", &[("main.isr", src)], "12\n");
+}
+
+#[test]
+fn a_trap_inside_a_comparator_stops_the_program() {
+    assert_traps("sort_by_trap", &main_body("let mut v = [1, 2]\n    v.sort_by(|a: i64, b: i64| 10 / (a - a) > b)"), 106);
+}
+
+#[test]
+fn prover_does_not_ignore_sort_by() {
+    let src = "mod m\n\npub fn f() -> i64\n    post (r) => r == 2\n{\n    let mut v = [2, 1]\n    v.sort_by(|a: i64, b: i64| a < b)\n    return v[0]\n}\n";
+    let out = isurus("sort_by_prove", &["prove"], src);
+    assert!(text(&out).contains("[UNSUPPORTED] f"), "{}", text(&out));
 }

@@ -3039,6 +3039,8 @@ impl<'a> CGen<'a> {
                     "ISURUS_DEFINE_VEC({}, {}, {}, {}, {})\n",
                     name, inner_c, opt_c, e_inc, e_dec
                 ));
+                self.out
+                    .push_str(&format!("ISURUS_DEFINE_VEC_SORT_BY({name}, {inner_c})\n"));
                 if inner.is_sortable() {
                     let less = match inner.as_ref() {
                         Type::Str => "ISURUS_LESS_STR",
@@ -7659,7 +7661,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     );
                 }
                 if matches!(&recv_ty, Type::Vec(_))
-                    && matches!(method.as_str(), "swap" | "sort")
+                    && matches!(method.as_str(), "swap" | "sort" | "sort_by")
                     && !self
                         .type_info
                         .resolved_methods
@@ -7668,7 +7670,26 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     let mut indices = Vec::new();
                     self.emit_place_indices(receiver, f, indent, prelude, &mut indices);
                     let mut call_args = String::new();
-                    for a in args {
+                    // The comparator is made before the place is taken, so that
+                    // anything it captures still shares the vector and forces a copy.
+                    for a in args.iter().filter(|_| method == "sort_by") {
+                        let cc = self.emit_expr(a, f, indent, prelude);
+                        let fn_ct = self
+                            .type_info
+                            .expr_types
+                            .get(&a.span)
+                            .map(|t| self.c_type(t))
+                            .unwrap_or_else(|| "void*".to_string());
+                        let tmp = self.fresh_tmp("cmp");
+                        prelude.push_str(&format!("{pad}{fn_ct} {tmp} = {cc};\n"));
+                        call_args.push_str(&format!(", {tmp}.env, {tmp}.fn"));
+                        if !Self::is_borrowed_alias(&a.kind) {
+                            if let Some(top) = self.temp_drops.last_mut() {
+                                top.push((tmp, fn_ct));
+                            }
+                        }
+                    }
+                    for a in args.iter().filter(|_| method == "swap") {
                         let ac = self.emit_expr(a, f, indent, prelude);
                         let tmp = self.fresh_tmp("swap_idx");
                         prelude.push_str(&format!("{pad}int64_t {tmp} = {ac};\n"));
@@ -9023,6 +9044,10 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     body: body.clone(),
                     span: expr.span,
                 };
+                // A closure need not use every argument it is given.
+                for p in params {
+                    self.out.push_str(&format!("    (void){};\n", p.name));
+                }
                 for st in body {
                     self.emit_stmt(st, &closure_fn, 1);
                 }
