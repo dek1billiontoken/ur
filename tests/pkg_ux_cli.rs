@@ -239,7 +239,7 @@ fn update_dry_run_reports_cap_diff_without_creating_or_modifying_lockfile() {
         dry_mod_out
     );
     assert!(
-        dry_mod_out.contains("helper: +Net.Connect; ESCALATED: Net.Connect"),
+        dry_mod_out.contains("helper: !Net.Connect"),
         "expected Net.Connect escalation diff in stdout:\n{}",
         dry_mod_out
     );
@@ -342,7 +342,7 @@ fn update_fail_on_escalation_exits_nonzero_when_dep_adds_capability() {
     let dry_stdout = stdout_norm(&dry_esc);
     let dry_stderr = stderr_norm(&dry_esc);
     assert!(
-        dry_stdout.contains("helper: +Net.Connect; ESCALATED: Net.Connect"),
+        dry_stdout.contains("helper: !Net.Connect"),
         "expected escalation diff in stdout:\n{}",
         dry_stdout
     );
@@ -372,7 +372,7 @@ fn update_fail_on_escalation_exits_nonzero_when_dep_adds_capability() {
     let esc_stdout = stdout_norm(&esc);
     let esc_stderr = stderr_norm(&esc);
     assert!(
-        esc_stdout.contains("helper: +Net.Connect; ESCALATED: Net.Connect"),
+        esc_stdout.contains("helper: !Net.Connect"),
         "expected escalation diff in stdout:\n{}",
         esc_stdout
     );

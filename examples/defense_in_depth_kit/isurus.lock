@@ -4,7 +4,7 @@
 name = "audit_event"
 path = "../../packages/audit_event/lib.isr"
 version = "0.1.0"
-checksum = "sha256:d96c32fe6515b300608071a083a86b6f43969cd8b320680772efde1d21ce31d6"
+checksum = "sha256:96d43f1f9dce0e759a7ae582b5974a611c78e071ba30cafbeca4e4b06885927b"
 hash = "fnv1a64:9b1a8a4acb7fb3fb"
 capabilities = []
 
@@ -12,7 +12,7 @@ capabilities = []
 name = "graphql_guard"
 path = "../../packages/graphql_guard/lib.isr"
 version = "0.1.0"
-checksum = "sha256:916abdc7d7cb53a87c37c3842a7cf4cb675d91bcb7ab64c29999dfe796618412"
+checksum = "sha256:601603b495056ee4abe6b91925df7c6beb57f99f1326136b9a73a380a5d9adc3"
 hash = "fnv1a64:1e5b1fcb13a7c56c"
 capabilities = []
 
@@ -20,7 +20,7 @@ capabilities = []
 name = "http_problem"
 path = "../../packages/http_problem/lib.isr"
 version = "0.1.0"
-checksum = "sha256:8ae230235300b6acfd3c32f093a3f10b28ad8e1500b45ece7fd2cc1aaaf1091b"
+checksum = "sha256:b28b4a805adbf696b77bfc98f73863d0722f935d62b267f4ab0417304d2f0466"
 hash = "fnv1a64:d770beee52cc10e5"
 capabilities = []
 
@@ -28,7 +28,7 @@ capabilities = []
 name = "ip_cidr"
 path = "../../packages/ip_cidr/lib.isr"
 version = "0.1.0"
-checksum = "sha256:26482dca8b5b4d92868650083370f7f1d1ad30791072ad869f4a2eefc563d95a"
+checksum = "sha256:3418f71a4c419fa9ed2f2b89277d3e20187c67eb0367937a6951a9cba82c430f"
 hash = "fnv1a64:cf2b684333229db2"
 capabilities = []
 
@@ -36,7 +36,7 @@ capabilities = []
 name = "json_patch_guard"
 path = "../../packages/json_patch_guard/lib.isr"
 version = "0.1.0"
-checksum = "sha256:3974afb45220888ac0e51d734495cb53d42c765b0daa1e61d153a627f0b44533"
+checksum = "sha256:16342e7d641826c6b9f43f2e6ec120734b47b588232e9840e4fdb874664affaf"
 hash = "fnv1a64:4cc499b482f3a141"
 capabilities = []
 
@@ -44,7 +44,7 @@ capabilities = []
 name = "oauth_scope"
 path = "../../packages/oauth_scope/lib.isr"
 version = "0.1.0"
-checksum = "sha256:535884980d405973e09c0e449e3b1ffaa653e203d8bd7b5881d30927c26b5d52"
+checksum = "sha256:35437e160aba09e6da50f659e4d187661c9c86aa3cf1209a2f064446dc96dacf"
 hash = "fnv1a64:0a6228102f7f3048"
 capabilities = []
 
@@ -52,7 +52,7 @@ capabilities = []
 name = "sbom_manifest"
 path = "../../packages/sbom_manifest/lib.isr"
 version = "0.1.0"
-checksum = "sha256:cc00fa52954b399d126d470acdce9f15739dfcd9d69f7ea9afef6b2e6511861c"
+checksum = "sha256:050356d6d24689c51641c99962e70693107a8638a1ad531a905353ede70fb37a"
 hash = "fnv1a64:90aa28719ca26c90"
 capabilities = []
 
@@ -60,6 +60,6 @@ capabilities = []
 name = "url_ssrf_guard"
 path = "../../packages/url_ssrf_guard/lib.isr"
 version = "0.1.0"
-checksum = "sha256:e66fe5385b21c4f700ea356f2c5983164ed9748999d6c9b1454711a260b9446f"
+checksum = "sha256:ef7c9b5de85a5fa950ccfbfc3abfa5d408ed478a553d3c683cf114da9d77c03f"
 hash = "fnv1a64:6c7f7f9dc6006f24"
 capabilities = []

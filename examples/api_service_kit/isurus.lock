@@ -4,7 +4,7 @@
 name = "env_config"
 path = "../../packages/env_config/lib.isr"
 version = "0.1.0"
-checksum = "sha256:5648dfa2d3a8134dafad099a571588bc1de9de0ef939814d0da823ff95f0b470"
+checksum = "sha256:1f31745cfd7d19e7531a8647236d9955cf904a9f9d34d3b83cf398f0dab5ae54"
 hash = "fnv1a64:ee32e42f4a774a95"
 capabilities = []
 
@@ -12,7 +12,7 @@ capabilities = []
 name = "http_guard"
 path = "../../packages/http_guard/lib.isr"
 version = "0.1.0"
-checksum = "sha256:257055b7740f8fb8ed40060920766712399f8d145d59d5c0b5383e5f412ea562"
+checksum = "sha256:5126178f5000f9799460575e9c4cc9313aaad467e6784ec0db33ba7e38a9916a"
 hash = "fnv1a64:d08517834e2b81bf"
 capabilities = []
 
@@ -20,15 +20,15 @@ capabilities = []
 name = "http_router"
 path = "../../packages/http_router/lib.isr"
 version = "0.1.0"
-checksum = "sha256:7ba88beae2f70c59b98bc148389dbe6c8e675e0646acad22e69bfae1117d4ac2"
-hash = "fnv1a64:11c5a46d723ecbe0"
+checksum = "sha256:8e604e77cb1d5c04982397a2549c934394f08d52c02b518473371fdb7dfbea87"
+hash = "fnv1a64:f9d8f05ea0e79904"
 capabilities = ["Deception.Tarpit"]
 
 [[dependency]]
 name = "obs_log"
 path = "../../packages/obs_log/lib.isr"
 version = "0.1.0"
-checksum = "sha256:4bd856c10b8f9c9a207ec5749b5ffa276c8358ee0105408912424e7a943891fc"
+checksum = "sha256:66c520c9b4ca1fb471a6a398375584e82d8a87d87f607964c94898a98fa126bd"
 hash = "fnv1a64:e65f053e6ca8a8c1"
 capabilities = []
 
@@ -36,6 +36,6 @@ capabilities = []
 name = "openapi"
 path = "../../packages/openapi/lib.isr"
 version = "0.1.0"
-checksum = "sha256:71de6bcf898968e7c95ecf0c92445a82ed7948c59dd646fd983ad29ebed2c0d4"
+checksum = "sha256:533a4a5223b9f270f0c721114f09f4babfa7d488808e889b59b814dd31086fba"
 hash = "fnv1a64:a0c494cd7967c042"
 capabilities = []

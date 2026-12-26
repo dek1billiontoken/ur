@@ -4,7 +4,7 @@
 name = "cors_policy"
 path = "../../packages/cors_policy/lib.isr"
 version = "0.1.0"
-checksum = "sha256:8582edee0a26095b6363f68e601e84d90b7f154257aa551b05ec21e8d5776d6e"
+checksum = "sha256:e69f987ef45f0c67446a43cabe96f46d899112fb4e3be55c0fac9da7521e7aaf"
 hash = "fnv1a64:f9712e0cf90d7a93"
 capabilities = []
 
@@ -12,7 +12,7 @@ capabilities = []
 name = "csp_headers"
 path = "../../packages/csp_headers/lib.isr"
 version = "0.1.0"
-checksum = "sha256:5f50ce9f594dcc599acc4bb6ade718e0e87e24286a37d11486afa36a77996e6f"
+checksum = "sha256:debdd077375198a04fe6d69d30502a3bc84df9c3b02290c6b8c0ceb8f583f4eb"
 hash = "fnv1a64:f61c50145c978a6d"
 capabilities = []
 
@@ -20,7 +20,7 @@ capabilities = []
 name = "http_problem"
 path = "../../packages/http_problem/lib.isr"
 version = "0.1.0"
-checksum = "sha256:8ae230235300b6acfd3c32f093a3f10b28ad8e1500b45ece7fd2cc1aaaf1091b"
+checksum = "sha256:b28b4a805adbf696b77bfc98f73863d0722f935d62b267f4ab0417304d2f0466"
 hash = "fnv1a64:d770beee52cc10e5"
 capabilities = []
 
@@ -28,7 +28,7 @@ capabilities = []
 name = "idempotency_store"
 path = "../../packages/idempotency_store/lib.isr"
 version = "0.1.0"
-checksum = "sha256:f191fc8b978f0294cba8e89dd07e3c41f34955375dc7be6ce94a0f5ab31d6006"
+checksum = "sha256:641b0718488254f6f0bee0304005f1f922cb4f9f5e174f4d661dbd3e0537e4b4"
 hash = "fnv1a64:e57c010de1e78273"
 capabilities = []
 
@@ -36,6 +36,6 @@ capabilities = []
 name = "webhook_sig"
 path = "../../packages/webhook_sig/lib.isr"
 version = "0.1.0"
-checksum = "sha256:6437fee2a7357d8718bd79195bfcb7b49cd2cf672dd5ea4a207a1344c2ffcf93"
+checksum = "sha256:af72a2ecc635441fce2aa343dc3b3ee33edc5e6876c8dd02febb088d44a4e594"
 hash = "fnv1a64:6045a5fe4d4d400f"
 capabilities = []
