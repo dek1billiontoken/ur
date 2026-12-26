@@ -176,8 +176,8 @@ Isurus ships a zero-dependency VS Code extension at `editors/vscode-isurus/` (an
 ```sh
 cd editors/vscode-isurus
 npm run check      # syntax-check src/extension.js
-npm run package    # build vscode-isurus-3.3.0.vsix via @vscode/vsce
-code --install-extension vscode-isurus-3.3.0.vsix
+npm run package    # build vscode-isurus-3.3.1.vsix via @vscode/vsce
+code --install-extension vscode-isurus-3.3.1.vsix
 ```
 
 Key settings in VS Code `settings.json`:

@@ -1,8 +1,8 @@
 # Isurus Stability & Compatibility Policy (`STABILITY.md`)
 
 > **Status:** Draft policy artifact for **ROADMAP Phase D #18** (Formal language spec & stability guarantee).
-> **Repository baseline:** `isurus` crate version `3.3.0` (`Cargo.toml`; published tag `v3.3.0` @ `533c08d`).
-> *Note:* This policy anchors on `Cargo.toml` (`3.3.0`) and does not claim unshipped commitments. (`README.md`, `AGENTS.md`, `CHANGELOG.md`, and `docs/RELEASE_NOTES_v3.3.0.md` are synced to `v3.3.0`.)
+> **Repository baseline:** `isurus` crate version `3.3.1` (`Cargo.toml`; published tag `v3.3.1`).
+> *Note:* This policy anchors on `Cargo.toml` (`3.3.1`) and does not claim unshipped commitments. (`README.md`, `AGENTS.md`, `CHANGELOG.md`, and `docs/RELEASE_NOTES_v3.3.1.md` are synced to `v3.3.1`.)
 
 This document defines Isurus's stability tiers, Semantic Versioning (SemVer 2.0.0) rules, breaking-change boundaries, error-code compatibility, and deprecation policy.
 

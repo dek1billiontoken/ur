@@ -545,6 +545,15 @@ isolation, powering `benthica/shoal`.
 
 ---
 
+## Shipped in `v3.3.1` (2026-12-26)
+
+- `[x]` **Safety fix**: atomic reference counts for `str` shared with `let t = spawn f(s)`; `E215` on that form too.
+- `[x]` **Recursive types** through `vec[...]` and `map[K, ...]`.
+- `[x]` **Everyday syntax**: element assignment, `sort`, `sort_by`, `+=`, `const`, `if` expressions, `insert`, `remove`, slices.
+- `[x]` **Performance**: hash-indexed `map[K, V]`; release builds without call-stack bookkeeping.
+
+---
+
 ## Shipped in `v3.3.0` (2026-12-26, `533c08d`, PRs #192–#201)
 
 All Wave 16–17 production parity tracks have shipped in **`v3.3.0`**:

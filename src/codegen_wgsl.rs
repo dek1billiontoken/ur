@@ -16,6 +16,7 @@
 //! - Rejects forbidden host/effectful calls and `spawn` (`E402_GPU_FORBIDDEN_OP`).
 //! - Rejects non-GPU types such as `str`, `map`, `secret`, `untrusted`, etc. (`E403_GPU_UNSUPPORTED_TYPE`).
 
+use crate::typegraph::TypeGraph;
 use crate::ast::{BinOp, Expr, ExprKind, FnDecl, Module, Stmt, StructDecl, Type, UnaryOp};
 
 /// Default compute workgroup size along the X dimension.
@@ -708,6 +709,16 @@ pub fn emit_wgsl_function(f: &FnDecl) -> Result<String, WgslError> {
 pub fn emit_wgsl_module(module: &Module) -> Result<String, Vec<WgslError>> {
     let mut out = emit_header(&module.name);
     let mut errors = Vec::new();
+
+    if let Some(name) = TypeGraph::new(module).first_recursive() {
+        return Err(vec![WgslError::new(
+            "E403_GPU_UNSUPPORTED_TYPE",
+            name,
+            1,
+            1,
+            format!("recursive type '{name}' cannot run on the GPU"),
+        )]);
+    }
 
     for s in &module.structs {
         if let Some(wgsl_s) = try_emit_struct(s) {

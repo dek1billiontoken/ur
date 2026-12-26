@@ -12,6 +12,7 @@ description: คู่มือไวยากรณ์ ชนิดข้อม
 - ชนิดข้อมูลพื้นฐาน (Primitives): `i64`, `u8` (`byte`), `u32`, `u64`, `f64`, `bool`, `str`, `()`
 - ฟังก์ชัน Generic: `fn id[T](x: T) -> T` แปลงเป็นโค้ดเฉพาะชนิดตั้งแต่ตอนคอมไพล์แบบ zero-cost (monomorphization)
 - ข้อมูลเชิงประกอบ: `struct` พร้อมการเข้าถึงฟิลด์ และ tagged `enum` ที่แปลงเป็น C99 tagged union
+- ชนิดข้อมูลแบบเรียกซ้ำ: `struct` หรือ `enum` มีตัวเองอยู่ข้างในได้ผ่าน `vec` หรือ `map` (ดูหัวข้อด้านล่าง)
 - `match` แบบครบทุกกรณี (Exhaustive): รองรับทั้งแบบ statement และ expression (`E207_NON_EXHAUSTIVE_MATCH`)
 - การจัดการ Error: `opt[T]` (`Some`/`None`), `res[T, E]` (`Ok`/`Err`) และตัวดำเนินการ `?` (`E208_INVALID_TRY_OP`)
 - สัญญาเงื่อนไข (Contracts): `pre <cond>` และ `post (r) => <cond>` ตรวจสอบทั้งตอนรันและผ่าน `isurus fuzz`
@@ -35,8 +36,23 @@ import v06_math
 ## คอลเลกชันแบบ Perceus RC
 
 - `vec[T]`: `vec[T]()`, `[1, 2, 3]`, `push`, `pop`, `get`, `len`, `swap(i, j)`, `sort()`, `sort_by(|a: T, b: T| ...)`, `insert(i, x)`, `remove(i)`, การตัดช่วง `v[a..b]` (ได้สำเนาที่เป็นอิสระ), การอ่านและเขียนแบบตรวจขอบเขต `v[i]` และ `v[i] = x`, `for x in v`
-- `map[K, V]`: `map[K, V]()` รองรับคีย์ `i64`, `bool` หรือ `str` พร้อม `set`, `get`, `has`, `remove`, `len`
+- `map[K, V]`: `map[K, V]()` รองรับคีย์ `i64`, `bool` หรือ `str` พร้อม `set`, `get`, `has`, `remove`, `len` ค้นด้วย hash index และวนตามลำดับที่ใส่
 - พฤติกรรมหน่วยความจำใน `runtime/isurus_rt.h`: แก้ไขแบบ in-place เมื่อ `rc == 1`, ทำ copy-on-write เมื่อ `rc > 1` และตรวจสอบสถิติได้ผ่าน `rc_live()` และ `rc_reuses()`
+
+### ชนิดข้อมูลแบบเรียกซ้ำ (Recursive types)
+
+`struct` หรือ `enum` อ้างถึงตัวเองได้ ทั้งโดยตรงและผ่านชนิดอื่น ถ้าทุกวงอ้างอิงผ่านค่าของ `vec[...]` หรือ `map[K, ...]`:
+
+```
+struct Node { val: i64, kids: vec[Node] }
+enum Json { Null, Num(f64), Text(str), Arr(vec[Json]), Obj(map[str, Json]) }
+```
+
+- `next: opt[Node]` ไม่ผ่านการตรวจ (`E228_CYCLIC_TYPE`) เพราะชนิดนั้นมีขนาดไม่จำกัด ให้ใช้ `vec[Node]` แทน วงอ้างอิงที่ผ่าน `chan`, `Task`, ชนิดฟังก์ชัน หรือคีย์ของ map ก็ไม่ผ่านเช่นกัน
+- ค่าจะถูกคัดลอกเมื่อมีการเขียน ดังนั้น `n.kids.push(n)` คือการเพิ่มสำเนาของ `n` ณ ตอนนั้น ไม่มีค่าใดบรรจุตัวเองได้
+- จะ `push`, `pop`, `set` หรือ `remove` ภายในค่าเหล่านี้ได้ ต้องเก็บค่าไว้ในตัวแปร `let mut` ส่วนพารามิเตอร์ ตัวแปรของลูป และตัวแปรที่ผูกจาก `match` อ่านได้อย่างเดียว
+- การคืนหน่วยความจำของค่าที่ซ้อนลึกมากไม่ใช้ stack จึงไม่ล้น ส่วน `==` และ `debug` จะหยุดเมื่อลึกเกิน 1000 ชั้น และ `to_json` เมื่อลึกเกิน 64 ชั้น ด้วย exit code `108`
+- backend แบบ WebAssembly, WGSL และ Cranelift ยังไม่รองรับชนิดข้อมูลแบบเรียกซ้ำ
 
 ## Structured Concurrency และความปลอดภัยจาก Data Race
 

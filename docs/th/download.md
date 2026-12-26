@@ -31,7 +31,7 @@ isurus run hello.isr
 
 ## ตัวติดตั้งบรรทัดเดียว
 
-สคริปต์จาก [`benthica/setup-isurus`](https://github.com/benthica/setup-isurus) จะติดตั้งรีลีสล่าสุด (ขณะที่เขียนคือ 3.3.0) และตรวจไฟล์ที่ดาวน์โหลดกับค่าแฮช SHA-256 ที่เผยแพร่ไว้
+สคริปต์จาก [`benthica/setup-isurus`](https://github.com/benthica/setup-isurus) จะติดตั้งรีลีสล่าสุด (ขณะที่เขียนคือ 3.3.1) และตรวจไฟล์ที่ดาวน์โหลดกับค่าแฮช SHA-256 ที่เผยแพร่ไว้
 
 macOS และ Linux (ติดตั้งลง `~/.local/bin` หากยังไม่อยู่ใน PATH ให้เพิ่มเอง):
 
@@ -47,20 +47,20 @@ irm https://raw.githubusercontent.com/benthica/setup-isurus/main/install.ps1 | i
 
 ## คอมไพล์จากซอร์สด้วย Cargo
 
-Isurus ยังไม่ได้เผยแพร่บน crates.io เมื่อติดตั้ง Rust และ Git แล้ว ให้คอมไพล์แท็ก 3.3.0 จาก GitHub:
+Isurus ยังไม่ได้เผยแพร่บน crates.io เมื่อติดตั้ง Rust และ Git แล้ว ให้คอมไพล์แท็ก 3.3.1 จาก GitHub:
 
 ```sh
-cargo install --locked --git https://github.com/benthica/isurus --tag v3.3.0 isurus
+cargo install --locked --git https://github.com/benthica/isurus --tag v3.3.1 isurus
 ```
 
 ## GitHub Actions
 
-ให้ปักหมุด action ไว้ที่คอมมิตนี้ เพราะแท็ก `v1` เป็นรุ่นเก่าและติดตั้ง 3.3.0 ไม่ได้
+ให้ปักหมุด action ไว้ที่คอมมิตนี้ เพราะแท็ก `v1` เป็นรุ่นเก่าและติดตั้ง 3.3.1 ไม่ได้
 
 ```yaml
 - uses: benthica/setup-isurus@2e74ff0d5298aa0c33d4b4d3bab0555cb6389bef
   with:
-    version: v3.3.0
+    version: v3.3.1
 ```
 
 ## Homebrew และ Scoop
@@ -82,14 +82,14 @@ scoop install isurus
 
 ## WinGet สำหรับ Windows x64
 
-Isurus ยังไม่อยู่ในแค็ตตาล็อกของ WinGet คำสั่ง `winget install` จึงยังหาไม่พบ ไฟล์ manifest สำหรับ `3.3.0` อยู่ที่ `packaging/winget/3.3.0/` และผ่านการตรวจสอบใน CI แล้ว
+Isurus ยังไม่อยู่ในแค็ตตาล็อกของ WinGet คำสั่ง `winget install` จึงยังหาไม่พบ ไฟล์ manifest อยู่ที่ `packaging/winget/` และผ่านการตรวจสอบใน CI แล้ว
 
 ## Visual Studio Code
 
-ดาวน์โหลด [ส่วนขยาย Isurus](https://github.com/benthica/isurus/releases/download/v3.3.0/isurus-lang-3.3.0.vsix) และตรวจสอบกับ [ค่า SHA-256 ของ VSIX](https://github.com/benthica/isurus/releases/download/v3.3.0/isurus-lang-3.3.0.vsix.sha256) จากนั้นเปิดโฟลเดอร์ดาวน์โหลดแล้วรันคำสั่งนี้ หรือเลือก **Extensions → Install from VSIX** ใน VS Code
+ดาวน์โหลด [ส่วนขยาย Isurus](https://github.com/benthica/isurus/releases/download/v3.3.1/isurus-lang-3.3.1.vsix) และตรวจสอบกับ [ค่า SHA-256 ของ VSIX](https://github.com/benthica/isurus/releases/download/v3.3.1/isurus-lang-3.3.1.vsix.sha256) จากนั้นเปิดโฟลเดอร์ดาวน์โหลดแล้วรันคำสั่งนี้ หรือเลือก **Extensions → Install from VSIX** ใน VS Code
 
 ```sh
-code --install-extension isurus-lang-3.3.0.vsix
+code --install-extension isurus-lang-3.3.1.vsix
 ```
 
 เปิดไฟล์ `.isr` เพื่อใช้การเน้นสีและโค้ดตัวอย่าง หากต้องการตรวจข้อผิดพลาด ดูข้อมูลเมื่อวางเมาส์ กด F12 หรือจัดรูปแบบ ให้ติดตั้งคอมไพเลอร์แยกด้วย ในพื้นที่ทำงานที่เชื่อถือได้ หาก Isurus อยู่นอก PATH ให้ตั้ง `isurus.executablePath` เป็นพาธเต็มไปยังไฟล์โปรแกรม แล้วเลือก **Isurus: Restart Language Server** จากนั้นลอง **Isurus: Check Current File** หรือ **Isurus: Audit Current File**

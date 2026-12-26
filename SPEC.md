@@ -61,7 +61,7 @@ isurus run [--allow <caps>] [--deny <caps>] <file.isr>
 - **Security & Editor Tooling**:
   - `isurus audit --sarif <file.isr>`: SARIF 2.1.0 JSON export for GitHub Code Scanning
   - `isurus lsp`: adds `textDocument/definition` (jump to `fn`/`struct`/`enum`) and `textDocument/formatting`
-  - `isurus build --release`: compiles C99 output with `-O3 -DNDEBUG`
+  - `isurus build --release`: compiles C99 output with `-O3 -DNDEBUG` and leaves out the `.isr` call stack; `--stack-trace` keeps it
 
 
 ## v1.2.0 Additions (Backward-Compatible `1.x`)
@@ -103,7 +103,13 @@ Existing integer literals in the `i64` range still default to `i64` without an u
 - **Bitwise operations**: `&`, `|`, `^`, and unary `~` work on `i64`, `u8`, `u32`, and `u64`; the binary operands must match. `<<`, `>>`, `rotl(value, count)`, and `rotr(value, count)` accept an integer count and return the value's type. Left shifts discard high bits; unsigned right shifts fill with zero, while signed right shifts extend the sign bit. Rotations preserve all bits. A literal count outside `0..width-1` is rejected; an out-of-range runtime count traps with exit `102`.
   - From higher to lower precedence: unary, multiplicative, additive, shift, relational, equality, `&`, `^`, `|`, `&&`, `||`.
 - **Fixed-size bytes**: `bytes[N]`, where `N` is a decimal integer literal from `1` to `1048576`, stores `N` bytes inline and copies by value. `bytes_zero()` needs an expected `bytes[N]` type and initializes every byte to zero. `.len()` returns `i64`; `.get(i)` and `[i]` return `u8`; `.set(i, value)` requires a mutable variable and a `u8` value. Indices are zero-based `i64` values, with bounds failures exiting `102`. `==` and `!=` compare contents of arrays of the same length.
-- **Runtime exit codes**: `101` contract, `102` bounds, `103` OOM, `104` concurrency, `105` assertion, `106` arithmetic.
+- **Recursive types**: a `struct` or `enum` may refer to itself, directly or mutually, when every such cycle passes through a `vec[...]` or a `map[K, ...]` value, for example `struct Node { val: i64, kids: vec[Node] }` or `enum Json { Null, Arr(vec[Json]), Obj(map[str, Json]) }`. `opt`, `res`, fields and enum payloads may appear on the cycle but do not break it. Cycles through `chan`, `Task`, a function type or a map key are rejected (`E228_CYCLIC_TYPE`).
+  - Values keep value semantics: storing a value inside itself stores a copy, so reference counts never form a cycle.
+  - `push`, `pop`, `set` and `remove` on a recursive value require a `let mut` variable that owns it (`E203_IMMUTABLE_ASSIGN` otherwise).
+  - Releasing a value uses a work list, not recursion, so depth is limited only by memory.
+  - `==` and `debug` stop past 1000 nested values; `to_json` and `from_json` stop past 64 nested objects and arrays. `==`, `debug` and `to_json` exit with `108` and `ISURUS DEPTH FAILURE`; `from_json` returns `Err`.
+  - Only the C99 backend supports them. `isurus prove` reports `UNSUPPORTED` for functions that take them.
+- **Runtime exit codes**: `101` contract, `102` bounds, `103` OOM, `104` concurrency, `105` assertion, `106` arithmetic, `108` value too deep.
 
 ## v1.5 Secrets and Memory Hygiene
 
@@ -159,7 +165,7 @@ Existing integer literals in the `i64` range still default to `i64` without an u
 ## Safe C FFI & Runtime Stack Traces (v1.9)
 
 - `extern fn <name>(<params>) -> <ret> uses [FFI]` declares a foreign C function linked directly by symbol name. Omitting `uses [FFI]` is rejected with `E204_MISSING_CAPABILITY` (disallowed `FFI` capabilities under compiler or `[policy].allow_ffi` policy emit `E210_POLICY_DENIED_CAPABILITY`).
-- Non-hardened builds maintain a lightweight thread-local `.isr` call stack (`isurus_frame_push` / `isurus_frame_pop`) and print `Stack trace:` frames on contract (`101`), bounds (`102`), and arithmetic (`106`) failures. Under `--hardened` (`-DUR_HARDENED=1`), frame tracking compiles to a zero-oracle no-op.
+- Debug and default builds, and `--release --stack-trace`, maintain a lightweight thread-local `.isr` call stack (`isurus_frame_push` / `isurus_frame_pop`) and print `Stack trace:` frames on contract (`101`), bounds (`102`), and arithmetic (`106`) failures. Plain `--release` builds report the same error and exit code without the frames, unless the program calls `backtrace_capture` or `backtrace_depth`. Under `--hardened` (`-DUR_HARDENED=1`), frame tracking compiles to a zero-oracle no-op.
 
 ## Linear Types, Honeytokens & Deception Lures (v1.8)
 
@@ -227,7 +233,7 @@ Existing integer literals in the `i64` range still default to `i64` without an u
   gitlib = { git = "https://host/repo.git", tag = "v1.2.3" }  # also: branch = "...", rev = "<sha>"
   ```
   `tag` (annotated or lightweight), `branch`, `rev`, or default `HEAD` resolve to an exact 40-hex commit via `git ls-remote` (all git invocations use argument vectors, never a shell). `isurus lock` fetches the pinned commit into `.isr/deps/<name>` and writes `path`, `git`, `rev`, `reference` (`tag:...`/`branch:...`/`rev:...`/`HEAD`), `version`, `hash`, `checksum`, and `capabilities` into `isurus.lock`. When the existing lockfile pins the same URL + requested reference and the cache already holds that commit, `isurus lock` reuses the pin without network access (offline re-lock). `isurus lock --check` never accesses the network; a missing/moved cache or modified checkout reports `E240_PKG_FETCH_FAILED` / `E242_PKG_VERSION_CONFLICT` / `E249_PKG_CHECKSUM_MISMATCH`. `[dep_caps]` budgets (`E214_DEPENDENCY_CAP_EXCEEDED`) apply to fetched git dependencies.
-- **Incremental Build Cache**: `isurus build` caches compiled binaries in `<project>/.isr/cache/<fingerprint>.bin`, keyed by SHA-256 over compiler version, root + imported module source trees, path dependency trees, `isurus.toml` and `isurus.lock` content, effective policy macros, build flags (`--release`, `--hardened`, `--debug`), `--target`, and the output path. On a hit the cached binary is copied to the output path and C compilation is skipped, printing `isurus: cached build -> <out>` to stderr. Any input or flag change invalidates the entry. Cache writes use temp-file-then-rename. Disable with `isurus build --no-cache` or `ISURUS_NO_CACHE=1`. The `.isr_hash` sidecar is still written for compatibility.
+- **Incremental Build Cache**: `isurus build` caches compiled binaries in `<project>/.isr/cache/<fingerprint>.bin`, keyed by SHA-256 over compiler version, root + imported module source trees, path dependency trees, `isurus.toml` and `isurus.lock` content, effective policy macros, build flags (`--release`, `--hardened`, `--debug`, `--stack-trace`), `--target`, and the output path. On a hit the cached binary is copied to the output path and C compilation is skipped, printing `isurus: cached build -> <out>` to stderr. Any input or flag change invalidates the entry. Cache writes use temp-file-then-rename. Disable with `isurus build --no-cache` or `ISURUS_NO_CACHE=1`. The `.isr_hash` sidecar is still written for compatibility.
 
 ## v2.6 Practical Standard Library: Strict JSON, CLI Flags & UTC Time
 
@@ -272,7 +278,7 @@ Existing integer literals in the `i64` range still default to `i64` without an u
 
 - **`for .. in` Loops** (`src/parser.rs`, `src/checker.rs`, `src/codegen_c.rs`):
   - **Integer Ranges**: `for i in a..b { ... }` (exclusive `[a, b)`) and `for i in a..=b { ... }` (inclusive `[a, b]`), where `a` and `b` are `i64` expressions. Empty ranges (`a >= b` for `..`, `a > b` for `..=`) execute zero iterations, and inclusive `i64::MAX..=i64::MAX` iterates once without overflow.
-  - **Map Iteration**: `for (k, v) in m { ... }` binds each key-value pair of `m: map[K, V]`, and `for k in m { ... }` binds each key `k: K`.
+  - **Map Iteration**: `for (k, v) in m { ... }` binds each key-value pair of `m: map[K, V]`, and `for k in m { ... }` binds each key `k: K`. Keys come in insertion order; `remove` moves the last entry into the gap. Lookups take constant time on average: maps with more than 8 entries keep a hash index whose seed is random per process.
   - **Fixed-Size Byte Iteration**: `for b in buf { ... }` iterates over each `b: u8` element of `buf: bytes[N]` in index order `0..N`.
   - Loop control flow (`break` and `continue`) is supported across all `for .. in` forms; `_` may be used as an unused loop binding.
 - **`f"..."` String Interpolation** (`src/lexer.rs`, `src/parser.rs`, `src/checker.rs`, `src/codegen_c.rs`):
@@ -353,7 +359,7 @@ Implemented `E2xx_*` diagnostic codes present in `src/` that were not yet named 
 | `E208_INVALID_TRY_OP` | `src/checker.rs` | `?` operator used on `opt[T]` or `res[T, E]` inside a function with an incompatible return type |
 | `E210_POLICY_DENIED_CAPABILITY` | `src/policy.rs` | Function declares or invokes a capability forbidden by `--allow`/`--deny` or manifest policy (short form `E210` is referenced above) |
 | `E212_IMPORT_NOT_FOUND` | `src/loader.rs`, `src/lockfile.rs` | Imported module `<mod>.isr` or declared dependency path cannot be found |
-| `E228_CYCLIC_TYPE` | `src/checker.rs` | Cyclic type reference prevents deterministic Perceus RC reclamation |
+| `E228_CYCLIC_TYPE` | `src/checker.rs` | A type refers to itself with no `vec`/`map` in between (no finite size), or through `chan`, `Task`, a function type or a map key |
 | `E229_MISSING_TRAIT_IMPL` | `src/checker.rs` | `impl` block omits a required method declared by the trait |
 | `E230_TRAIT_SIG_MISMATCH` | `src/checker.rs` | Trait `impl` method signature (params, return type, or `uses`) does not match the trait declaration |
 | `E231_DUPLICATE_TRAIT_IMPL` | `src/checker.rs` | Duplicate `impl` of the same trait for the same target type |

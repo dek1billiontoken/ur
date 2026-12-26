@@ -19,4 +19,14 @@ no source code is copied into this repository unless explicitly listed.
 
 ## Vendored source
 
-None at this time.
+Upstream revisions, licence files and the changes made are listed in
+[`runtime/vendor/README.md`](runtime/vendor/README.md).
+
+- **mlkem-native** and **mldsa-native** (`pq-code-package`): ML-KEM-768 and
+  ML-DSA-65. Terms in `runtime/vendor/mlkem_native.LICENSE` and
+  `runtime/vendor/mldsa_native.LICENSE`.
+- **Monocypher** (`LoupVaillant/Monocypher`): X25519, BLAKE2b, Argon2id and
+  XChaCha20-Poly1305. Terms in `runtime/vendor/monocypher.LICENCE`.
+- **SipHash** (`veorq/SipHash`), MIT, Copyright 2012-2024 JP Aumasson: hashing of
+  `str` keys in `map[K, V]`, adapted in `runtime/isurus_rt.h`. Terms in
+  `runtime/vendor/siphash.LICENSE`.

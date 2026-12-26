@@ -30,3 +30,14 @@ upstream `monocypher.h` into `monocypher.c` for standalone generated C. See
 (commit `c9999d77599a9f0f0281ad745ad59a83f177b22c`). `import_mldsa.py` inlines its
 portable FIPS-204 ML-DSA-65 source and headers using Isurus's OS CSPRNG.
 See `mldsa_native.LICENSE` for upstream terms.
+
+## SipHash
+
+`isurus_siphash` in `../isurus_rt.h` is adapted from the
+[SipHash reference implementation](https://github.com/veorq/SipHash/tree/32d067603b93b47828700880649198e0bfbbcffa)
+(commit `32d067603b93b47828700880649198e0bfbbcffa`), which is available under CC0,
+MIT or Apache-2.0 with LLVM exceptions; Isurus uses it under MIT (`siphash.LICENSE`).
+Changes: the 128-bit output is removed, the key is two integers and the result is
+one, the trailing bytes are read in a loop, and the default is SipHash-1-3.
+`tests/hash_map_and_threads.rs` checks the SipHash-2-4 setting against the published
+vectors. It hashes `map` keys only and is not exposed as a cryptographic function.

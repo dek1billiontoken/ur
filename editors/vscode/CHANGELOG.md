@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+## 3.3.1
+
+- Sync extension version with Isurus `v3.3.1`.
 - Fix `package.json` grammar `scopeName` mismatch (`source.isr` → `source.isurus`) and duplicate keyword.
 - Fix `test/smoke.js` extension ID (`Bitx.isr-lang` → `Bitx.isurus`).
 - Highlight `f"..."` interpolated strings, attribute arguments (`#[derive(Json)]`), range operators (`..`, `..=`), and `GPU.Compute` capability.

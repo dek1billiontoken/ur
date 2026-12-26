@@ -30,7 +30,7 @@ isurus run hello.isr
 
 ## One-line installers
 
-The [`benthica/setup-isurus`](https://github.com/benthica/setup-isurus) scripts install the latest release (3.3.0 at the time of writing) and check the download against its published SHA-256 checksum.
+The [`benthica/setup-isurus`](https://github.com/benthica/setup-isurus) scripts install the latest release (3.3.1 at the time of writing) and check the download against its published SHA-256 checksum.
 
 macOS and Linux (installs to `~/.local/bin`; add it to your PATH if it isn't there):
 
@@ -46,20 +46,20 @@ irm https://raw.githubusercontent.com/benthica/setup-isurus/main/install.ps1 | i
 
 ## Build from source with Cargo
 
-Isurus is not published on crates.io. With Rust and Git installed, build the 3.3.0 tag from GitHub:
+Isurus is not published on crates.io. With Rust and Git installed, build the 3.3.1 tag from GitHub:
 
 ```sh
-cargo install --locked --git https://github.com/benthica/isurus --tag v3.3.0 isurus
+cargo install --locked --git https://github.com/benthica/isurus --tag v3.3.1 isurus
 ```
 
 ## GitHub Actions
 
-Pin the action to this commit. The `v1` tag is older and cannot install 3.3.0.
+Pin the action to this commit. The `v1` tag is older and cannot install 3.3.1.
 
 ```yaml
 - uses: benthica/setup-isurus@2e74ff0d5298aa0c33d4b4d3bab0555cb6389bef
   with:
-    version: v3.3.0
+    version: v3.3.1
 ```
 
 ## Homebrew and Scoop
@@ -81,14 +81,14 @@ Neither installs a C compiler.
 
 ## WinGet on Windows x64
 
-Isurus is not in the WinGet catalog yet, so `winget install` does not find it. The `3.3.0` manifest lives under `packaging/winget/3.3.0/` and is validated in CI.
+Isurus is not in the WinGet catalog yet, so `winget install` does not find it. Manifests live under `packaging/winget/` and are validated in CI.
 
 ## Visual Studio Code
 
-Download the [Isurus extension](https://github.com/benthica/isurus/releases/download/v3.3.0/isurus-lang-3.3.0.vsix) and compare its digest with the [VSIX checksum](https://github.com/benthica/isurus/releases/download/v3.3.0/isurus-lang-3.3.0.vsix.sha256). From the download directory, run the following command or select **Extensions → Install from VSIX** in VS Code.
+Download the [Isurus extension](https://github.com/benthica/isurus/releases/download/v3.3.1/isurus-lang-3.3.1.vsix) and compare its digest with the [VSIX checksum](https://github.com/benthica/isurus/releases/download/v3.3.1/isurus-lang-3.3.1.vsix.sha256). From the download directory, run the following command or select **Extensions → Install from VSIX** in VS Code.
 
 ```sh
-code --install-extension isurus-lang-3.3.0.vsix
+code --install-extension isurus-lang-3.3.1.vsix
 ```
 
 Open a `.isr` file for highlighting and snippets. Install the compiler separately for diagnostics, hover, F12 and formatting. In a trusted workspace, set `isurus.executablePath` to the absolute executable path if Isurus is outside PATH. Run **Isurus: Restart Language Server**, then try **Isurus: Check Current File** or **Isurus: Audit Current File**.

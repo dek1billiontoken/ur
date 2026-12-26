@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use crate::typegraph::TypeGraph;
 use crate::ast::*;
 
 /// Target host ABI for generated WebAssembly modules.
@@ -688,6 +689,11 @@ impl WasmCompiler {
     }
 
     fn compile_module(&mut self, module: &Module) -> Result<(), String> {
+        if let Some(name) = TypeGraph::new(module).first_recursive() {
+            return Err(format!(
+                "recursive type '{name}' is not supported by the WebAssembly backend; build with the C99 backend"
+            ));
+        }
         self.setup_imports_and_helpers();
         self.collect_structs(module);
 
