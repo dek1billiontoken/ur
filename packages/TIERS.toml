@@ -1,0 +1,576 @@
+# Single source of truth for package and selected surface tiers.
+version = 1
+
+[[package]]
+name = "api_key_policy"
+tier = "experimental"
+
+[[package]]
+name = "audit_event"
+tier = "experimental"
+
+[[package]]
+name = "auth_claims"
+tier = "experimental"
+
+[[package]]
+name = "circuit_breaker"
+tier = "stable"
+test = "packages/circuit_breaker/test_circuit_breaker.isr"
+docs = "packages/circuit_breaker/README.md"
+used_by = "examples/zero_trust_edge_kit/isurus.toml"
+defects = "none-known"
+
+[[package]]
+name = "content_negotiation"
+tier = "experimental"
+
+[[package]]
+name = "cookie_policy"
+tier = "experimental"
+
+[[package]]
+name = "cors_policy"
+tier = "experimental"
+
+[[package]]
+name = "csp_headers"
+tier = "experimental"
+
+[[package]]
+name = "csrf_policy"
+tier = "experimental"
+
+[[package]]
+name = "daemon_lifecycle"
+tier = "experimental"
+
+[[package]]
+name = "db_async"
+tier = "experimental"
+
+[[package]]
+name = "db_health"
+tier = "experimental"
+
+[[package]]
+name = "db_migrate"
+tier = "experimental"
+
+[[package]]
+name = "db_pool"
+tier = "stable"
+test = "packages/db_pool/test_db_pool.isr"
+docs = "packages/db_pool/README.md"
+used_by = "examples/backend_stack_kit/isurus.toml"
+defects = "none-known"
+
+[[package]]
+name = "db_retry"
+tier = "experimental"
+
+[[package]]
+name = "db_tx"
+tier = "experimental"
+
+[[package]]
+name = "diff"
+tier = "stable"
+test = "packages/diff/test_diff.isr"
+docs = "packages/diff/README.md"
+used_by = "examples/agent_tools/isurus.toml"
+defects = "none-known"
+
+[[package]]
+name = "email_header_guard"
+tier = "experimental"
+
+[[package]]
+name = "env_config"
+tier = "stable"
+test = "packages/env_config/test_env_config.isr"
+docs = "packages/env_config/README.md"
+used_by = "examples/api_service_kit/isurus.toml"
+defects = "none-known"
+
+[[package]]
+name = "feature_flags"
+tier = "stable"
+test = "packages/feature_flags/test_feature_flags.isr"
+docs = "packages/feature_flags/README.md"
+used_by = "examples/appsec_pipeline_kit/isurus.toml"
+defects = "none-known"
+
+[[package]]
+name = "ffi_postgres"
+tier = "experimental"
+
+[[package]]
+name = "ffi_sqlite"
+tier = "experimental"
+
+[[package]]
+name = "ffi_tls"
+tier = "experimental"
+
+[[package]]
+name = "ffi_zstd"
+tier = "experimental"
+
+[[package]]
+name = "graphql_guard"
+tier = "experimental"
+
+[[package]]
+name = "health_probe"
+tier = "experimental"
+
+[[package]]
+name = "html_safe"
+tier = "experimental"
+
+[[package]]
+name = "http_basic_auth"
+tier = "experimental"
+
+[[package]]
+name = "http_cache_control"
+tier = "experimental"
+
+[[package]]
+name = "http_client"
+tier = "experimental"
+
+[[package]]
+name = "http_date"
+tier = "experimental"
+
+[[package]]
+name = "http_etag"
+tier = "experimental"
+
+[[package]]
+name = "http_forwarded"
+tier = "experimental"
+
+[[package]]
+name = "http_guard"
+tier = "stable"
+test = "packages/http_guard/test_http_guard.isr"
+docs = "packages/http_guard/README.md"
+used_by = "examples/api_service_kit/isurus.toml"
+defects = "none-known"
+
+[[package]]
+name = "http_method_override"
+tier = "experimental"
+
+[[package]]
+name = "http_problem"
+tier = "experimental"
+
+[[package]]
+name = "http_range"
+tier = "experimental"
+
+[[package]]
+name = "http_redirect_guard"
+tier = "experimental"
+
+[[package]]
+name = "http_router"
+tier = "experimental"
+
+[[package]]
+name = "http_security_headers"
+tier = "experimental"
+
+[[package]]
+name = "idempotency_store"
+tier = "experimental"
+
+[[package]]
+name = "ip_cidr"
+tier = "experimental"
+
+[[package]]
+name = "isurus_async_std"
+tier = "experimental"
+
+[[package]]
+name = "isurus_async_structured"
+tier = "experimental"
+
+[[package]]
+name = "isurus_concurrency"
+tier = "experimental"
+
+[[package]]
+name = "isurus_config_12factor"
+tier = "experimental"
+
+[[package]]
+name = "isurus_errors"
+tier = "experimental"
+
+[[package]]
+name = "isurus_ffi"
+tier = "experimental"
+
+[[package]]
+name = "isurus_grpc"
+tier = "experimental"
+
+[[package]]
+name = "isurus_h2_tls"
+tier = "experimental"
+
+[[package]]
+name = "isurus_http_resilient"
+tier = "experimental"
+
+[[package]]
+name = "isurus_iter"
+tier = "experimental"
+
+[[package]]
+name = "isurus_libsodium"
+tier = "experimental"
+
+[[package]]
+name = "isurus_net_server"
+tier = "experimental"
+
+[[package]]
+name = "isurus_oauth2_oidc"
+tier = "experimental"
+
+[[package]]
+name = "isurus_observability"
+tier = "experimental"
+
+[[package]]
+name = "isurus_orm"
+tier = "experimental"
+
+[[package]]
+name = "isurus_otel_otlp"
+tier = "experimental"
+
+[[package]]
+name = "isurus_pqc_fips"
+tier = "experimental"
+
+[[package]]
+name = "isurus_protobuf"
+tier = "experimental"
+
+[[package]]
+name = "isurus_sql_migrate"
+tier = "experimental"
+
+[[package]]
+name = "isurus_sql_query"
+tier = "experimental"
+
+[[package]]
+name = "isurus_sqlite3"
+tier = "experimental"
+
+[[package]]
+name = "isurus_stack_auth"
+tier = "experimental"
+
+[[package]]
+name = "isurus_stack_kv"
+tier = "experimental"
+
+[[package]]
+name = "isurus_stack_web"
+tier = "experimental"
+
+[[package]]
+name = "isurus_std_stack"
+tier = "experimental"
+
+[[package]]
+name = "isurus_zlib"
+tier = "experimental"
+
+[[package]]
+name = "json_codec"
+tier = "experimental"
+
+[[package]]
+name = "json_patch_guard"
+tier = "experimental"
+
+[[package]]
+name = "json_snapshot"
+tier = "experimental"
+
+[[package]]
+name = "jsonrpc"
+tier = "stable"
+test = "packages/jsonrpc/test_jsonrpc.isr"
+docs = "packages/jsonrpc/README.md"
+used_by = "examples/agent_tools/isurus.toml"
+defects = "none-known"
+
+[[package]]
+name = "jwt_policy"
+tier = "experimental"
+
+[[package]]
+name = "kv_wal"
+tier = "experimental"
+
+[[package]]
+name = "log_redaction"
+tier = "experimental"
+
+[[package]]
+name = "md"
+tier = "stable"
+test = "packages/md/test_md.isr"
+docs = "packages/md/README.md"
+used_by = "examples/agent_tools/isurus.toml"
+defects = "none-known"
+
+[[package]]
+name = "micro_mind"
+tier = "experimental"
+
+[[package]]
+name = "mime_sniff"
+tier = "experimental"
+
+[[package]]
+name = "multipart"
+tier = "experimental"
+
+[[package]]
+name = "oauth_scope"
+tier = "experimental"
+
+[[package]]
+name = "obs_log"
+tier = "experimental"
+
+[[package]]
+name = "openapi"
+tier = "experimental"
+
+[[package]]
+name = "openapi_spec"
+tier = "experimental"
+
+[[package]]
+name = "ops_telemetry"
+tier = "experimental"
+
+[[package]]
+name = "otel_exporter"
+tier = "experimental"
+
+[[package]]
+name = "otel_trace"
+tier = "experimental"
+
+[[package]]
+name = "pagination"
+tier = "experimental"
+
+[[package]]
+name = "password_policy"
+tier = "experimental"
+
+[[package]]
+name = "path_traversal_guard"
+tier = "experimental"
+
+[[package]]
+name = "rate_limit"
+tier = "experimental"
+
+[[package]]
+name = "rate_limit_key"
+tier = "experimental"
+
+[[package]]
+name = "redis_cache"
+tier = "experimental"
+
+[[package]]
+name = "redis_client"
+tier = "experimental"
+
+[[package]]
+name = "redis_resp3"
+tier = "experimental"
+
+[[package]]
+name = "retry_budget"
+tier = "stable"
+test = "packages/retry_budget/test_retry_budget.isr"
+docs = "packages/retry_budget/README.md"
+used_by = "examples/api_web_edge_kit/isurus.toml"
+defects = "none-known"
+
+[[package]]
+name = "sbom_manifest"
+tier = "experimental"
+
+[[package]]
+name = "secrets_env_guard"
+tier = "experimental"
+
+[[package]]
+name = "session_manage"
+tier = "experimental"
+
+[[package]]
+name = "sql_builder"
+tier = "experimental"
+
+[[package]]
+name = "sql_guard"
+tier = "experimental"
+
+[[package]]
+name = "sse"
+tier = "experimental"
+
+[[package]]
+name = "stream_guard"
+tier = "experimental"
+
+[[package]]
+name = "structured_log"
+tier = "experimental"
+
+[[package]]
+name = "tenant_isolation"
+tier = "experimental"
+
+[[package]]
+name = "url_query"
+tier = "experimental"
+
+[[package]]
+name = "url_ssrf_guard"
+tier = "experimental"
+
+[[package]]
+name = "web_health"
+tier = "experimental"
+
+[[package]]
+name = "webhook_hmac_policy"
+tier = "experimental"
+
+[[package]]
+name = "webhook_sig"
+tier = "experimental"
+
+[[package]]
+name = "worker_scheduler"
+tier = "experimental"
+
+[[package]]
+name = "yaml"
+tier = "stable"
+test = "packages/yaml/test_yaml.isr"
+docs = "packages/yaml/README.md"
+used_by = "examples/agent_tools/isurus.toml"
+defects = "none-known"
+
+[[surface]]
+name = "Raft"
+path = "runtime/isurus_raft_core.h"
+tier = "experimental"
+
+[[surface]]
+name = "Kafka"
+path = "runtime/isurus_kafka_wire.h"
+tier = "experimental"
+
+[[surface]]
+name = "QUIC/HTTP3"
+path = "runtime/isurus_quic_h3.h"
+tier = "experimental"
+
+[[surface]]
+name = "AMQP"
+path = "runtime/isurus_amqp_wire.h"
+tier = "experimental"
+
+[[surface]]
+name = "MQTT"
+path = "runtime/isurus_mqtt_wire.h"
+tier = "experimental"
+
+[[surface]]
+name = "NATS"
+path = "runtime/isurus_nats_wire.h"
+tier = "experimental"
+
+[[surface]]
+name = "CRDT"
+path = "runtime/isurus_crdt.h"
+tier = "experimental"
+
+[[surface]]
+name = "LSM"
+path = "runtime/isurus_lsm_kv.h"
+tier = "experimental"
+
+[[surface]]
+name = "isurus-authd"
+path = "products/isurus-authd"
+tier = "experimental"
+
+[[surface]]
+name = "isurus-gateway"
+path = "products/isurus-gateway"
+tier = "experimental"
+
+[[surface]]
+name = "isurus-kv"
+path = "products/isurus-kv"
+tier = "experimental"
+
+[[surface]]
+name = "isurus-ledgerd"
+path = "products/isurus-ledgerd"
+tier = "experimental"
+
+[[surface]]
+name = "isurus-mq"
+path = "products/isurus-mq"
+tier = "experimental"
+
+[[surface]]
+name = "isurus-searchd"
+path = "products/isurus-searchd"
+tier = "experimental"
+
+[[surface]]
+name = "isurus-telemetryd"
+path = "products/isurus-telemetryd"
+tier = "experimental"
+
+[[surface]]
+name = "Rate limiter and circuit breaker runtime"
+path = "runtime/isurus_ratelimit_cb.h"
+tier = "experimental"
+
+[[surface]]
+name = "Worker scheduler runtime"
+path = "runtime/isurus_scheduler.h"
+tier = "experimental"
+
+[[surface]]
+name = "Background jobs runtime"
+path = "runtime/isurus_jobs.h"
+tier = "experimental"

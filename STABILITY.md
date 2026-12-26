@@ -1,8 +1,7 @@
 # Isurus Stability & Compatibility Policy (`STABILITY.md`)
 
-> **Status:** Draft policy artifact for **ROADMAP Phase D #18** (Formal language spec & stability guarantee).
-> **Repository baseline:** `isurus` crate version `3.3.1` (`Cargo.toml`; published tag `v3.3.1`).
-> *Note:* This policy anchors on `Cargo.toml` (`3.3.1`) and does not claim unshipped commitments. (`README.md`, `AGENTS.md`, `CHANGELOG.md`, and `docs/RELEASE_NOTES_v3.3.1.md` are synced to `v3.3.1`.)
+> **Status:** Package tier policy for **ROADMAP Phase D #18** (Formal language spec & stability guarantee).
+> **Repository baseline:** `isurus` crate version `3.3.1` (`Cargo.toml`); this version is not yet tagged.
 
 This document defines Isurus's stability tiers, Semantic Versioning (SemVer 2.0.0) rules, breaking-change boundaries, error-code compatibility, and deprecation policy.
 
@@ -10,23 +9,148 @@ This document defines Isurus's stability tiers, Semantic Versioning (SemVer 2.0.
 
 ## 1. Stability Tiers
 
-| Tier | Surface | Repository Anchors | Guarantee | Breaking Changes Allowed |
-| :--- | :--- | :--- | :--- | :--- |
-| **Stable (Tier 1)** | **Core Language & Type/Effect System** | `src/lexer.rs`, `src/parser.rs`, `src/checker.rs`, `src/mono.rs`, `SPEC.md` | Backward-compatible across the current major series (extending the `v1.0.0` freeze recorded in `SPEC.md`). | Major version only (`X.0.0`), except soundness/security fixes. |
-| **Stable (Tier 1)** | **Core Stdlib & Capability Builtins** | `src/checker.rs`, `src/codegen_c.rs`, `runtime/isurus_rt.h`, `SPEC.md` | Signatures, capability requirements (`uses [...]`), and runtime exit codes remain backward-compatible. | Major version only (`X.0.0`), except security/UB fixes. |
-| **Stable (Tier 1)** | **CLI Schemas, MCP (16 tools), LSP & Manifests** | `src/diag.rs`, `src/audit.rs`, `src/mcp.rs`, `src/lsp.rs`, `src/manifest.rs`, `src/lockfile.rs` | `--ai` JSON diagnostic schema, SARIF 2.1.0 export, `isurus.toml` / `isurus.lock` schemas, and the 16 `isurus mcp` tools remain additive-only within a major series. | Major version only (`X.0.0`). |
-| **Package-Versioned (Tier 2)** | **0-cap Pure Packages** | `packages/*` (e.g., `json_codec`, `json_snapshot`, `http_router`, `http_guard`, `env_config`, `openapi`, `sql_builder`, `auth_claims`, `rate_limit`, etc.) | Each package is versioned independently under SemVer 2.0.0 in its own manifest and registry record (`packages/<name>/<version>.toml`), verified with SHA-256 tree checksums and `isurus lock`. Pure `0-cap` packages declare no side-effect capabilities; adding a capability is a breaking escalation surfaced by `isurus cap-diff` and blocked by `[dep_caps]` (`E214_DEPENDENCY_CAP_EXCEEDED`). | Per-package major version bump (or `0.x` minor bump before `1.0.0`). |
-| **Evolving / Platform-Dependent (Tier 2)** | **FFI Shims & Native Wrappers** | `extern fn ... uses [FFI]` / `FFI("<id>")`, `src/native_spec.rs`, `src/bindgen.rs`, `src/cc.rs`, `packages/ffi_sqlite`, `packages/ffi_postgres`, `packages/ffi_tls`, `packages/ffi_zstd` | Core `extern fn` syntax and `uses [FFI]` gating (`E204_MISSING_CAPABILITY`) are Stable. Individual `ffi_*` wrapper packages, `[native]` registry schema details (`E254_INVALID_NATIVE_SPEC`), `native_min_cc` checks (`E255_NATIVE_CC_UNSUPPORTED`), and `isurus bindgen` output formatting may evolve between minor releases. Full cross-platform CI parity (macOS/Windows) for `ffi_sqlite` and `ffi_postgres` is tracked under Phase D #19. | Minor version allowed for wrapper internals or `bindgen` output while `0.x`/evolving; major version once promoted to Tier 1. |
-| **Experimental (Tier 3)** | **`--target wgsl` Backend** | `src/codegen_wgsl.rs`, `ROADMAP.md` (Track 3) | Opt-in GPU shader emission. Generated WGSL, diagnostic codes, binding layouts, and `GPU.Compute` host dispatch stubs carry no backward-compatibility guarantee yet. | Any release (documented in release notes). |
-| **Experimental (Tier 3)** | **Cranelift / YDIR v1 Backend** | `src/codegen_ydir.rs`, `tools/isurus-cranelift/`, `--backend <auto\|cranelift\|c99>` | Standalone YDIR v1 evaluator/validator with exit-`75` fallback to the C99 backend (`ROADMAP.md`, `CHANGELOG.md`). Live JIT lowering is incomplete; C99 remains the authoritative reference backend. | Any release (documented in release notes). |
-| **Draft-Pinned (Special)** | **X-Wing Hybrid KEM Profile** | `runtime/isurus_xwing.h`, `SPEC.md` | Pinned to IETF draft `draft-connolly-cfrg-xwing-kem-11`. If the finalized RFC changes wire encodings or combiners, Isurus will introduce a versioned or renamed profile rather than silently breaking existing callers. | Opt-in new API or major version. |
+The terms in this section apply to individual packages as well as selected runtime and product surfaces. **Stable** means the listed package passed every promotion gate below; it does not certify deployments, operational readiness, or security beyond the tested scope. **Experimental** is the default and means no compatibility promise is made. `packages/TIERS.toml` is the machine-readable source of truth; package manifests are deliberately unchanged because manifest contents contribute to package tree checksums and registry signatures.
 
-### Tier Promotion Criteria (Grounded in `ROADMAP.md`)
-A feature promotes to **Stable (Tier 1)** only when it meets the repository's cross-cutting gates:
-1. Checker diagnostics with `--ai` JSON output documented in `SPEC.md`.
-2. Automated tests in `tests/` (including negative diagnostic tests).
-3. CI green across Linux, macOS, and Windows (plus `z3` and ASan/UBSan/LSan where applicable).
-4. Zero external Rust crate dependencies (`Cargo.toml` `[dependencies]` remains empty) and strict ISO C99 runtime cleanliness (`-std=c99 -Wall -Wextra -Werror`).
+### Checkable package promotion gates
+
+A package is `stable` only when all of these are true:
+
+1. Its named Isurus test file exists and is invoked by the required Linux CI workflow. The test must exercise public behavior and pass in CI.
+2. Its `README.md` documents the public API and declared capabilities (including an explicit zero-capability statement where applicable).
+3. The package is used by a checked-in example or another package, with that file recorded in the index.
+4. A maintainer has checked the repository's open defect reports and known failing CI results and recorded `defects = "none-known"`. A newly known defect returns the package to experimental until resolved and the gates are reviewed again.
+5. The package directory has one explicit tier entry. Missing, duplicate, stale, malformed, or incomplete entries fail `scripts/check_package_tiers.py`.
+
+The generated lists below are checked in CI against `packages/TIERS.toml`. To refresh the human-readable list after a deliberate index change, run `python scripts/check_package_tiers.py --write-docs`, then run it without arguments to verify. A new package starts experimental.
+
+An `isurus` CLI warning for experimental dependencies could make these tiers easier to discover; that is a follow-up and is not part of this policy change.
+
+### Runtime and product surfaces
+
+The index also records selected non-package surfaces. Raft, Kafka, and QUIC/HTTP3 are experimental by maintainer decision, regardless of where their code is stored. AMQP, MQTT, NATS, CRDT, LSM, the listed scheduler, job, and rate-limiter runtime headers, and all listed `products/isurus-*` applications are also experimental because the package-level promotion gates do not establish a production support commitment for those systems. Other runtime APIs inherit no package tier from this list.
+
+<!-- package-tiers:start -->
+## Package tiers
+
+This list is generated from [`packages/TIERS.toml`](packages/TIERS.toml).
+
+### Stable (10)
+
+- `circuit_breaker` — test `packages/circuit_breaker/test_circuit_breaker.isr`; documented in `packages/circuit_breaker/README.md`; used by `examples/zero_trust_edge_kit/isurus.toml`; defects: none-known.
+- `db_pool` — test `packages/db_pool/test_db_pool.isr`; documented in `packages/db_pool/README.md`; used by `examples/backend_stack_kit/isurus.toml`; defects: none-known.
+- `diff` — test `packages/diff/test_diff.isr`; documented in `packages/diff/README.md`; used by `examples/agent_tools/isurus.toml`; defects: none-known.
+- `env_config` — test `packages/env_config/test_env_config.isr`; documented in `packages/env_config/README.md`; used by `examples/api_service_kit/isurus.toml`; defects: none-known.
+- `feature_flags` — test `packages/feature_flags/test_feature_flags.isr`; documented in `packages/feature_flags/README.md`; used by `examples/appsec_pipeline_kit/isurus.toml`; defects: none-known.
+- `http_guard` — test `packages/http_guard/test_http_guard.isr`; documented in `packages/http_guard/README.md`; used by `examples/api_service_kit/isurus.toml`; defects: none-known.
+- `jsonrpc` — test `packages/jsonrpc/test_jsonrpc.isr`; documented in `packages/jsonrpc/README.md`; used by `examples/agent_tools/isurus.toml`; defects: none-known.
+- `md` — test `packages/md/test_md.isr`; documented in `packages/md/README.md`; used by `examples/agent_tools/isurus.toml`; defects: none-known.
+- `retry_budget` — test `packages/retry_budget/test_retry_budget.isr`; documented in `packages/retry_budget/README.md`; used by `examples/api_web_edge_kit/isurus.toml`; defects: none-known.
+- `yaml` — test `packages/yaml/test_yaml.isr`; documented in `packages/yaml/README.md`; used by `examples/agent_tools/isurus.toml`; defects: none-known.
+
+### Experimental (101)
+
+- `api_key_policy` — experimental; promotion evidence is incomplete.
+- `audit_event` — experimental; promotion evidence is incomplete.
+- `auth_claims` — experimental; promotion evidence is incomplete.
+- `content_negotiation` — experimental; promotion evidence is incomplete.
+- `cookie_policy` — experimental; promotion evidence is incomplete.
+- `cors_policy` — experimental; promotion evidence is incomplete.
+- `csp_headers` — experimental; promotion evidence is incomplete.
+- `csrf_policy` — experimental; promotion evidence is incomplete.
+- `daemon_lifecycle` — experimental; promotion evidence is incomplete.
+- `db_async` — experimental; promotion evidence is incomplete.
+- `db_health` — experimental; promotion evidence is incomplete.
+- `db_migrate` — experimental; promotion evidence is incomplete.
+- `db_retry` — experimental; promotion evidence is incomplete.
+- `db_tx` — experimental; promotion evidence is incomplete.
+- `email_header_guard` — experimental; promotion evidence is incomplete.
+- `ffi_postgres` — experimental; promotion evidence is incomplete.
+- `ffi_sqlite` — experimental; promotion evidence is incomplete.
+- `ffi_tls` — experimental; promotion evidence is incomplete.
+- `ffi_zstd` — experimental; promotion evidence is incomplete.
+- `graphql_guard` — experimental; promotion evidence is incomplete.
+- `health_probe` — experimental; promotion evidence is incomplete.
+- `html_safe` — experimental; promotion evidence is incomplete.
+- `http_basic_auth` — experimental; promotion evidence is incomplete.
+- `http_cache_control` — experimental; promotion evidence is incomplete.
+- `http_client` — experimental; promotion evidence is incomplete.
+- `http_date` — experimental; promotion evidence is incomplete.
+- `http_etag` — experimental; promotion evidence is incomplete.
+- `http_forwarded` — experimental; promotion evidence is incomplete.
+- `http_method_override` — experimental; promotion evidence is incomplete.
+- `http_problem` — experimental; promotion evidence is incomplete.
+- `http_range` — experimental; promotion evidence is incomplete.
+- `http_redirect_guard` — experimental; promotion evidence is incomplete.
+- `http_router` — experimental; promotion evidence is incomplete.
+- `http_security_headers` — experimental; promotion evidence is incomplete.
+- `idempotency_store` — experimental; promotion evidence is incomplete.
+- `ip_cidr` — experimental; promotion evidence is incomplete.
+- `isurus_async_std` — experimental; promotion evidence is incomplete.
+- `isurus_async_structured` — experimental; promotion evidence is incomplete.
+- `isurus_concurrency` — experimental; promotion evidence is incomplete.
+- `isurus_config_12factor` — experimental; promotion evidence is incomplete.
+- `isurus_errors` — experimental; promotion evidence is incomplete.
+- `isurus_ffi` — experimental; promotion evidence is incomplete.
+- `isurus_grpc` — experimental; promotion evidence is incomplete.
+- `isurus_h2_tls` — experimental; promotion evidence is incomplete.
+- `isurus_http_resilient` — experimental; promotion evidence is incomplete.
+- `isurus_iter` — experimental; promotion evidence is incomplete.
+- `isurus_libsodium` — experimental; promotion evidence is incomplete.
+- `isurus_net_server` — experimental; promotion evidence is incomplete.
+- `isurus_oauth2_oidc` — experimental; promotion evidence is incomplete.
+- `isurus_observability` — experimental; promotion evidence is incomplete.
+- `isurus_orm` — experimental; promotion evidence is incomplete.
+- `isurus_otel_otlp` — experimental; promotion evidence is incomplete.
+- `isurus_pqc_fips` — experimental; promotion evidence is incomplete.
+- `isurus_protobuf` — experimental; promotion evidence is incomplete.
+- `isurus_sql_migrate` — experimental; promotion evidence is incomplete.
+- `isurus_sql_query` — experimental; promotion evidence is incomplete.
+- `isurus_sqlite3` — experimental; promotion evidence is incomplete.
+- `isurus_stack_auth` — experimental; promotion evidence is incomplete.
+- `isurus_stack_kv` — experimental; promotion evidence is incomplete.
+- `isurus_stack_web` — experimental; promotion evidence is incomplete.
+- `isurus_std_stack` — experimental; promotion evidence is incomplete.
+- `isurus_zlib` — experimental; promotion evidence is incomplete.
+- `json_codec` — experimental; promotion evidence is incomplete.
+- `json_patch_guard` — experimental; promotion evidence is incomplete.
+- `json_snapshot` — experimental; promotion evidence is incomplete.
+- `jwt_policy` — experimental; promotion evidence is incomplete.
+- `kv_wal` — experimental; promotion evidence is incomplete.
+- `log_redaction` — experimental; promotion evidence is incomplete.
+- `micro_mind` — experimental; promotion evidence is incomplete.
+- `mime_sniff` — experimental; promotion evidence is incomplete.
+- `multipart` — experimental; promotion evidence is incomplete.
+- `oauth_scope` — experimental; promotion evidence is incomplete.
+- `obs_log` — experimental; promotion evidence is incomplete.
+- `openapi` — experimental; promotion evidence is incomplete.
+- `openapi_spec` — experimental; promotion evidence is incomplete.
+- `ops_telemetry` — experimental; promotion evidence is incomplete.
+- `otel_exporter` — experimental; promotion evidence is incomplete.
+- `otel_trace` — experimental; promotion evidence is incomplete.
+- `pagination` — experimental; promotion evidence is incomplete.
+- `password_policy` — experimental; promotion evidence is incomplete.
+- `path_traversal_guard` — experimental; promotion evidence is incomplete.
+- `rate_limit` — experimental; promotion evidence is incomplete.
+- `rate_limit_key` — experimental; promotion evidence is incomplete.
+- `redis_cache` — experimental; promotion evidence is incomplete.
+- `redis_client` — experimental; promotion evidence is incomplete.
+- `redis_resp3` — experimental; promotion evidence is incomplete.
+- `sbom_manifest` — experimental; promotion evidence is incomplete.
+- `secrets_env_guard` — experimental; promotion evidence is incomplete.
+- `session_manage` — experimental; promotion evidence is incomplete.
+- `sql_builder` — experimental; promotion evidence is incomplete.
+- `sql_guard` — experimental; promotion evidence is incomplete.
+- `sse` — experimental; promotion evidence is incomplete.
+- `stream_guard` — experimental; promotion evidence is incomplete.
+- `structured_log` — experimental; promotion evidence is incomplete.
+- `tenant_isolation` — experimental; promotion evidence is incomplete.
+- `url_query` — experimental; promotion evidence is incomplete.
+- `url_ssrf_guard` — experimental; promotion evidence is incomplete.
+- `web_health` — experimental; promotion evidence is incomplete.
+- `webhook_hmac_policy` — experimental; promotion evidence is incomplete.
+- `webhook_sig` — experimental; promotion evidence is incomplete.
+- `worker_scheduler` — experimental; promotion evidence is incomplete.
+<!-- package-tiers:end -->
 
 ---
 

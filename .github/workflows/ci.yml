@@ -61,6 +61,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 scripts/check_package_tiers.py
           if [ -f tests/test_vscode_ext_and_installer.sh ]; then
             bash tests/test_vscode_ext_and_installer.sh
           fi

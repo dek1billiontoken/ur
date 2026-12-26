@@ -5,6 +5,8 @@ title: 概览
 description: Isurus v3.3.1 中文概览 — 面向 AI 的 90/10 系统编程语言，零依赖 Pure Rust 编译器直出 ISO C99。
 ---
 
+各组件的支持级别不同。只有稳定性政策中明确列为 stable 的包才满足所述晋级条件；其他包和列出的系统组件均为 experimental。
+
 # 90% 由 AI 编写，10% 由人类审计。
 
 <p class="lead"><strong>Isurus</strong>（<code>v3.3.1</code>）是一门面向 AI 的系统编程语言，由零外部依赖的 Pure Rust 编译器直接编译为 Linux、macOS 和 Windows 上的标准 ISO C99 代码。它在编译期静态追踪权限（capabilities）、契约（contracts）与内存所有权，无需手写生命周期标注，也没有垃圾回收停顿。</p>
@@ -63,7 +65,7 @@ pub fn main() uses [IO] {
 | **[`benthica/isurus`](https://github.com/benthica/isurus)** | 核心系统语言与编译器（`v3.3.1`） | 零依赖 Pure Rust → ISO C99、权限隔离、PQC、12 工具 MCP |
 | **[`benthica/seabox`](https://github.com/benthica/seabox)** | 自治 ML 生态系统（`v0.8.0`） | Scout/Healer/Guardian、Dream Mode、多 Pod 海洋、SVG 水族箱与 WebSocket 守护进程 |
 | **[`benthica/sonar`](https://github.com/benthica/sonar)** | 私有演进声学密语协议（`v0.2.0`） | X-Wing + ML-DSA-65 信封、Honey Encryption 蜜罐诱饵、前向保密棘轮、10% 罗塞塔翻译器 |
-| **[`benthica/showcase`](https://github.com/benthica/showcase)** | 生产级参考应用 | 零信任 AI Agent 沙盒与 Honey Encryption 欺骗保险库 |
+| **[`benthica/showcase`](https://github.com/benthica/showcase)** | 实验性参考应用 | 零信任 AI Agent 沙盒与 Honey Encryption 欺骗保险库 |
 | **[`benthica/homebrew-tap`](https://github.com/benthica/homebrew-tap)** | Homebrew 分发 | 尚未更新到 3.3.1，暂时无法安装 |
 
 ## 快速开始

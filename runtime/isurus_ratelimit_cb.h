@@ -2,7 +2,7 @@
 #define ISURUS_RATELIMIT_CB_H
 
 /*
- * Production-grade Rate Limiter, Circuit Breaker & Bulkhead Engine.
+ * Rate Limiter, Circuit Breaker & Bulkhead Engine (experimental runtime surface).
  *
  * Components:
  *   1. Thread-safe keyed Token Bucket limiter (fixed-capacity hash table

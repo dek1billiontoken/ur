@@ -1,6 +1,6 @@
 mod isurus_oauth2_oidc
 
-// Zero-capability (`allow = []`) Production-Grade Pure `.isr` OAuth2 + OpenID Connect 1.0 Core Library.
+// Experimental zero-capability (`allow = []`) Pure `.isr` OAuth2 + OpenID Connect 1.0 Core Library.
 //
 // Features:
 //   - Pure `.isr` URL percent-encoding / decoding (RFC 3986)
