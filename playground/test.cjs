@@ -1,47 +1,81 @@
+'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const mod = new WebAssembly.Module(fs.readFileSync('docs/assets/check.wasm'));
-function check(src, action = 'check') {
-  const api = new WebAssembly.Instance(mod).exports;
-  const bytes = Buffer.from(src);
-  new Uint8Array(api.memory.buffer, api.input(), bytes.length).set(bytes);
-  const offset = api[action](bytes.length);
-  const out = Buffer.from(api.memory.buffer);
-  return JSON.parse(out.toString('utf8', offset, out.indexOf(0, offset)));
-}
-assert.ok(check(fs.readFileSync('examples/hello.yant')).ok);
-assert.equal(check(fs.readFileSync('examples/bad_cap.yant')).diagnostics[0].code, 'E204_MISSING_CAPABILITY');
-assert.equal(check('mod a import b').diagnostics[0].code, 'PLAYGROUND_IMPORT');
-assert.equal(check('mod x fn f() -> i64 { return false }').ok, false);
-console.log('4 browser checker tests passed');
-const run = src => check(src, 'run');
-const samples = require('node:vm').runInNewContext(fs.readFileSync('docs/assets/samples.js', 'utf8') + '\nsamples');
-assert.deepEqual(WebAssembly.Module.imports(mod), []);
-assert.equal(run(samples.hello).stdout, 'Hello, Yant!\n49\n');
-assert.equal(run(samples.hello.replace('= 7', '= 12')).stdout, 'Hello, Yant!\n144\n');
-assert.equal(run(samples.loop).stdout, '5\n4\n3\n2\n1\nLiftoff!\n');
-assert.equal(run(samples.contract).stdout, '60\n');
-assert.equal(run(samples.contract.replace('price(3)', 'price(0)')).diagnostics[0].code, 'E234_PRECONDITION_VIOLATED');
-assert.match(run(samples.contract.replace('price(3)', 'price(str_len(""))')).runtime, /Precondition failed/);
-assert.equal(run(samples.contract.replace('total >= 0', 'total < 0')).diagnostics[0].code, 'E235_POSTCONDITION_VIOLATED');
-assert.match(run(samples.contract.replace('total >= 0', 'total < 50')).runtime, /Postcondition failed/);
-assert.equal(run(samples.missing).diagnostics[0].code, 'E204_MISSING_CAPABILITY');
-assert.equal(run(samples.types).ok, false);
-assert.equal(run(fs.readFileSync('examples/contracts.yant')).stdout, '8080\n55\n');
-assert.equal(run(fs.readFileSync('examples/hello.yant')).exit, '0');
-assert.match(run('mod a pub fn main() { while true {} }').runtime, /limit/);
-assert.match(run(samples.hello.replace('= 7', '= 4000000000')).runtime, /overflow/);
-assert.match(run('mod a pub fn main() uses [Env] { let x = env_get("PATH") }').runtime, /subset/);
-assert.match(run('mod a pub fn main() uses [IO] { while true { print("test") } }').runtime, /Output limit/);
-const auditRes = check(samples.contract, 'audit_view');
-assert.equal(auditRes.ok, true);
-assert.match(auditRes.text, /AUDIT mod/);
-assert.match(auditRes.text, /price/);
-const proveRes = check(samples.contract, 'prove_view');
-assert.equal(proveRes.ok, true);
-assert.match(proveRes.text, /check-sat/);
-const cRes = check(samples.hello, 'emit_c_view');
-assert.equal(cRes.ok, true);
-assert.match(cRes.text, /int main/);
-assert.ok(!cRes.text.includes('YANT_RT_H_INCLUDED'));
-console.log('Browser runner, 4-tab views, and examples passed');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const htmlPath = path.join(__dirname, 'index.html');
+const html = fs.readFileSync(htmlPath, 'utf8');
+
+// Zero external CDNs check
+assert.ok(!/https?:\/\/[^\s"']*cdn/i.test(html), 'playground must not reference external CDNs');
+
+const match = html.match(/<script id="isurus-wasm-engine">([\s\S]*?)<\/script>/);
+assert.ok(match, 'missing <script id="isurus-wasm-engine"> block');
+
+const ctx = {
+  globalThis: null,
+  TextEncoder,
+  TextDecoder,
+  WebAssembly,
+  Buffer,
+  BigInt,
+  performance: require('node:perf_hooks').performance,
+};
+ctx.globalThis = ctx;
+vm.runInNewContext(match[1], ctx);
+
+const E = ctx.IsurusWasmEngine;
+assert.ok(E && typeof E.compileToWasm === 'function' && typeof E.runWasm === 'function');
+
+(async () => {
+  // 1. Hello WASM
+  const hello = await E.runWasm(E.EXAMPLES.hello);
+  assert.deepEqual(Array.from(hello.bytes.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  assert.equal(WebAssembly.validate(hello.bytes), true);
+  assert.equal(hello.stdout, 'Hello from Isurus WASM!\n42\n');
+  assert.equal(hello.returnValue, 42);
+  assert.match(hello.wat, /\(module/);
+  assert.match(hello.wat, /\(export "add"\)/);
+
+  // 2. Recursive Fibonacci
+  const fib = await E.runWasm(E.EXAMPLES.fib);
+  assert.equal(WebAssembly.validate(fib.bytes), true);
+  assert.equal(fib.returnValue, 55);
+  assert.equal(fib.stdout, 'fib(10) =\n55\n');
+
+  // 3. Loops & Primes (2..30 has 10 primes: 2,3,5,7,11,13,17,19,23,29)
+  const primes = await E.runWasm(E.EXAMPLES.primes);
+  assert.equal(WebAssembly.validate(primes.bytes), true);
+  assert.equal(primes.returnValue, 10);
+
+  // 4. Structs & Math
+  const structs = await E.runWasm(E.EXAMPLES.structs);
+  assert.equal(WebAssembly.validate(structs.bytes), true);
+  assert.equal(structs.returnValue, 25);
+
+  // 5. Formatter
+  const ugly = 'mod x\npub fn f(a: i64) -> i64 {\nlet y=a+1\nreturn y\n}\n';
+  const formatted = E.formatIsurus(ugly);
+  assert.match(formatted, /    let y=a\+1/);
+  assert.match(formatted, /    return y/);
+
+  // 6. Doc extractor
+  const docs = E.extractDocs(E.EXAMPLES.docs);
+  assert.match(docs, /# Module `math_docs`/);
+  assert.match(docs, /Square an integer\./);
+  assert.match(docs, /Cube an integer\./);
+
+  // 7. Microbenchmark
+  const bench = await E.runBenchmarks(E.EXAMPLES.bench);
+  assert.equal(bench.results.length, 1);
+  assert.equal(bench.results[0].name, 'bench_sum_200');
+  assert.ok(bench.results[0].opsPerSec > 0);
+
+  console.log(
+    `PASS: Track 09 Playground WASM 1.0 tests passed (hello=${hello.bytes.length}B, fib=${fib.bytes.length}B, primes=${primes.bytes.length}B, bench=${bench.results[0].opsPerSec} ops/s).`
+  );
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

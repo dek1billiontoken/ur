@@ -1,9 +1,9 @@
 {
   "name": "isurus",
   "displayName": "Isurus Language",
-  "description": "Isurus syntax highlighting, snippets, diagnostics, definitions, hover and formatting using isurus lsp.",
+  "description": "Isurus syntax highlighting, snippets, diagnostics, definitions, hover, formatting, docs, benchmarks, Wasm build, and native DAP debugging.",
   "publisher": "Bitx",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "license": "MIT",
   "engines": {
     "vscode": "^1.82.0"
@@ -11,14 +11,17 @@
   "categories": [
     "Programming Languages",
     "Snippets",
-    "Formatters"
+    "Formatters",
+    "Debuggers"
   ],
   "keywords": [
     "isurus",
     "isr",
     "compiler",
     "capabilities",
-    "lsp"
+    "lsp",
+    "dap",
+    "debugger"
   ],
   "repository": {
     "type": "git",
@@ -33,7 +36,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Syntax and snippets are available. Running the Isurus compiler requires a trusted workspace."
+      "description": "Syntax and snippets are available. Running the Isurus compiler or debugger requires a trusted workspace."
     },
     "virtualWorkspaces": {
       "supported": false
@@ -43,13 +46,8 @@
     "languages": [
       {
         "id": "isurus",
-        "aliases": [
-          "Isurus",
-          "isurus"
-        ],
-        "extensions": [
-          ".isr"
-        ],
+        "aliases": ["Isurus", "isurus"],
+        "extensions": [".isr"],
         "configuration": "./language-configuration.json"
       }
     ],
@@ -66,6 +64,100 @@
         "path": "./snippets/isurus.json"
       }
     ],
+    "debuggers": [
+      {
+        "type": "isurus",
+        "label": "Isurus Native Debugger (DAP)",
+        "languages": ["isurus"],
+        "configurationAttributes": {
+          "launch": {
+            "required": ["program"],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Absolute path to an Isurus `.isr` file or compiled binary.",
+                "default": "${file}"
+              },
+              "args": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Command-line arguments passed to the debugged program.",
+                "default": []
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory for the debug session.",
+                "default": "${workspaceFolder}"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Automatically break at entry point.",
+                "default": true
+              },
+              "backend": {
+                "type": "string",
+                "enum": ["auto", "inspect", "gdb", "lldb"],
+                "description": "Debugger backend override.",
+                "default": "auto"
+              }
+            }
+          },
+          "attach": {
+            "required": [],
+            "properties": {
+              "processId": {
+                "type": "number",
+                "description": "PID of the running Isurus process to attach to."
+              },
+              "backend": {
+                "type": "string",
+                "enum": ["auto", "inspect", "gdb", "lldb"],
+                "default": "auto"
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "isurus",
+            "request": "launch",
+            "name": "Isurus: Debug (Native DAP)",
+            "program": "${file}",
+            "stopOnEntry": true,
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "backend": "auto"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Isurus: Debug (Native DAP)",
+            "description": "Launch the current .isr file using the built-in `isurus dap` server.",
+            "body": {
+              "type": "isurus",
+              "request": "launch",
+              "name": "Isurus: Debug (Native DAP)",
+              "program": "^\"\\${file}\"",
+              "stopOnEntry": true,
+              "args": [],
+              "cwd": "^\"\\${workspaceFolder}\"",
+              "backend": "auto"
+            }
+          },
+          {
+            "label": "Isurus: Attach (Native DAP)",
+            "description": "Attach to a running Isurus process.",
+            "body": {
+              "type": "isurus",
+              "request": "attach",
+              "name": "Isurus: Attach (Native DAP)",
+              "processId": 0,
+              "backend": "auto"
+            }
+          }
+        ]
+      }
+    ],
     "configuration": {
       "title": "Isurus",
       "properties": {
@@ -79,6 +171,23 @@
           "type": "boolean",
           "default": true,
           "description": "Use isurus lsp for active Isurus files in trusted workspaces."
+        },
+        "isurus.debug.backend": {
+          "type": "string",
+          "enum": ["auto", "inspect", "gdb", "lldb"],
+          "default": "auto",
+          "description": "Preferred backend for the native `isurus dap` debugger."
+        },
+        "isurus.fmt.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable document formatting using `isurus fmt`."
+        },
+        "isurus.wasm.defaultTarget": {
+          "type": "string",
+          "enum": ["wasm32-wasi", "wasm32-freestanding"],
+          "default": "wasm32-wasi",
+          "description": "Default target triple for `isurus.buildWasm`."
         }
       }
     },
@@ -95,6 +204,31 @@
       {
         "command": "isurus.audit",
         "title": "Isurus: Audit Current File",
+        "enablement": "editorLangId == isurus && isWorkspaceTrusted"
+      },
+      {
+        "command": "isurus.formatDocument",
+        "title": "Isurus: Format Document",
+        "enablement": "editorLangId == isurus && isWorkspaceTrusted"
+      },
+      {
+        "command": "isurus.generateDocs",
+        "title": "Isurus: Generate Documentation Site",
+        "enablement": "editorLangId == isurus && isWorkspaceTrusted"
+      },
+      {
+        "command": "isurus.runBenchmarks",
+        "title": "Isurus: Run Benchmarks",
+        "enablement": "editorLangId == isurus && isWorkspaceTrusted"
+      },
+      {
+        "command": "isurus.buildWasm",
+        "title": "Isurus: Build WebAssembly Target",
+        "enablement": "editorLangId == isurus && isWorkspaceTrusted"
+      },
+      {
+        "command": "isurus.debugCurrentFile",
+        "title": "Isurus: Debug Current File (DAP)",
         "enablement": "editorLangId == isurus && isWorkspaceTrusted"
       }
     ]

@@ -2,16 +2,29 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Debug Isurus Native Binary (LLDB)",
+      "name": "Isurus: Debug (Native DAP)",
+      "type": "isurus",
+      "request": "launch",
+      "program": "${file}",
+      "stopOnEntry": true,
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "backend": "auto"
+    },
+    {
+      "name": "Isurus: Debug with LLDB + Pretty Printers",
       "type": "lldb",
       "request": "launch",
       "program": "${workspaceFolder}/${input:isurusBinary}",
       "args": [],
       "cwd": "${workspaceFolder}",
+      "initCommands": [
+        "command script import ${workspaceFolder}/tools/debug/isurus_lldb.py"
+      ],
       "preLaunchTask": "isurus: build debug"
     },
     {
-      "name": "Debug Isurus Native Binary (GDB)",
+      "name": "Isurus: Debug with GDB + Pretty Printers",
       "type": "cppdbg",
       "request": "launch",
       "program": "${workspaceFolder}/${input:isurusBinary}",
@@ -23,8 +36,14 @@
           "description": "Enable pretty-printing for gdb",
           "text": "-enable-pretty-printing",
           "ignoreFailures": true
+        },
+        {
+          "description": "Load Isurus GDB pretty-printers v2",
+          "text": "source ${workspaceFolder}/tools/debug/isurus_gdb.py",
+          "ignoreFailures": true
         }
-      ]
+      ],
+      "preLaunchTask": "isurus: build debug"
     }
   ],
   "inputs": [

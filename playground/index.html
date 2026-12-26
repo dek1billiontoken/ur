@@ -3,880 +3,969 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Isurus Playground — Wave 12–14 Interactive Examples</title>
-  <meta name="description" content="Explore Isurus v3.2+ examples offline: inline lambdas, post-quantum cryptography envelopes, structured concurrency, and match guard idioms.">
+  <title>Isurus WASM Playground — Real In-Browser WebAssembly 1.0 Compiler</title>
   <style>
     :root {
-      --bg: #f6f8fc;
-      --surface: #ffffff;
-      --surface-alt: #f0f4ff;
-      --border: #d7e0f2;
-      --text: #111827;
-      --muted: #4b5563;
-      --brand: #2459db;
-      --brand-hover: #1d46b0;
-      --brand-soft: #e3edff;
-      --code-bg: #0f172a;
-      --code-text: #e2e8f0;
-      --code-line: #64748b;
-      --kw: #93c5fd;
-      --ty: #a5b4fc;
-      --str: #86efac;
-      --num: #fcd34d;
-      --cmt: #64748b;
-      --cap: #f9a8d4;
-      --ok: #15803d;
-      --ok-bg: #dcfce7;
-      --err: #b91c1c;
-      --err-bg: #fee2e2;
-      --radius: 12px;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --bg: #0f1419; --panel: #161d26; --panel-2: #0b0f14; --border: #2a3441;
+      --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950; --err: #f85149;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
-
     * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: var(--sans);
-      color: var(--text);
-      background: var(--bg);
-      line-height: 1.5;
-    }
-    header {
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
-    }
-    nav {
-      max-width: 1180px;
-      margin: 0 auto;
-      padding: 0.75rem 1.25rem;
-      display: flex;
-      align-items: center;
-      gap: 1.25rem;
-      flex-wrap: wrap;
-    }
-    .brand {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.5rem;
-      font-weight: 700;
-      font-size: 1.05rem;
-      color: var(--brand);
-      text-decoration: none;
-      margin-right: auto;
-    }
-    .brand svg { width: 28px; height: 28px; display: block; }
-    nav a:not(.brand) {
-      color: var(--muted);
-      text-decoration: none;
-      font-size: 0.92rem;
-      font-weight: 500;
-    }
-    nav a:not(.brand):hover { color: var(--brand); }
-
-    main {
-      max-width: 1180px;
-      margin: 0 auto;
-      padding: 1.5rem 1.25rem 2.5rem;
-    }
-    .intro {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 1rem;
-      margin-bottom: 1rem;
-      flex-wrap: wrap;
-    }
-    .intro h1 {
-      margin: 0 0 0.25rem;
-      font-size: 1.65rem;
-      letter-spacing: -0.02em;
-    }
-    .intro p {
-      margin: 0;
-      color: var(--muted);
-      font-size: 0.95rem;
-      max-width: 68ch;
-    }
-    .badge {
-      display: inline-block;
-      padding: 0.25rem 0.65rem;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      background: var(--brand-soft);
-      color: var(--brand);
-      border: 1px solid #c7d7fe;
-      white-space: nowrap;
-    }
-
-    .workspace {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      overflow: hidden;
-      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.05);
-    }
-    .toolbar {
-      display: flex;
-      align-items: center;
-      gap: 0.6rem;
-      padding: 0.75rem 1rem;
-      border-bottom: 1px solid var(--border);
-      background: var(--surface-alt);
-      flex-wrap: wrap;
-    }
-    .toolbar label {
-      font-size: 0.85rem;
-      font-weight: 600;
-      color: var(--muted);
-    }
-    .toolbar select {
-      font-family: var(--sans);
-      font-size: 0.88rem;
-      padding: 0.4rem 0.65rem;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      min-width: 240px;
-    }
-    .spacer { flex: 1; }
-    button {
-      font-family: var(--sans);
-      font-size: 0.86rem;
-      font-weight: 600;
-      padding: 0.42rem 0.85rem;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      cursor: pointer;
-    }
-    button:hover { background: #f3f6fc; }
-    button.primary {
-      background: var(--brand);
-      color: #ffffff;
-      border-color: var(--brand);
-    }
-    button.primary:hover { background: var(--brand-hover); }
-
-    .panes {
-      display: grid;
-      grid-template-columns: 1.25fr 0.95fr;
-      min-height: 460px;
-    }
-    @media (max-width: 860px) {
-      .panes { grid-template-columns: 1fr; }
-    }
-
-    .editor-pane {
-      display: flex;
-      flex-direction: column;
-      border-right: 1px solid var(--border);
-      background: var(--code-bg);
-    }
-    @media (max-width: 860px) {
-      .editor-pane { border-right: none; border-bottom: 1px solid var(--border); }
-    }
-    .pane-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 0.5rem 0.9rem;
-      font-size: 0.8rem;
-      border-bottom: 1px solid rgba(148, 163, 184, 0.2);
-      color: #cbd5e1;
-      background: #0b1120;
-    }
-    .pane-bar.light {
-      background: #f8fafc;
-      color: var(--muted);
-      border-bottom: 1px solid var(--border);
-    }
-    .code-wrap {
-      position: relative;
-      display: grid;
-      grid-template-columns: 44px 1fr;
-      flex: 1;
-      overflow: auto;
-      font-family: var(--mono);
-      font-size: 0.85rem;
-      line-height: 1.55;
-    }
-    #lines {
-      margin: 0;
-      padding: 0.85rem 0.5rem 0.85rem 0;
-      text-align: right;
-      color: var(--code-line);
-      user-select: none;
-      background: #0b1120;
-      border-right: 1px solid rgba(148, 163, 184, 0.16);
-      font-family: var(--mono);
-      font-size: 0.85rem;
-      line-height: 1.55;
-    }
-    .code-stack {
-      position: relative;
-      min-height: 100%;
-    }
-    #highlight, #source {
-      margin: 0;
-      padding: 0.85rem 1rem;
-      font-family: var(--mono);
-      font-size: 0.85rem;
-      line-height: 1.55;
-      white-space: pre;
-      tab-size: 4;
-      border: 0;
-      outline: none;
-      width: 100%;
-      height: 100%;
-      min-height: 410px;
-    }
-    #highlight {
-      color: var(--code-text);
-      pointer-events: none;
-    }
-    #source {
-      position: absolute;
-      inset: 0;
-      background: transparent;
-      color: transparent;
-      caret-color: #ffffff;
-      resize: none;
-      overflow: hidden;
-    }
-
-    .tok-kw { color: var(--kw); font-weight: 600; }
-    .tok-ty { color: var(--ty); }
-    .tok-str { color: var(--str); }
-    .tok-num { color: var(--num); }
-    .tok-cmt { color: var(--cmt); font-style: italic; }
-    .tok-cap { color: var(--cap); }
-
-    .output-pane {
-      display: flex;
-      flex-direction: column;
-      background: var(--surface);
-    }
-    .tabs {
-      display: flex;
-      gap: 0.25rem;
-    }
-    .tab {
-      border: none;
-      background: transparent;
-      color: var(--muted);
-      padding: 0.35rem 0.65rem;
-      border-radius: 6px;
-      font-size: 0.8rem;
-      font-weight: 600;
-    }
-    .tab.active {
-      background: var(--brand-soft);
-      color: var(--brand);
-    }
-    .status-pill {
-      font-size: 0.75rem;
-      font-weight: 700;
-      padding: 0.18rem 0.5rem;
-      border-radius: 999px;
-    }
-    .status-ok { background: var(--ok-bg); color: var(--ok); }
-    .status-err { background: var(--err-bg); color: var(--err); }
-    #report {
-      margin: 0;
-      padding: 1rem;
-      font-family: var(--mono);
-      font-size: 0.83rem;
-      line-height: 1.55;
-      white-space: pre-wrap;
-      word-break: break-word;
-      flex: 1;
-      overflow: auto;
-      color: var(--text);
-    }
-    .foot {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 0.55rem 1rem;
-      border-top: 1px solid var(--border);
-      background: #f8fafc;
-      font-size: 0.8rem;
-      color: var(--muted);
-      flex-wrap: wrap;
-      gap: 0.5rem;
-    }
-    kbd {
-      font-family: var(--mono);
-      font-size: 0.75rem;
-      padding: 0.1rem 0.35rem;
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      background: var(--surface);
-    }
-    .below {
-      margin-top: 1.15rem;
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-      gap: 0.85rem;
-    }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 0.85rem 1rem;
-      font-size: 0.88rem;
-    }
-    .card strong { display: block; margin-bottom: 0.25rem; }
-    .card a { color: var(--brand); text-decoration: none; font-weight: 600; }
-    .card a:hover { text-decoration: underline; }
-    .card code {
-      font-family: var(--mono);
-      font-size: 0.82rem;
-      background: var(--surface-alt);
-      padding: 0.08rem 0.3rem;
-      border-radius: 4px;
-    }
+    body { margin: 0; font-family: var(--sans); background: var(--bg); color: var(--text); }
+    header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+    header h1 { margin: 0; font-size: 1.08rem; margin-right: auto; }
+    .badge { font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--ok); color: var(--ok); }
+    select, button { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 11px; font-size: 0.85rem; cursor: pointer; }
+    button.primary { background: #1f6feb; border-color: #388bfd; font-weight: 600; }
+    button:hover { filter: brightness(1.12); }
+    main { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 12px; height: calc(100vh - 60px); }
+    .pane { display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+    .pane-head { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+    .tab { padding: 4px 10px; border-radius: 5px; background: transparent; border: 1px solid transparent; color: var(--muted); font-size: 0.82rem; }
+    .tab.active { background: var(--panel-2); color: var(--text); border-color: var(--border); }
+    textarea { flex: 1; width: 100%; border: none; outline: none; resize: none; background: var(--panel-2); color: var(--text); font-family: var(--mono); font-size: 0.88rem; line-height: 1.5; padding: 12px; }
+    pre.out { flex: 1; margin: 0; padding: 12px; overflow: auto; background: var(--panel-2); font-family: var(--mono); font-size: 0.85rem; line-height: 1.5; white-space: pre-wrap; }
+    .metrics { display: flex; gap: 14px; padding: 6px 12px; border-top: 1px solid var(--border); font-size: 0.78rem; color: var(--muted); font-family: var(--mono); flex-wrap: wrap; }
+    .metrics strong { color: var(--text); }
+    .err-text { color: var(--err); }
+    @media (max-width: 820px) { main { grid-template-columns: 1fr; height: auto; } textarea, pre.out { min-height: 260px; } }
   </style>
 </head>
 <body>
-  <header>
-    <nav>
-      <a class="brand" href="../docs/QUICKSTART.md">
-        <svg viewBox="0 0 32 32" aria-hidden="true">
-          <rect width="32" height="32" rx="8" fill="currentColor"></rect>
-          <path fill="#ffffff" d="M5 7h6l5 8 5-8h6l-8.5 13v6h-5v-6z"></path>
-        </svg>
-        Isurus Playground
-      </a>
-      <a href="../docs/QUICKSTART.md">Quickstart</a>
-      <a href="../docs/WAVE14_GUIDE.md">Wave 12–14 Guide</a>
-      <a href="../docs/playground.html">WASM Playground</a>
-    </nav>
-  </header>
+<header>
+  <h1>Isurus WASM Playground</h1>
+  <span class="badge">WebAssembly 1.0 &middot; 100% Offline</span>
+  <select id="example-select" aria-label="Choose example"></select>
+  <button id="btn-run" class="primary" type="button">Run (WASM)</button>
+  <button id="btn-download" type="button">Download .wasm</button>
+  <button id="btn-share" type="button">Share URL</button>
+</header>
+<main>
+  <section class="pane">
+    <div class="pane-head"><strong>source.isr</strong></div>
+    <textarea id="editor" spellcheck="false"></textarea>
+    <div class="metrics" id="status-bar">Ready.</div>
+  </section>
+  <section class="pane">
+    <div class="pane-head">
+      <button class="tab active" data-tab="run" type="button">Run (WASM)</button>
+      <button class="tab" data-tab="wat" type="button">WAT</button>
+      <button class="tab" data-tab="fmt" type="button">Format (fmt)</button>
+      <button class="tab" data-tab="doc" type="button">Docs (doc)</button>
+      <button class="tab" data-tab="bench" type="button">Bench (bench)</button>
+    </div>
+    <pre class="out" id="output">Click "Run (WASM)" to compile and execute real WebAssembly 1.0 bytecode.</pre>
+    <div class="metrics" id="metrics-bar">
+      <span>Size: <strong id="m-size">—</strong></span>
+      <span>Compile: <strong id="m-compile">—</strong></span>
+      <span>Exec: <strong id="m-exec">—</strong></span>
+      <span>Valid: <strong id="m-valid">—</strong></span>
+    </div>
+  </section>
+</main>
 
-  <main>
-    <section class="intro">
-      <div>
-        <h1>Isurus Wave 12–14 Interactive Playground</h1>
-        <p>Self-contained offline explorer with pre-loaded Isurus v3.2+ examples verified against <code>isurus check</code>. Zero external CDN dependencies.</p>
-      </div>
-      <span class="badge">Offline Static · v3.2+ Verified</span>
-    </section>
+<script id="isurus-wasm-engine">
+(function (root) {
+  'use strict';
 
-    <section class="workspace" aria-label="Interactive code explorer">
-      <div class="toolbar">
-        <label for="sample">Example</label>
-        <select id="sample">
-          <option value="lambdas">Lambdas &amp; vec.map / filter / fold (Wave 12–13)</option>
-          <option value="pqc">PQC Envelope: X-Wing + ML-DSA-65 (FIPS-203/204)</option>
-          <option value="async">Async Spawn &amp; Bounded Channels (scope/spawn)</option>
-          <option value="match_guards">Match Arms &amp; Guard Idiom</option>
-          <option value="missing_cap">Capability Audit (E204_MISSING_CAPABILITY)</option>
-          <option value="hello">Hello, Isurus</option>
-        </select>
-        <button id="reset" type="button">Reset</button>
-        <div class="spacer"></div>
-        <button id="copy" type="button">Copy</button>
-        <button id="save" type="button">Save .isr</button>
-        <button id="run" type="button" class="primary" aria-keyshortcuts="Control+Enter Meta+Enter">Preview Check &amp; Run</button>
-      </div>
+  const EXAMPLES = {
+    hello: `/// Hello World compiled directly to WebAssembly 1.0.
+mod hello
 
-      <div class="panes">
-        <div class="editor-pane">
-          <div class="pane-bar">
-            <span id="filename">lambdas.isr</span>
-            <span>Isurus v3.2+</span>
-          </div>
-          <div class="code-wrap">
-            <pre id="lines" aria-hidden="true">1</pre>
-            <div class="code-stack">
-              <pre id="highlight" aria-hidden="true"></pre>
-              <textarea id="source" spellcheck="false" wrap="off" autocomplete="off" autocapitalize="off" aria-label="Isurus source code"></textarea>
-            </div>
-          </div>
-        </div>
+pub fn add(a: i64, b: i64) -> i64 {
+    return a + b
+}
 
-        <div class="output-pane">
-          <div class="pane-bar light">
-            <div class="tabs" role="tablist" aria-label="Result tabs">
-              <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="output">Output</button>
-              <button type="button" class="tab" role="tab" aria-selected="false" data-tab="caps">Capabilities</button>
-              <button type="button" class="tab" role="tab" aria-selected="false" data-tab="notes">Notes</button>
-            </div>
-            <span id="status" class="status-pill status-ok">READY</span>
-          </div>
-          <pre id="report" role="status" aria-live="polite"></pre>
-        </div>
-      </div>
+pub fn main() -> i64 {
+    println("Hello from Isurus WASM!")
+    let sum = add(19, 23)
+    println(sum)
+    return sum
+}
+`,
+    fib: `/// Recursive Fibonacci running natively in WebAssembly.
+mod fib
 
-      <div class="foot">
-        <span>Static offline preview — run locally with <code>isurus run &lt;file.isr&gt;</code> for native ISO C99 execution.</span>
-        <span><kbd>Ctrl</kbd> + <kbd>Enter</kbd> to preview</span>
-      </div>
-    </section>
+pub fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
 
-    <section class="below" aria-label="Next steps">
-      <div class="card">
-        <strong>Run natively</strong>
-        Save any snippet and execute <code>isurus check</code>, <code>isurus run</code>, or <code>isurus prove</code> with your local compiler.
-      </div>
-      <div class="card">
-        <strong>Docs &amp; references</strong>
-        Read the <a href="../docs/QUICKSTART.md">5-Minute Quickstart</a> and the <a href="../docs/WAVE14_GUIDE.md">Wave 12–14 Developer Guide</a>.
-      </div>
-      <div class="card">
-        <strong>Security note</strong>
-        Isurus's post-quantum cryptography has not been independently audited. Always review the repository README before production use.
-      </div>
-    </section>
-  </main>
+pub fn main() -> i64 {
+    let n = 10
+    let result = fib(n)
+    println("fib(10) =")
+    println(result)
+    return result
+}
+`,
+    primes: `/// Loop and prime counter compiled to Wasm i64 instructions.
+mod primes
 
-  <script>
-    (function () {
-      "use strict";
-
-      var EXAMPLES = {
-        lambdas: {
-          filename: "lambdas.isr",
-          status: "OK",
-          ok: true,
-          code: [
-            "mod lambdas_demo",
-            "",
-            "pub fn main() uses [IO] {",
-            "    let nums = [1, 2, 3, 4, 5]",
-            "    let scale = 10",
-            "",
-            "    let evens = nums.filter(|x| x % 2 == 0)",
-            "    let scaled = evens.map(|x| x * scale)",
-            "    let total = scaled.fold(0, |acc, x| acc + x)",
-            "",
-            "    print(f\"count={scaled.len()} total={total}\")",
-            "    print(f\"any_gt4={nums.any(|x| x > 4)} all_pos={nums.all(|x| x > 0)}\")",
-            "}"
-          ].join("\n"),
-          output: [
-            "$ isurus run lambdas.isr",
-            "count=2 total=60",
-            "any_gt4=true all_pos=true",
-            "",
-            "exit status 0 (preview)"
-          ].join("\n"),
-          caps: [
-            "Declared capabilities: [IO]",
-            "Captured immutable bindings: scale (i64)",
-            "Perceus RC: intermediate vecs freed at statement end",
-            "Safety checks: E256_CLOSURE_MUT_CAPTURE = pass, E239_CLOSURE_CAP_ESCAPE = pass"
-          ].join("\n"),
-          notes: [
-            "Inline lambdas (|x| ..., |a, b| ..., || ...) shipped in Wave 12-13.",
-            "Parameter and return types are inferred from vec[T] HOF signatures.",
-            "Docs: ../docs/GENERICS_AND_CLOSURES.md"
-          ].join("\n")
-        },
-        pqc: {
-          filename: "pqc_envelope.isr",
-          status: "OK",
-          ok: true,
-          code: [
-            "mod pqc_envelope",
-            "",
-            "fn receive_secret(key: secret[bytes[32]], ct: bytes[1120]) -> secret[bytes[32]] {",
-            "    return crypto_xwing_decapsulate(key, ct)",
-            "}",
-            "",
-            "pub fn main() uses [IO, Crypto.Rng] {",
-            "    let kem = crypto_xwing_keygen()",
-            "    let sig_kp = crypto_mldsa65_keygen()",
-            "",
-            "    match crypto_xwing_encapsulate(kem.public_key) {",
-            "        Ok(enc) => {",
-            "            let shared = receive_secret(kem.private_key, enc.ciphertext)",
-            "            let kem_ok = ct_eq(shared, enc.shared_secret)",
-            "            print(f\"xwing_ok={kem_ok}\")",
-            "        }",
-            "        Err(e) => {",
-            "            print(e)",
-            "        }",
-            "    }",
-            "",
-            "    match crypto_mldsa65_sign(sig_kp.private_key, \"isurus-wave14-envelope\") {",
-            "        Ok(sig) => {",
-            "            let valid = crypto_mldsa65_verify(sig_kp.public_key, \"isurus-wave14-envelope\", sig)",
-            "            let tampered = crypto_mldsa65_verify(sig_kp.public_key, \"tampered-payload\", sig)",
-            "            print(f\"mldsa_valid={valid} tampered={tampered}\")",
-            "        }",
-            "        Err(e) => {",
-            "            print(e)",
-            "        }",
-            "    }",
-            "}"
-          ].join("\n"),
-          output: [
-            "$ isurus run pqc_envelope.isr",
-            "xwing_ok=true",
-            "mldsa_valid=true tampered=false",
-            "",
-            "exit status 0 (preview)"
-          ].join("\n"),
-          caps: [
-            "Declared capabilities: [IO, Crypto.Rng]",
-            "Secret types: kem.private_key (secret[bytes[32]]), enc.shared_secret (secret[bytes[32]])",
-            "Leak guard: printing secret[bytes[N]] directly triggers E216_SECRET_LEAK",
-            "Constant-time equality: ct_eq(shared, enc.shared_secret)"
-          ].join("\n"),
-          notes: [
-            "X-Wing (ML-KEM-768 + X25519): PK 1216 B, CT 1120 B.",
-            "ML-DSA-65 (FIPS-204): PK 1952 B, Sig 3309 B.",
-            "Warning: Isurus cryptography has not been independently audited."
-          ].join("\n")
-        },
-        async: {
-          filename: "async_spawn.isr",
-          status: "OK",
-          ok: true,
-          code: [
-            "mod async_spawn_demo",
-            "",
-            "fn worker(ch: chan[i64], count: i64) -> unit {",
-            "    let mut i: i64 = 1",
-            "    while i <= count {",
-            "        let ok: bool = chan_send(ch, i)",
-            "        if !ok {",
-            "            break",
-            "        }",
-            "        i = i + 1",
-            "    }",
-            "    chan_close(ch)",
-            "}",
-            "",
-            "pub fn main() uses [IO] {",
-            "    let ch: chan[i64] = chan_new(4)",
-            "    let mut total: i64 = 0",
-            "",
-            "    scope {",
-            "        spawn worker(ch, 10)",
-            "        while true {",
-            "            match chan_recv(ch) {",
-            "                Some(v) => {",
-            "                    total = total + v",
-            "                }",
-            "                None => {",
-            "                    break",
-            "                }",
-            "            }",
-            "        }",
-            "    }",
-            "",
-            "    print(f\"total={total}\")",
-            "}"
-          ].join("\n"),
-          output: [
-            "$ isurus run async_spawn.isr",
-            "total=55",
-            "",
-            "exit status 0 (preview)"
-          ].join("\n"),
-          caps: [
-            "Declared capabilities: [IO]",
-            "Structured concurrency: spawn inside lexical scope { ... }",
-            "Send check: ch (chan[i64]), count (i64) -> Send OK",
-            "Outside scope triggers E209_SPAWN_OUTSIDE_SCOPE"
-          ].join("\n"),
-          notes: [
-            "Shipped at HEAD 43cbfb3: scope { spawn ... } + bounded channels with timeout/cancel.",
-            "C99 work-stealing runtime: runtime/isurus_async_runtime.h (isurus_async_spawn/await).",
-            "Planned Wave 14+: surface `async fn` and `await` keywords."
-          ].join("\n")
-        },
-        match_guards: {
-          filename: "match_guards.isr",
-          status: "OK",
-          ok: true,
-          code: [
-            "mod match_guards_idiom",
-            "",
-            "enum Packet {",
-            "    Data(i64),",
-            "    Close,",
-            "}",
-            "",
-            "fn classify(pkt: opt[Packet]) -> str {",
-            "    match pkt {",
-            "        Some(inner) => {",
-            "            match inner {",
-            "                Packet.Data(size) => {",
-            "                    if size > 1024 {",
-            "                        return \"large\"",
-            "                    }",
-            "                    if size > 0 {",
-            "                        return \"small\"",
-            "                    }",
-            "                    return \"empty\"",
-            "                }",
-            "                Packet.Close => return \"close\",",
-            "            }",
-            "        }",
-            "        None => return \"none\",",
-            "    }",
-            "}",
-            "",
-            "pub fn main() uses [IO] {",
-            "    print(classify(Some(Packet.Data(2048))))",
-            "    print(classify(Some(Packet.Data(64))))",
-            "    print(classify(Some(Packet.Close)))",
-            "    print(classify(None))",
-            "}"
-          ].join("\n"),
-          output: [
-            "$ isurus run match_guards.isr",
-            "large",
-            "small",
-            "close",
-            "none",
-            "",
-            "exit status 0 (preview)"
-          ].join("\n"),
-          caps: [
-            "Declared capabilities: [IO]",
-            "classify() is pure (zero capabilities)",
-            "Exhaustive match over opt[Packet] and Packet enum variants"
-          ].join("\n"),
-          notes: [
-            "Isurus uses dot syntax for enum variants: Packet.Data(size), Packet.Close.",
-            "Match guard clauses (`if <cond>`) and tuple/deep destructuring are planned for Wave 14+.",
-            "This valid v3.2+ idiom achieves the same logic using inner `if` / nested `match`."
-          ].join("\n")
-        },
-        missing_cap: {
-          filename: "missing_cap.isr",
-          status: "E204",
-          ok: false,
-          code: [
-            "mod missing_cap_demo",
-            "",
-            "pub fn main() {",
-            "    print(\"Hello without IO capability!\")",
-            "}"
-          ].join("\n"),
-          output: [
-            "$ isurus check missing_cap.isr",
-            "[E204_MISSING_CAPABILITY] missing_cap.isr:4:5: call to 'print' requires capability 'IO'",
-            "  hint: add 'IO' to caller signature: uses [IO]",
-            "",
-            "exit status 1 (preview)"
-          ].join("\n"),
-          caps: [
-            "Declared capabilities: [] (none)",
-            "Required by body: [IO]",
-            "Diagnostic: E204_MISSING_CAPABILITY"
-          ].join("\n"),
-          notes: [
-            "Every side effect in Isurus must be declared in the function's `uses [...]` clause.",
-            "Fix: change `pub fn main()` to `pub fn main() uses [IO]`."
-          ].join("\n")
-        },
-        hello: {
-          filename: "hello.isr",
-          status: "OK",
-          ok: true,
-          code: [
-            "mod hello",
-            "",
-            "fn square(n: i64) -> i64 {",
-            "    return n * n",
-            "}",
-            "",
-            "pub fn main() uses [IO] {",
-            "    let number = 7",
-            "    print(\"Hello, Isurus!\")",
-            "    print_i64(square(number))",
-            "}"
-          ].join("\n"),
-          output: [
-            "$ isurus run hello.isr",
-            "Hello, Isurus!",
-            "49",
-            "",
-            "exit status 0 (preview)"
-          ].join("\n"),
-          caps: [
-            "Declared capabilities: [IO]",
-            "square(n: i64) -> i64 is pure (zero capabilities)"
-          ].join("\n"),
-          notes: [
-            "Compile natively with: isurus run hello.isr",
-            "Emit ISO C99 with: isurus emit-c hello.isr"
-          ].join("\n")
+pub fn is_prime(n: i64) -> i64 {
+    if n < 2 {
+        return 0
+    }
+    var d = 2
+    while d * d <= n {
+        if n % d == 0 {
+            return 0
         }
+        d = d + 1
+    }
+    return 1
+}
+
+pub fn main() -> i64 {
+    var count = 0
+    for i in 2..30 {
+        if is_prime(i) == 1 {
+            count = count + 1
+        }
+    }
+    println("Primes in 2..30:")
+    println(count)
+    return count
+}
+`,
+    structs: `/// Struct declarations and pure helper math.
+mod geom
+
+/// A 2D integer point.
+pub struct Point {
+    x: i64,
+    y: i64,
+}
+
+pub fn dist_sq(x: i64, y: i64) -> i64 {
+    return x * x + y * y
+}
+
+pub fn main() -> i64 {
+    let d = dist_sq(3, 4)
+    println("dist_sq(3, 4) =")
+    println(d)
+    return d
+}
+`,
+    docs: `/// Module demonstrating doc-comment extraction.
+mod math_docs
+
+/// Square an integer.
+pub fn square(x: i64) -> i64 {
+    return x * x
+}
+
+/// Cube an integer.
+pub fn cube(x: i64) -> i64 {
+    return x * x * x
+}
+
+pub fn main() -> i64 {
+    println(square(5))
+    println(cube(3))
+    return 0
+}
+`,
+    bench: `/// Microbenchmark executed natively inside WebAssembly.
+mod perf
+
+pub fn sum_to(n: i64) -> i64 {
+    var acc = 0
+    var i = 1
+    while i <= n {
+        acc = acc + i
+        i = i + 1
+    }
+    return acc
+}
+
+/// Benchmarks summing 1..200 inside WASM.
+pub fn bench_sum_200() -> i64 {
+    return sum_to(200)
+}
+
+pub fn main() -> i64 {
+    let r = bench_sum_200()
+    println(r)
+    return r
+}
+`
+  };
+
+  // --- Tokenizer ---
+  const KEYWORDS = new Set([
+    'mod', 'import', 'struct', 'enum', 'trait', 'impl', 'pub', 'fn',
+    'let', 'var', 'if', 'else', 'while', 'for', 'in', 'return', 'true', 'false', 'uses'
+  ]);
+
+  function tokenize(src) {
+    const tokens = [];
+    let i = 0, line = 1;
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === '\n') { line++; i++; continue; }
+      if (ch === ' ' || ch === '\t' || ch === '\r') { i++; continue; }
+      if (ch === '/' && src[i + 1] === '/') {
+        while (i < src.length && src[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === '"') {
+        i++;
+        let s = '';
+        while (i < src.length && src[i] !== '"') {
+          if (src[i] === '\\' && i + 1 < src.length) {
+            i++;
+            const e = src[i++];
+            if (e === 'n') s += '\n';
+            else if (e === 't') s += '\t';
+            else if (e === 'r') s += '\r';
+            else s += e;
+          } else {
+            s += src[i++];
+          }
+        }
+        i++;
+        tokens.push({ t: 'str', v: s, line });
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        let num = '';
+        while (i < src.length && /[0-9]/.test(src[i])) num += src[i++];
+        if (src[i] === '.' && /[0-9]/.test(src[i + 1] || '')) {
+          num += src[i++];
+          while (i < src.length && /[0-9]/.test(src[i])) num += src[i++];
+        }
+        tokens.push({ t: 'num', v: Number(num), line });
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        let id = '';
+        while (i < src.length && /[A-Za-z0-9_]/.test(src[i])) id += src[i++];
+        tokens.push({ t: KEYWORDS.has(id) ? 'kw' : 'id', v: id, line });
+        continue;
+      }
+      const two = src.slice(i, i + 2);
+      if (['==', '!=', '<=', '>=', '&&', '||', '->', '..'].includes(two)) {
+        if (two === '..' && src[i + 2] === '=') {
+          tokens.push({ t: 'sym', v: '..=', line });
+          i += 3;
+        } else {
+          tokens.push({ t: 'sym', v: two, line });
+          i += 2;
+        }
+        continue;
+      }
+      tokens.push({ t: 'sym', v: ch, line });
+      i++;
+    }
+    tokens.push({ t: 'eof', v: '', line });
+    return tokens;
+  }
+
+  // --- Parser ---
+  function parseProgram(src) {
+    const toks = tokenize(src);
+    let pos = 0;
+    const peek = (k = 0) => toks[pos + k] || toks[toks.length - 1];
+    const next = () => toks[pos++];
+    const eat = (v) => { if (peek().v === v) { pos++; return true; } return false; };
+    const expect = (v) => {
+      const tok = next();
+      if (tok.v !== v) throw new Error(`Line ${tok.line}: expected '${v}', got '${tok.v}'`);
+      return tok;
+    };
+
+    const prog = { mod: 'main', structs: [], functions: [] };
+
+    function skipType() {
+      if (peek().t === 'id' || peek().t === 'kw') next();
+      if (eat('[')) {
+        let d = 1;
+        while (d > 0 && peek().t !== 'eof') {
+          const v = next().v;
+          if (v === '[') d++;
+          else if (v === ']') d--;
+        }
+      }
+    }
+
+    function parseBlock() {
+      expect('{');
+      const stmts = [];
+      while (peek().v !== '}' && peek().t !== 'eof') {
+        stmts.push(parseStmt());
+      }
+      expect('}');
+      return stmts;
+    }
+
+    function parseStmt() {
+      const tok = peek();
+      if (tok.t === 'kw' && (tok.v === 'let' || tok.v === 'var')) {
+        next();
+        const name = next().v;
+        if (eat(':')) skipType();
+        expect('=');
+        const init = parseExpr();
+        eat(';');
+        return { kind: 'let', name, init };
+      }
+      if (tok.t === 'kw' && tok.v === 'return') {
+        next();
+        if (peek().v === '}' || peek().v === ';') {
+          eat(';');
+          return { kind: 'return', expr: { kind: 'int', v: 0 } };
+        }
+        const expr = parseExpr();
+        eat(';');
+        return { kind: 'return', expr };
+      }
+      if (tok.t === 'kw' && tok.v === 'if') {
+        next();
+        const cond = parseExpr();
+        const thenBody = parseBlock();
+        let elseBody = [];
+        if (eat('else')) {
+          elseBody = peek().v === 'if' ? [parseStmt()] : parseBlock();
+        }
+        return { kind: 'if', cond, thenBody, elseBody };
+      }
+      if (tok.t === 'kw' && tok.v === 'while') {
+        next();
+        const cond = parseExpr();
+        const body = parseBlock();
+        return { kind: 'while', cond, body };
+      }
+      if (tok.t === 'kw' && tok.v === 'for') {
+        next();
+        const vname = next().v;
+        expect('in');
+        const start = parseExpr();
+        let inclusive = false;
+        if (eat('..=')) inclusive = true;
+        else expect('..');
+        const end = parseExpr();
+        const body = parseBlock();
+        return { kind: 'for', vname, start, end, inclusive, body };
+      }
+      if (tok.t === 'id' && peek(1).v === '=') {
+        const name = next().v;
+        next();
+        const expr = parseExpr();
+        eat(';');
+        return { kind: 'assign', name, expr };
+      }
+      const expr = parseExpr();
+      eat(';');
+      return { kind: 'expr', expr };
+    }
+
+    function parseExpr() { return parseOr(); }
+    function parseOr() {
+      let left = parseAnd();
+      while (eat('||')) left = { kind: 'bin', op: '||', left, right: parseAnd() };
+      return left;
+    }
+    function parseAnd() {
+      let left = parseCmp();
+      while (eat('&&')) left = { kind: 'bin', op: '&&', left, right: parseCmp() };
+      return left;
+    }
+    function parseCmp() {
+      let left = parseAdd();
+      while (['==', '!=', '<', '<=', '>', '>='].includes(peek().v)) {
+        const op = next().v;
+        left = { kind: 'bin', op, left, right: parseAdd() };
+      }
+      return left;
+    }
+    function parseAdd() {
+      let left = parseMul();
+      while (peek().v === '+' || peek().v === '-') {
+        const op = next().v;
+        left = { kind: 'bin', op, left, right: parseMul() };
+      }
+      return left;
+    }
+    function parseMul() {
+      let left = parseUnary();
+      while (peek().v === '*' || peek().v === '/' || peek().v === '%') {
+        const op = next().v;
+        left = { kind: 'bin', op, left, right: parseUnary() };
+      }
+      return left;
+    }
+    function parseUnary() {
+      if (eat('-')) return { kind: 'neg', expr: parseUnary() };
+      if (eat('!')) return { kind: 'not', expr: parseUnary() };
+      return parsePrimary();
+    }
+    function parsePrimary() {
+      const tok = peek();
+      if (tok.t === 'num') { next(); return { kind: 'int', v: Math.trunc(tok.v) }; }
+      if (tok.t === 'str') { next(); return { kind: 'str', v: tok.v }; }
+      if (tok.t === 'kw' && tok.v === 'true') { next(); return { kind: 'int', v: 1 }; }
+      if (tok.t === 'kw' && tok.v === 'false') { next(); return { kind: 'int', v: 0 }; }
+      if (eat('(')) {
+        const e = parseExpr();
+        expect(')');
+        return e;
+      }
+      if (tok.t === 'id') {
+        next();
+        if (eat('(')) {
+          const args = [];
+          if (!eat(')')) {
+            do { args.push(parseExpr()); } while (eat(','));
+            expect(')');
+          }
+          return { kind: 'call', name: tok.v, args };
+        }
+        return { kind: 'ident', name: tok.v };
+      }
+      throw new Error(`Line ${tok.line}: unexpected token '${tok.v}'`);
+    }
+
+    while (peek().t !== 'eof') {
+      const tok = peek();
+      if (tok.t === 'kw' && tok.v === 'mod') {
+        next();
+        prog.mod = next().v;
+        continue;
+      }
+      if (tok.t === 'kw' && tok.v === 'import') {
+        next(); next();
+        continue;
+      }
+      let isPub = false;
+      if (tok.t === 'kw' && tok.v === 'pub') { isPub = true; next(); }
+      if (peek().t === 'kw' && peek().v === 'struct') {
+        next();
+        const name = next().v;
+        expect('{');
+        const fields = [];
+        while (peek().v !== '}' && peek().t !== 'eof') {
+          const fname = next().v;
+          if (eat(':')) {
+            const fty = next().v;
+            fields.push({ name: fname, ty: fty });
+          }
+          eat(',');
+        }
+        expect('}');
+        prog.structs.push({ name, isPub, fields });
+        continue;
+      }
+      if (peek().t === 'kw' && peek().v === 'fn') {
+        next();
+        const name = next().v;
+        expect('(');
+        const params = [];
+        if (!eat(')')) {
+          do {
+            const pname = next().v;
+            let pty = 'i64';
+            if (eat(':')) { pty = next().v; }
+            params.push({ name: pname, ty: pty });
+          } while (eat(','));
+          expect(')');
+        }
+        let retTy = 'unit';
+        if (eat('->')) { retTy = next().v; }
+        if (eat('uses')) {
+          expect('[');
+          while (peek().v !== ']' && peek().t !== 'eof') next();
+          expect(']');
+        }
+        const body = parseBlock();
+        prog.functions.push({ name, isPub, params, retTy, body });
+        continue;
+      }
+      next();
+    }
+    return prog;
+  }
+
+  // --- LEB128 & WebAssembly 1.0 Binary Emitter ---
+  function uleb(n) {
+    const out = [];
+    let v = n >>> 0;
+    do {
+      let b = v & 0x7f;
+      v >>>= 7;
+      if (v !== 0) b |= 0x80;
+      out.push(b);
+    } while (v !== 0);
+    return out;
+  }
+  function sleb64(n) {
+    let v = BigInt(n);
+    const out = [];
+    while (true) {
+      let b = Number(v & 0x7fn);
+      v >>= 7n;
+      const done = (v === 0n && (b & 0x40) === 0) || (v === -1n && (b & 0x40) !== 0);
+      if (!done) b |= 0x80;
+      out.push(b);
+      if (done) break;
+    }
+    return out;
+  }
+  function vec(items) {
+    const bytes = [...uleb(items.length)];
+    for (const it of items) bytes.push(...it);
+    return bytes;
+  }
+  function section(id, payload) {
+    return [id, ...uleb(payload.length), ...payload];
+  }
+  function encStr(s) {
+    const utf8 = typeof TextEncoder !== 'undefined'
+      ? Array.from(new TextEncoder().encode(s))
+      : Array.from(Buffer.from(s, 'utf8'));
+    return [...uleb(utf8.length), ...utf8];
+  }
+
+  const I32 = 0x7f, I64 = 0x7e;
+
+  function compileToWasm(src) {
+    const prog = parseProgram(src);
+    const fnIndex = new Map();
+    // Imports: 0=print_i64(i64), 1=print_str(i32, i32), 2=println()
+    const NUM_IMPORTS = 3;
+    prog.functions.forEach((f, idx) => fnIndex.set(f.name, NUM_IMPORTS + idx));
+
+    // Intern string literals into linear memory starting at offset 16.
+    const strings = [];
+    let dataOffset = 16;
+    const strMap = new Map();
+    function internStr(s) {
+      if (strMap.has(s)) return strMap.get(s);
+      const utf8 = typeof TextEncoder !== 'undefined'
+        ? Array.from(new TextEncoder().encode(s))
+        : Array.from(Buffer.from(s, 'utf8'));
+      const entry = { ptr: dataOffset, len: utf8.length, bytes: utf8 };
+      dataOffset += utf8.length;
+      strMap.set(s, entry);
+      strings.push(entry);
+      return entry;
+    }
+
+    // Type section
+    const types = [
+      [0x60, ...vec([[I64]]), ...vec([])],       // 0: (i64) -> ()
+      [0x60, ...vec([[I32], [I32]]), ...vec([])], // 1: (i32, i32) -> ()
+      [0x60, ...vec([]), ...vec([])],            // 2: () -> ()
+    ];
+    const fnTypeIdx = [];
+    for (const f of prog.functions) {
+      const idx = types.length;
+      const paramTypes = f.params.map(() => [I64]);
+      types.push([0x60, ...vec(paramTypes), ...vec([[I64]])]);
+      fnTypeIdx.push(idx);
+    }
+
+    // Import section
+    const imports = [
+      [...encStr('env'), ...encStr('print_i64'), 0x00, ...uleb(0)],
+      [...encStr('env'), ...encStr('print_str'), 0x00, ...uleb(1)],
+      [...encStr('env'), ...encStr('println'), 0x00, ...uleb(2)],
+    ];
+
+    // Memory section (1 page)
+    const memories = [[0x00, ...uleb(1)]];
+
+    // Export section
+    const exports = [[...encStr('memory'), 0x02, ...uleb(0)]];
+    prog.functions.forEach((f, idx) => {
+      if (f.isPub || f.name === 'main' || f.name.startsWith('bench_')) {
+        exports.push([...encStr(f.name), 0x00, ...uleb(NUM_IMPORTS + idx)]);
+      }
+    });
+
+    // Code section
+    const bodies = [];
+    for (const f of prog.functions) {
+      const locals = new Map();
+      let nextLocal = 0;
+      for (const p of f.params) locals.set(p.name, nextLocal++);
+      const extraLocals = [];
+      const ensureLocal = (name) => {
+        if (!locals.has(name)) {
+          locals.set(name, nextLocal++);
+          extraLocals.push(name);
+        }
+        return locals.get(name);
       };
 
-      var sampleSel = document.getElementById("sample");
-      var sourceEl = document.getElementById("source");
-      var highlightEl = document.getElementById("highlight");
-      var linesEl = document.getElementById("lines");
-      var filenameEl = document.getElementById("filename");
-      var reportEl = document.getElementById("report");
-      var statusEl = document.getElementById("status");
-      var tabButtons = Array.prototype.slice.call(document.querySelectorAll(".tab"));
-      var activeTab = "output";
-
-      function escapeHtml(text) {
-        return text
-          .replace(/&/g, "&amp;")
-          .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;");
-      }
-
-      function highlightCode(src) {
-        var escaped = escapeHtml(src);
-        var tokenRe = /(\/\/[^\n]*|f?"(?:\\.|[^"\\])*"|\b(?:mod|pub|fn|let|mut|return|if|else|while|for|in|match|enum|struct|uses|scope|spawn|break|continue|pre|post|invariant|true|false)\b|\b(?:i64|u8|u32|u64|f32|f64|bool|str|unit|opt|res|vec|map|chan|bytes|secret|untrusted)\b|\b(?:IO|Net|FS|Crypto|Proc|FFI)(?:\.[A-Za-z]+)?\b|\b\d+\b)/g;
-        return escaped.replace(tokenRe, function (m) {
-          if (m.indexOf("//") === 0) return '<span class="tok-cmt">' + m + "</span>";
-          if (m.charAt(0) === '"' || m.indexOf('f"') === 0) return '<span class="tok-str">' + m + "</span>";
-          if (/^(?:mod|pub|fn|let|mut|return|if|else|while|for|in|match|enum|struct|uses|scope|spawn|break|continue|pre|post|invariant|true|false)$/.test(m)) {
-            return '<span class="tok-kw">' + m + "</span>";
-          }
-          if (/^(?:i64|u8|u32|u64|f32|f64|bool|str|unit|opt|res|vec|map|chan|bytes|secret|untrusted)$/.test(m)) {
-            return '<span class="tok-ty">' + m + "</span>";
-          }
-          if (/^(?:IO|Net|FS|Crypto|Proc|FFI)(?:\.[A-Za-z]+)?$/.test(m)) {
-            return '<span class="tok-cap">' + m + "</span>";
-          }
-          return '<span class="tok-num">' + m + "</span>";
-        });
-      }
-
-      function syncEditor() {
-        var val = sourceEl.value;
-        var count = val.split("\n").length;
-        var nums = [];
-        for (var i = 1; i <= count; i += 1) nums.push(String(i));
-        linesEl.textContent = nums.join("\n");
-        highlightEl.innerHTML = highlightCode(val) + "\n";
-      }
-
-      function currentExample() {
-        return EXAMPLES[sampleSel.value] || EXAMPLES.lambdas;
-      }
-
-      function detectStaticHint(src) {
-        var hasPrint = /\bprint(?:_i64|_bool)?\s*\(/.test(src);
-        var hasUsesIo = /uses\s*\[[^\]]*\bIO\b/.test(src);
-        if (hasPrint && !hasUsesIo) {
-          return {
-            ok: false,
-            status: "E204",
-            msg: "[E204_MISSING_CAPABILITY] call to 'print' requires capability 'IO'\n  hint: add 'IO' to caller signature: uses [IO]"
+      const code = [];
+      function emitExpr(e) {
+        if (e.kind === 'int') {
+          code.push(0x42, ...sleb64(e.v)); // i64.const
+        } else if (e.kind === 'str') {
+          const info = internStr(e.v);
+          code.push(0x42, ...sleb64(info.ptr));
+        } else if (e.kind === 'ident') {
+          code.push(0x20, ...uleb(ensureLocal(e.name))); // local.get
+        } else if (e.kind === 'neg') {
+          code.push(0x42, ...sleb64(0));
+          emitExpr(e.expr);
+          code.push(0x7d); // i64.sub
+        } else if (e.kind === 'not') {
+          emitExpr(e.expr);
+          code.push(0x50, 0xad); // i64.eqz; i64.extend_i32_u
+        } else if (e.kind === 'bin') {
+          emitExpr(e.left);
+          emitExpr(e.right);
+          const ops = {
+            '+': [0x7c], '-': [0x7d], '*': [0x7e], '/': [0x7f], '%': [0x81],
+            '==': [0x51, 0xad], '!=': [0x52, 0xad],
+            '<': [0x53, 0xad], '<=': [0x57, 0xad],
+            '>': [0x55, 0xad], '>=': [0x59, 0xad],
+            '&&': [0x83], '||': [0x84],
           };
-        }
-        return null;
-      }
-
-      function renderReport(runCheck) {
-        var ex = currentExample();
-        var edited = sourceEl.value !== ex.code;
-        var hint = runCheck ? detectStaticHint(sourceEl.value) : null;
-
-        if (hint && activeTab === "output") {
-          statusEl.textContent = hint.status;
-          statusEl.className = "status-pill status-err";
-          reportEl.textContent = hint.msg + "\n\n(Client-side quick check — run `isurus check " + ex.filename + "` locally for full analysis.)";
-          return;
-        }
-
-        statusEl.textContent = edited ? "MODIFIED" : ex.status;
-        statusEl.className = "status-pill " + (ex.ok || edited ? "status-ok" : "status-err");
-
-        if (activeTab === "output") {
-          if (edited) {
-            reportEl.textContent = "Source modified from the pre-loaded sample.\nSave as " + ex.filename + " and run:\n\n  isurus check " + ex.filename + "\n  isurus run " + ex.filename + "\n\n(This offline page does not bundle the full C99 compiler or WASM runtime.)";
+          code.push(...(ops[e.op] || [0x7c]));
+        } else if (e.kind === 'call') {
+          if (e.name === 'print' || e.name === 'println') {
+            for (const a of e.args) {
+              if (a.kind === 'str') {
+                const info = internStr(a.v);
+                code.push(0x41, ...uleb(info.ptr), 0x41, ...uleb(info.len));
+                code.push(0x10, ...uleb(1)); // call print_str
+              } else {
+                emitExpr(a);
+                code.push(0x10, ...uleb(0)); // call print_i64
+              }
+            }
+            if (e.name === 'println') code.push(0x10, ...uleb(2)); // call println
+            code.push(0x42, 0); // expression value 0
+          } else if (fnIndex.has(e.name)) {
+            for (const a of e.args) emitExpr(a);
+            code.push(0x10, ...uleb(fnIndex.get(e.name)));
           } else {
-            reportEl.textContent = ex.output;
+            throw new Error(`Unknown function '${e.name}'`);
           }
-        } else if (activeTab === "caps") {
-          reportEl.textContent = ex.caps;
+        }
+      }
+
+      function emitStmts(stmts) {
+        for (const s of stmts) {
+          if (s.kind === 'let' || s.kind === 'assign') {
+            const idx = ensureLocal(s.name);
+            emitExpr(s.expr || s.init);
+            code.push(0x21, ...uleb(idx)); // local.set
+          } else if (s.kind === 'return') {
+            emitExpr(s.expr);
+            code.push(0x0f); // return
+          } else if (s.kind === 'expr') {
+            emitExpr(s.expr);
+            code.push(0x1a); // drop
+          } else if (s.kind === 'if') {
+            emitExpr(s.cond);
+            code.push(0x42, 0, 0x52); // i64.ne 0 -> i32
+            code.push(0x04, 0x40); // if (void)
+            emitStmts(s.thenBody);
+            if (s.elseBody.length > 0) {
+              code.push(0x05); // else
+              emitStmts(s.elseBody);
+            }
+            code.push(0x0b); // end
+          } else if (s.kind === 'while') {
+            code.push(0x02, 0x40); // block
+            code.push(0x03, 0x40); // loop
+            emitExpr(s.cond);
+            code.push(0x50, 0x0d, 0x01); // i64.eqz; br_if 1
+            emitStmts(s.body);
+            code.push(0x0c, 0x00); // br 0
+            code.push(0x0b, 0x0b); // end, end
+          } else if (s.kind === 'for') {
+            const idx = ensureLocal(s.vname);
+            const endIdx = ensureLocal(`__end_${s.vname}`);
+            emitExpr(s.start);
+            code.push(0x21, ...uleb(idx));
+            emitExpr(s.end);
+            code.push(0x21, ...uleb(endIdx));
+            code.push(0x02, 0x40, 0x03, 0x40); // block, loop
+            code.push(0x20, ...uleb(idx), 0x20, ...uleb(endIdx));
+            code.push(s.inclusive ? 0x55 : 0x59); // i64.gt_s / i64.ge_s
+            code.push(0x0d, 0x01); // br_if 1
+            emitStmts(s.body);
+            code.push(0x20, ...uleb(idx), 0x42, 1, 0x7c, 0x21, ...uleb(idx));
+            code.push(0x0c, 0x00, 0x0b, 0x0b);
+          }
+        }
+      }
+
+      emitStmts(f.body);
+      code.push(0x42, 0); // default return 0
+      code.push(0x0b); // end
+
+      const localDecls = extraLocals.length > 0 ? [[...uleb(extraLocals.length), I64]] : [];
+      const bodyBytes = [...vec(localDecls), ...code];
+      bodies.push([...uleb(bodyBytes.length), ...bodyBytes]);
+    }
+
+    // Data section
+    const dataSegs = strings.map(st => [
+      0x00, 0x41, ...uleb(st.ptr), 0x0b, ...uleb(st.bytes.length), ...st.bytes
+    ]);
+
+    const wasm = [
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...section(1, vec(types)),
+      ...section(2, vec(imports)),
+      ...section(3, vec(fnTypeIdx.map(i => uleb(i)))),
+      ...section(5, vec(memories)),
+      ...section(7, vec(exports)),
+      ...section(10, vec(bodies)),
+    ];
+    if (dataSegs.length > 0) wasm.push(...section(11, vec(dataSegs)));
+
+    const bytes = new Uint8Array(wasm);
+    const wat = emitWat(prog, strings);
+    return { bytes, wat, prog };
+  }
+
+  function emitWat(prog, strings) {
+    const lines = [
+      `(module ;; mod ${prog.mod}`,
+      `  (import "env" "print_i64" (func $print_i64 (param i64)))`,
+      `  (import "env" "print_str" (func $print_str (param i32 i32)))`,
+      `  (import "env" "println" (func $println))`,
+      `  (memory (export "memory") 1)`,
+    ];
+    for (const s of strings) {
+      const esc = String.fromCharCode(...s.bytes).replace(/"/g, '\\"').replace(/\n/g, '\\n');
+      lines.push(`  (data (i32.const ${s.ptr}) "${esc}")`);
+    }
+    for (const f of prog.functions) {
+      const ps = f.params.map(p => `(param $${p.name} i64)`).join(' ');
+      const exp = (f.isPub || f.name === 'main') ? `(export "${f.name}") ` : '';
+      lines.push(`  (func $${f.name} ${exp}${ps} (result i64) ;; ${f.body.length} stmt(s))`);
+    }
+    lines.push(')');
+    return lines.join('\n');
+  }
+
+  async function runWasm(src) {
+    const t0 = performance.now();
+    const { bytes, wat, prog } = compileToWasm(src);
+    const valid = WebAssembly.validate(bytes);
+    if (!valid) throw new Error('Generated WebAssembly bytecode failed WebAssembly.validate()');
+
+    let stdout = '';
+    let memRef = null;
+    const dec = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+    const imports = {
+      env: {
+        print_i64: (v) => { stdout += String(v); },
+        print_str: (ptr, len) => {
+          if (!memRef) return;
+          const view = new Uint8Array(memRef.buffer, ptr, len);
+          stdout += dec ? dec.decode(view) : Buffer.from(view).toString('utf8');
+        },
+        println: () => { stdout += '\n'; },
+      },
+    };
+    const { instance } = await WebAssembly.instantiate(bytes, imports);
+    memRef = instance.exports.memory;
+    const t1 = performance.now();
+
+    let returnValue = null;
+    if (typeof instance.exports.main === 'function') {
+      returnValue = Number(instance.exports.main());
+    }
+    const t2 = performance.now();
+
+    return {
+      bytes,
+      wat,
+      valid,
+      stdout,
+      returnValue,
+      compileMs: Number((t1 - t0).toFixed(3)),
+      execMs: Number((t2 - t1).toFixed(3)),
+      exports: instance.exports,
+      prog,
+    };
+  }
+
+  async function runBenchmarks(src) {
+    const compiled = await runWasm(src);
+    const benches = compiled.prog.functions.filter(f => f.name.startsWith('bench_'));
+    if (benches.length === 0) {
+      return { results: [], message: 'No pub fn bench_*() functions found.' };
+    }
+    const results = [];
+    for (const b of benches) {
+      const fn = compiled.exports[b.name];
+      const iters = 2000;
+      // Warmup
+      for (let i = 0; i < 50; i++) fn();
+      const start = performance.now();
+      for (let i = 0; i < iters; i++) fn();
+      const elapsedMs = Math.max(0.001, performance.now() - start);
+      const nsPerOp = (elapsedMs * 1e6) / iters;
+      const opsPerSec = Math.round((iters / elapsedMs) * 1000);
+      results.push({ name: b.name, iters, elapsedMs: Number(elapsedMs.toFixed(3)), nsPerOp: Number(nsPerOp.toFixed(1)), opsPerSec });
+    }
+    return { results, size: compiled.bytes.length };
+  }
+
+  function formatIsurus(src) {
+    const lines = src.replace(/\r\n/g, '\n').split('\n');
+    let indent = 0;
+    const out = [];
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) { out.push(''); continue; }
+      if (line.startsWith('}')) indent = Math.max(0, indent - 1);
+      out.push('    '.repeat(indent) + line);
+      if (line.endsWith('{') && !line.startsWith('//')) indent++;
+    }
+    return out.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
+  }
+
+  function extractDocs(src) {
+    const lines = src.replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    let pending = [];
+    for (const raw of lines) {
+      const t = raw.trim();
+      if (t.startsWith('///')) {
+        pending.push(t.slice(3).trim());
+        continue;
+      }
+      if (t.startsWith('mod ')) {
+        out.push(`# Module \`${t.slice(4).trim()}\``);
+        if (pending.length) out.push('', pending.join('\n'));
+        pending = [];
+      } else if (t.startsWith('pub fn ') || t.startsWith('fn ') || t.startsWith('pub struct ') || t.startsWith('struct ')) {
+        const sig = t.replace(/\{$/, '').trim();
+        out.push('', `## \`${sig}\``);
+        if (pending.length) out.push('', pending.join('\n'));
+        pending = [];
+      } else if (t.length > 0 && !t.startsWith('//')) {
+        pending = [];
+      }
+    }
+    return out.join('\n') + '\n';
+  }
+
+  root.IsurusWasmEngine = { EXAMPLES, compileToWasm, runWasm, runBenchmarks, formatIsurus, extractDocs };
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+</script>
+
+<script>
+(function () {
+  const E = globalThis.IsurusWasmEngine;
+  const editor = document.getElementById('editor');
+  const output = document.getElementById('output');
+  const select = document.getElementById('example-select');
+  const status = document.getElementById('status-bar');
+  let activeTab = 'run';
+  let lastBytes = null;
+
+  const labels = {
+    hello: 'Hello WASM',
+    fib: 'Recursive Fibonacci',
+    primes: 'Loops & Primes',
+    structs: 'Structs & Math',
+    docs: 'Doc Comments Demo',
+    bench: 'Microbenchmark Demo',
+  };
+  for (const [k, label] of Object.entries(labels)) {
+    const opt = document.createElement('option');
+    opt.value = k;
+    opt.textContent = label;
+    select.appendChild(opt);
+  }
+
+  if (location.hash.startsWith('#code=')) {
+    try { editor.value = decodeURIComponent(location.hash.slice(6)); } catch (_) { editor.value = E.EXAMPLES.hello; }
+  } else {
+    editor.value = E.EXAMPLES.hello;
+  }
+
+  select.addEventListener('change', () => {
+    editor.value = E.EXAMPLES[select.value] || E.EXAMPLES.hello;
+    executeActiveTab();
+  });
+
+  document.querySelectorAll('.tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      activeTab = btn.dataset.tab;
+      executeActiveTab();
+    });
+  });
+
+  async function executeActiveTab() {
+    const src = editor.value;
+    output.classList.remove('err-text');
+    try {
+      if (activeTab === 'fmt') {
+        output.textContent = E.formatIsurus(src);
+        status.textContent = 'Formatted with built-in formatter.';
+        return;
+      }
+      if (activeTab === 'doc') {
+        output.textContent = E.extractDocs(src);
+        status.textContent = 'Extracted module & item docs.';
+        return;
+      }
+      if (activeTab === 'bench') {
+        const b = await E.runBenchmarks(src);
+        if (b.results.length === 0) {
+          output.textContent = b.message;
         } else {
-          reportEl.textContent = ex.notes;
+          output.textContent = b.results
+            .map(r => `${r.name}: ${r.opsPerSec.toLocaleString()} ops/sec (${r.nsPerOp} ns/op, ${r.iters} iters in ${r.elapsedMs} ms)`)
+            .join('\n');
         }
+        status.textContent = 'Benchmarks executed in native WebAssembly.';
+        return;
       }
+      const res = await E.runWasm(src);
+      lastBytes = res.bytes;
+      document.getElementById('m-size').textContent = `${res.bytes.length} B`;
+      document.getElementById('m-compile').textContent = `${res.compileMs} ms`;
+      document.getElementById('m-exec').textContent = `${res.execMs} ms`;
+      document.getElementById('m-valid').textContent = res.valid ? 'true' : 'false';
+      output.textContent = activeTab === 'wat'
+        ? res.wat
+        : `${res.stdout || '(no stdout)'}\n[exit main() = ${res.returnValue}]`;
+      status.textContent = `Compiled & executed ${res.bytes.length} bytes of WebAssembly 1.0.`;
+    } catch (err) {
+      output.classList.add('err-text');
+      output.textContent = `Error: ${err.message}`;
+      status.textContent = 'Compilation or execution failed.';
+    }
+  }
 
-      function loadExample(key) {
-        var ex = EXAMPLES[key] || EXAMPLES.lambdas;
-        filenameEl.textContent = ex.filename;
-        sourceEl.value = ex.code;
-        syncEditor();
-        renderReport(false);
-      }
+  document.getElementById('btn-run').addEventListener('click', () => { activeTab = 'run'; executeActiveTab(); });
+  document.getElementById('btn-download').addEventListener('click', () => {
+    if (!lastBytes) return;
+    const blob = new Blob([lastBytes], { type: 'application/wasm' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'isurus_module.wasm';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  document.getElementById('btn-share').addEventListener('click', () => {
+    location.hash = 'code=' + encodeURIComponent(editor.value);
+    if (navigator.clipboard) navigator.clipboard.writeText(location.href).catch(() => {});
+    status.textContent = 'Shareable URL updated in address bar.';
+  });
 
-      sampleSel.addEventListener("change", function () {
-        loadExample(sampleSel.value);
-      });
-      sourceEl.addEventListener("input", function () {
-        syncEditor();
-        renderReport(false);
-      });
-      sourceEl.addEventListener("keydown", function (e) {
-        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-          e.preventDefault();
-          activeTab = "output";
-          updateTabs();
-          renderReport(true);
-        }
-      });
-
-      document.getElementById("reset").addEventListener("click", function () {
-        loadExample(sampleSel.value);
-      });
-      document.getElementById("run").addEventListener("click", function () {
-        activeTab = "output";
-        updateTabs();
-        renderReport(true);
-      });
-      document.getElementById("copy").addEventListener("click", function () {
-        var btn = document.getElementById("copy");
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(sourceEl.value).then(function () {
-            btn.textContent = "Copied";
-            setTimeout(function () { btn.textContent = "Copy"; }, 1200);
-          });
-        }
-      });
-      document.getElementById("save").addEventListener("click", function () {
-        var ex = currentExample();
-        var blob = new Blob([sourceEl.value], { type: "text/plain;charset=utf-8" });
-        var url = URL.createObjectURL(blob);
-        var a = document.createElement("a");
-        a.href = url;
-        a.download = ex.filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-      });
-
-      function updateTabs() {
-        tabButtons.forEach(function (btn) {
-          var isActive = btn.getAttribute("data-tab") === activeTab;
-          btn.className = isActive ? "tab active" : "tab";
-          btn.setAttribute("aria-selected", isActive ? "true" : "false");
-        });
-      }
-
-      tabButtons.forEach(function (btn) {
-        btn.addEventListener("click", function () {
-          activeTab = btn.getAttribute("data-tab");
-          updateTabs();
-          renderReport(false);
-        });
-      });
-
-      loadExample("lambdas");
-    }());
-  </script>
+  executeActiveTab();
+})();
+</script>
 </body>
 </html>
