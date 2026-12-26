@@ -1,0 +1,6 @@
+[package]
+name = "isurus_net_server"
+version = "0.1.0"
+entry = "src/lib.isr"
+edition = "2026"
+description = "Production C10K server configuration, lifecycle probe state machine, route matching, and drain budget utilities."

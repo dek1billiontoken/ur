@@ -613,6 +613,42 @@ const ISURUS_BUILTINS: &[(&str, &str)] = &[
         "http_server_bind",
         "fn http_server_bind(addr: str) -> i64 uses [Net.Listen] — Binds a TCP listening socket for the built-in HTTP server and returns the server handle.",
     ),
+    (
+        "reactor_server_new",
+        "fn reactor_server_new(workers: i64, idle_timeout_ms: i64) -> i64 uses [Net] — Allocates a multi-core non-blocking C10K reactor HTTP server handle.",
+    ),
+    (
+        "reactor_server_route",
+        "fn reactor_server_route(srv: i64, path: str, status: i64, content_type: str, body: str) -> bool uses [Net] — Registers a static route handler on a C10K reactor server.",
+    ),
+    (
+        "reactor_server_start",
+        "fn reactor_server_start(srv: i64, host: str, port: i64) -> i64 uses [Net] — Binds and starts non-blocking epoll/kqueue worker threads; returns the bound port or -1.",
+    ),
+    (
+        "reactor_server_active_conns",
+        "fn reactor_server_active_conns(srv: i64) -> i64 uses [Net] — Returns the current count of active connections on the reactor server.",
+    ),
+    (
+        "reactor_server_total_reqs",
+        "fn reactor_server_total_reqs(srv: i64) -> i64 uses [Net] — Returns the total number of HTTP requests served by the reactor server.",
+    ),
+    (
+        "reactor_server_is_draining",
+        "fn reactor_server_is_draining(srv: i64) -> bool uses [Net] — Returns true once graceful drain has been initiated on the reactor server.",
+    ),
+    (
+        "reactor_server_drain",
+        "fn reactor_server_drain(srv: i64, timeout_ms: i64) -> i64 uses [Net] — Initiates zero-drop graceful drain, stops accepting new connections, and returns drained request count.",
+    ),
+    (
+        "reactor_server_close",
+        "fn reactor_server_close(srv: i64) -> () uses [Net] — Joins all reactor worker threads and frees server resources cleanly.",
+    ),
+    (
+        "reactor_backend_name",
+        "fn reactor_backend_name() -> str — Returns the active OS I/O multiplexer backend (`epoll`, `kqueue`, `wsapoll`, or `poll`).",
+    ),
 ];
 
 const ISURUS_KEYWORD_DOCS: &[(&str, &str)] = &[
