@@ -5,6 +5,16 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-26
+
+### Wave 16–17 Production Parity Highlights (PRs #192–#200)
+- **First-Class `extern "C"` C FFI Interop (PR #197)**: `extern "C"` blocks, `pub extern "C" fn`, nominal `opaque type`, `#[repr(C)]`, `#[link(...)]`, variadics, typed pointers (`Ptr[T]`, `MutPtr[T]`, `c_str`), `uses [FFI("<lib>")]` capability enforcement, `isurus bindgen` v2, and pure-Isurus packages (`isurus_ffi`, `isurus_zlib`, `isurus_sqlite3`, `isurus_libsodium`) benchmarking `0.92x–0.97x` native C99.
+- **Async I/O C10K+ Reactor, Live HTTP/2 & TLS 1.3 (PR #194, #195, #196)**: Non-blocking `epoll`/`kqueue`/`WSAPoll` reactor (`56 B`/conn, O(1) hashed timer wheel, `219,555.8 req/s` under 10K idle sockets), Live HTTP/2 server, Live OpenSSL 3 TLS 1.3 termination (`81,603.3 req/s`, ALPN/SNI/mTLS/hot cert reload), Realtime WS/SSE hub, zero-drop graceful shutdown, and zero-leak live soak + fault-injection verification (`tests/soak_fault_injection_test.py`).
+- **Developer Experience, DAP & Pure-Rust WASM/WASI (PR #193)**: `isurus fmt`, `isurus doc` (offline HTML/MD/JSON), `isurus bench` (Welch's t-test & baseline regression), Pure-Rust DAP 1.65 debugger (`isurus dap` + VS Code F5 + GDB/LLDB Pretty Printers v2), Pure-Rust WebAssembly 1.0 backend (`--target wasm32-wasi|wasm32-browser`), and offline in-browser WASM Playground.
+- **Ecosystem, Multi-Package Workspaces & Cross-Compilation (PR #192, #198)**: `isurus targets` (9 aliases) + Managed Zig `0.13.0` auto-bootstrapper, `isurus build --workspace` (completing `check`/`test`/`build --workspace`), 6 ML-DSA-65 signed core packages (`isurus_sql_migrate`, `isurus_sql_query`, `isurus_oauth2_oidc`, `isurus_otel_otlp`, `isurus_protobuf`, `isurus_grpc`), and 5-workload cross-language parity (`str_len` `0.69x` Rust / `0.12x` C99, `str_concat` `0.95x` Rust, `collatz` `1.02x` C99).
+- **Crypto Audit Hardening (PR #198)**: Upgraded default password KDF `ISURUS_ARGON2_DEFAULT_ALG` to RFC 9106 / OWASP `ISURUS_ARGON2_ID` (54/54 KAT assertions under strict C99 & ASan+UBSan) and added `docs/CRYPTO_AUDIT_PACKAGE.md`.
+- **Cross-OS CI Maintenance (PR #199, #200)**: Migrated retired `macos-14` runners to `macos-15` and fixed `dsymutil` object retention for macOS ARM64 DWARF verification.
+
 ### Added
 - Channel timeout and cancellation-aware operations (`chan_send_timeout`, `chan_recv_timeout`, `chan_send_cancel`, `chan_recv_cancel`) with type-checked `i64` timeout/cancel handles across Linux, macOS, and Windows (`tests/async_channels.rs`).
 - Loop invariants now support multiple clauses per loop (`invariant A invariant B` or comma-separated), and `isurus prove` emits inductive SMT-LIB2 obligations (`base_case`, `inductive_step`, `exit_condition`) for `for` range loops (`a..b` / `a..=b`) in addition to `while` loops (`tests/prove_for_range.rs`).

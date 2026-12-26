@@ -86,7 +86,7 @@ jobs:
 
   # Single macOS runner builds BOTH arm64 (native) and x86_64 (cross), cutting macOS billing in half.
   build-release-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
