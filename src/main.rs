@@ -42,6 +42,7 @@ mod resolver;
 mod sbom_spdx;
 mod semver;
 mod sha256;
+mod term;
 #[allow(dead_code)]
 mod simd;
 mod tester;
@@ -275,7 +276,7 @@ fn compile_to_bin_with_links(
         Ok(m) => m,
         Err(diags) => {
             for d in &diags {
-                eprintln!("{}", d.format_human());
+                term::eprint_diag(&d);
             }
             return 1;
         }
@@ -358,7 +359,7 @@ fn compile_to_bin_with_links(
     for lk in raw_links {
         if let Some(ref lib) = lk.lib {
             if let Err(d) = native_spec::validate_native_link_lib(src_path, lk.span.line, lib) {
-                eprintln!("{}", d.format_human());
+                term::eprint_diag(&d);
                 let _ = fs::remove_file(&tmp_c);
                 return 1;
             }
@@ -366,7 +367,7 @@ fn compile_to_bin_with_links(
         }
         if let Some(ref fw) = lk.framework {
             if let Err(d) = native_spec::validate_native_link_lib(src_path, lk.span.line, fw) {
-                eprintln!("{}", d.format_human());
+                term::eprint_diag(&d);
                 let _ = fs::remove_file(&tmp_c);
                 return 1;
             }
@@ -375,7 +376,7 @@ fn compile_to_bin_with_links(
     }
     for lib in &cli_links.libs {
         if let Err(d) = native_spec::validate_native_link_lib(src_path, 0, lib) {
-            eprintln!("{}", d.format_human());
+            term::eprint_diag(&d);
             let _ = fs::remove_file(&tmp_c);
             return 1;
         }
@@ -974,7 +975,7 @@ fn print_diags(diags: &[diag::Diagnostic], ai_mode: bool) {
         println!("{}", diag::format_json_report(diags));
     } else {
         for d in diags {
-            eprintln!("{}", d.format_human());
+            term::eprint_diag(&d);
         }
     }
 }
@@ -1475,7 +1476,7 @@ fn cmd_publish(args: &[String]) -> i32 {
     let manifest = match manifest::Manifest::load(&manifest_path) {
         Ok(m) => m,
         Err(d) => {
-            eprintln!("{}", d.format_human());
+            term::eprint_diag(&d);
             return 1;
         }
     };
@@ -2362,7 +2363,7 @@ fn cmd_attest(args: &[String]) -> i32 {
         Ok(v) => v,
         Err(diags) => {
             for d in &diags {
-                eprintln!("{}", d.format_human());
+                term::eprint_diag(&d);
             }
             return 1;
         }
@@ -2712,7 +2713,7 @@ fn cmd_add(args: &[String]) -> i32 {
         return 0;
     }
     if let Err(d) = manifest::write_manifest_atomic(&mp, &updated) {
-        eprintln!("{}", d.format_human());
+        term::eprint_diag(&d);
         return 1;
     }
     println!(
@@ -2734,7 +2735,7 @@ fn cmd_add(args: &[String]) -> i32 {
             Err(diags) => {
                 if matches!(spec, manifest::DependencySpec::Path { .. }) {
                     for d in &diags {
-                        eprintln!("{}", d.format_human());
+                        term::eprint_diag(&d);
                     }
                     return 1;
                 }
@@ -2806,7 +2807,7 @@ fn cmd_remove(args: &[String]) -> i32 {
         return 0;
     }
     if let Err(d) = manifest::write_manifest_atomic(&mp, &updated) {
-        eprintln!("{}", d.format_human());
+        term::eprint_diag(&d);
         return 1;
     }
     println!("removed dependency '{}' from {}", dep_name, mp.display());
@@ -2824,7 +2825,7 @@ fn cmd_remove(args: &[String]) -> i32 {
                 }
                 Err(diags) => {
                     for d in &diags {
-                        eprintln!("{}", d.format_human());
+                        term::eprint_diag(&d);
                     }
                     return 1;
                 }
@@ -3163,7 +3164,7 @@ fn cmd_sbom(args: &[String]) -> i32 {
             Ok(deps) => deps,
             Err(diags) => {
                 for d in &diags {
-                    eprintln!("{}", d.format_human());
+                    term::eprint_diag(&d);
                 }
                 return 1;
             }
@@ -3291,7 +3292,7 @@ fn main() {
                 Ok((_, m)) => print!("{}", audit::render_context_pack(&m, target)),
                 Err(diags) => {
                     for d in &diags {
-                        eprintln!("{}", d.format_human());
+                        term::eprint_diag(&d);
                     }
                     exit(1);
                 }
@@ -3354,7 +3355,7 @@ fn main() {
                     let m = match manifest::Manifest::load(&mp) {
                         Ok(m) => m,
                         Err(d) => {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                             exit(1);
                         }
                     };
@@ -3362,7 +3363,7 @@ fn main() {
                         Ok(ctx) => Some(ctx),
                         Err(diags) => {
                             for d in &diags {
-                                eprintln!("{}", d.format_human());
+                                term::eprint_diag(&d);
                             }
                             exit(1);
                         }
@@ -3374,7 +3375,7 @@ fn main() {
                 Ok(v) => v,
                 Err(diags) => {
                     for d in &diags {
-                        eprintln!("{}", d.format_human());
+                        term::eprint_diag(&d);
                     }
                     exit(1);
                 }
@@ -3438,7 +3439,7 @@ fn main() {
                     if parsed.ai_mode {
                         println!("{}", diag::format_json_report(&[d]));
                     } else {
-                        eprintln!("{}", d.format_human());
+                        term::eprint_diag(&d);
                     }
                     exit(1);
                 }
@@ -3463,7 +3464,7 @@ fn main() {
                         println!("{}", diag::format_json_report(&diags));
                     } else {
                         for d in &diags {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                         }
                     }
                     exit(1);
@@ -3713,7 +3714,7 @@ fn main() {
                     }
                     Err(diags) => {
                         for d in &diags {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                         }
                         had_error = true;
                     }
@@ -3838,7 +3839,7 @@ fn main() {
                         Ok((src, module)) => loaded.push((src, module)),
                         Err(diags) => {
                             for d in &diags {
-                                eprintln!("{}", d.format_human());
+                                term::eprint_diag(&d);
                             }
                             exit(1);
                         }
@@ -4035,7 +4036,7 @@ fn main() {
                     },
                     Err(diags) => {
                         for d in &diags {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                         }
                         exit(1);
                     }
@@ -4222,7 +4223,7 @@ fn main() {
                     }
                     Err(diags) => {
                         for d in &diags {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                         }
                         had_error = true;
                     }
@@ -4364,7 +4365,7 @@ fn main() {
                             if parsed.ai_mode {
                                 all_diags.push(d);
                             } else {
-                                eprintln!("{}", d.format_human());
+                                term::eprint_diag(&d);
                             }
                             continue;
                         }
@@ -4377,7 +4378,7 @@ fn main() {
                                 all_diags.extend(diags);
                             } else {
                                 for d in &diags {
-                                    eprintln!("{}", d.format_human());
+                                    term::eprint_diag(&d);
                                 }
                             }
                             continue;
@@ -4399,7 +4400,7 @@ fn main() {
                             } else {
                                 eprintln!("fail: {} ({})", member_rel, entry);
                                 for d in &diags {
-                                    eprintln!("{}", d.format_human());
+                                    term::eprint_diag(&d);
                                 }
                             }
                         }
@@ -4427,7 +4428,7 @@ fn main() {
                         println!("{}", diag::format_json_report(&diags));
                     } else {
                         for d in &diags {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                         }
                     }
                     exit(1);
@@ -4528,7 +4529,7 @@ fn main() {
                         println!("{}", diag::format_json_report(&diags));
                     } else {
                         for d in &diags {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                         }
                     }
                     exit(1);
@@ -4561,7 +4562,7 @@ fn main() {
                     Ok(v) => v,
                     Err(diags) => {
                         for d in &diags {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                         }
                         exit(1);
                     }
@@ -4570,7 +4571,7 @@ fn main() {
                     Ok(v) => v,
                     Err(diags) => {
                         for d in &diags {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                         }
                         exit(1);
                     }
@@ -4591,7 +4592,7 @@ fn main() {
                     Ok(v) => v,
                     Err(diags) => {
                         for d in &diags {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                         }
                         exit(1);
                     }
@@ -4665,15 +4666,15 @@ fn main() {
                         Ok((m, _)) => {
                             print!("{}", audit::render_audit(&m));
                             for w in &yank_warns {
-                                eprintln!("{}", w.format_human());
+                                term::eprint_diag(w);
                             }
                         }
                         Err(diags) => {
                             for d in &diags {
-                                eprintln!("{}", d.format_human());
+                                term::eprint_diag(&d);
                             }
                             for w in &yank_warns {
-                                eprintln!("{}", w.format_human());
+                                term::eprint_diag(w);
                             }
                             exit(1);
                         }
@@ -4773,7 +4774,7 @@ fn main() {
                                 all_diags.push(d);
                             } else {
                                 eprintln!("fail: {}", member_rel);
-                                eprintln!("{}", d.format_human());
+                                term::eprint_diag(&d);
                             }
                             continue;
                         }
@@ -4788,7 +4789,7 @@ fn main() {
                             } else {
                                 eprintln!("fail: {}", member_rel);
                                 for d in &diags {
-                                    eprintln!("{}", d.format_human());
+                                    term::eprint_diag(&d);
                                 }
                             }
                             continue;
@@ -4878,7 +4879,7 @@ fn main() {
                                 eprint!("{}", member_report.format_human());
                             }
                             for d in &member_diags {
-                                eprintln!("{}", d.format_human());
+                                term::eprint_diag(&d);
                             }
                             if let Some(err) = runner_err {
                                 eprintln!("{}", err);
@@ -4982,7 +4983,7 @@ fn main() {
                             println!("{}", diag::format_json_report(&diags));
                         } else {
                             for d in &diags {
-                                eprintln!("{}", d.format_human());
+                                term::eprint_diag(&d);
                             }
                         }
                         exit(1);
@@ -4993,6 +4994,7 @@ fn main() {
                 println!("{}", agg.to_json());
             } else {
                 print!("{}", agg.format_human());
+                term::print_test_bar(agg.passed, agg.cases.len());
             }
             if !agg.ok {
                 exit(1);
@@ -5007,7 +5009,7 @@ fn main() {
                         println!("{}", diag::format_json_report(&diags));
                     } else {
                         for d in &diags {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                         }
                     }
                     exit(1);
@@ -5054,7 +5056,7 @@ fn main() {
                         println!("{}", diag::format_json_report(&diags));
                     } else {
                         for d in &diags {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                         }
                     }
                     exit(1);
@@ -5125,7 +5127,7 @@ fn main() {
                 Ok((m, ti)) => print!("{}", codegen_c::emit_c_with_options(&m, &ti, hardened, debug)),
                 Err(diags) => {
                     for d in &diags {
-                        eprintln!("{}", d.format_human());
+                        term::eprint_diag(&d);
                     }
                     exit(1);
                 }
@@ -5202,7 +5204,7 @@ fn main() {
                     Ok(res) => res,
                     Err(diags) => {
                         for d in &diags {
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                         }
                         exit(1);
                     }
@@ -5336,7 +5338,7 @@ fn main() {
                         Ok(m) => m,
                         Err(d) => {
                             failed += 1;
-                            eprintln!("{}", d.format_human());
+                            term::eprint_diag(&d);
                             continue;
                         }
                     };
@@ -5386,7 +5388,7 @@ fn main() {
                 Ok(v) => v,
                 Err(diags) => {
                     for d in &diags {
-                        eprintln!("{}", d.format_human());
+                        term::eprint_diag(&d);
                     }
                     exit(1);
                 }
@@ -6270,7 +6272,7 @@ fn cmd_repl(args: &[String]) -> i32 {
                 }
                 Err(diags) => {
                     for d in &diags {
-                        eprintln!("{}", d.format_human());
+                        term::eprint_diag(&d);
                     }
                 }
             }
@@ -6283,7 +6285,7 @@ fn cmd_repl(args: &[String]) -> i32 {
                 Ok(_) => session.top_items.push(trimmed.to_string()),
                 Err(diags) => {
                     for d in &diags {
-                        eprintln!("{}", d.format_human());
+                        term::eprint_diag(&d);
                     }
                 }
             }
@@ -6333,7 +6335,7 @@ fn cmd_repl(args: &[String]) -> i32 {
                             }
                             Err(diags) => {
                                 for d in &diags {
-                                    eprintln!("{}", d.format_human());
+                                    term::eprint_diag(&d);
                                 }
                             }
                         }
@@ -6354,7 +6356,7 @@ fn cmd_repl(args: &[String]) -> i32 {
             }
             Err(diags) => {
                 for d in &diags {
-                    eprintln!("{}", d.format_human());
+                    term::eprint_diag(&d);
                 }
             }
         }

@@ -4,7 +4,7 @@
 name = "diff"
 path = "../../packages/diff/lib.isr"
 version = "0.1.0"
-checksum = "sha256:74e3335fc4b4fe13f0f62bb4e863f4ccaf154b892c3e04726aa017114ed65e87"
+checksum = "sha256:7b8eb0f12aba2d680e1ce618a1b4a54c42f0835b6be2b03c4a1b12e234caf8f1"
 hash = "fnv1a64:9072bbc688e9beea"
 capabilities = []
 
@@ -12,7 +12,7 @@ capabilities = []
 name = "jsonrpc"
 path = "../../packages/jsonrpc/lib.isr"
 version = "0.1.0"
-checksum = "sha256:39fe2dc3241b05ba0d15d17af2214d7944ec5f1f7c5fc3f997162e5452ed15de"
+checksum = "sha256:4fd076d12df02fef7f69bbbff48869165763af0a43bb2df27b96542189409875"
 hash = "fnv1a64:cda559523bbc4ba0"
 capabilities = []
 
@@ -20,7 +20,7 @@ capabilities = []
 name = "md"
 path = "../../packages/md/lib.isr"
 version = "0.1.0"
-checksum = "sha256:bbaee4016b0e5b9517d35a2ecc0550574c2a1e76c69465c940b5fe31ed55702e"
+checksum = "sha256:af296bdf56b1959444584f2e84a248c55814c910cb78f41ee34b1fb410b41076"
 hash = "fnv1a64:b463d927260d189c"
 capabilities = []
 
@@ -28,6 +28,6 @@ capabilities = []
 name = "yaml"
 path = "../../packages/yaml/lib.isr"
 version = "0.1.0"
-checksum = "sha256:fbecaec7dff6c21889384fb66ab3b015d8101c32ea9116bee015c5c1814a7c83"
+checksum = "sha256:83e5e5954f06b7457e7bfd92ed122e032fcd15ddc68ccd35999401afc9fbfa80"
 hash = "fnv1a64:748bbf860bf52810"
 capabilities = []

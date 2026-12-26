@@ -209,17 +209,17 @@ impl ResolvedTarget {
 
 fn validate_triple_chars(s: &str) -> Result<(), String> {
     if s.is_empty() {
-        return Err("target cannot be empty".to_string());
+        return Err("invalid --target value: target cannot be empty".to_string());
     }
     if s.starts_with('-') {
-        return Err(format!("invalid target '{}': cannot start with '-'", s));
+        return Err(format!("invalid --target value '{}': cannot start with '-'", s));
     }
     if !s
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
     {
         return Err(format!(
-            "invalid target '{}': allowed characters are ASCII letters, digits, '-', '_', and '.'",
+            "invalid --target value '{}': allowed characters are ASCII letters, digits, '-', '_', and '.'",
             s
         ));
     }
@@ -297,10 +297,10 @@ fn infer_zig_target_fallback(triple: &str) -> String {
 pub fn resolve_target_alias(input: &str) -> Result<ResolvedTarget, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err("target cannot be empty".to_string());
+        return Err("invalid --target value: target cannot be empty".to_string());
     }
     if trimmed.starts_with('-') {
-        return Err(format!("invalid target '{}': cannot start with '-'", trimmed));
+        return Err(format!("invalid --target value '{}': cannot start with '-'", trimmed));
     }
 
     let lower = trimmed.to_ascii_lowercase();

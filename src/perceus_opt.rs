@@ -570,6 +570,11 @@ impl<'a> EscapeCtx<'a> {
                 // Storing a value into a struct field escapes the value.
                 self.mark_expr_escaped(value);
             }
+            Stmt::IndexAssign { target, value, .. } => {
+                // Writing an element mutates the container, so its parameter must be Owned.
+                self.mark_expr_escaped(target);
+                self.mark_expr_escaped(value);
+            }
             Stmt::If {
                 cond,
                 then_body,
@@ -889,6 +894,10 @@ fn collect_free_vars_in_stmts(
                 }
                 collect_free_vars_in_expr(value, bound, free);
             }
+            Stmt::IndexAssign { target, value, .. } => {
+                collect_free_vars_in_expr(target, bound, free);
+                collect_free_vars_in_expr(value, bound, free);
+            }
             Stmt::If {
                 cond,
                 then_body,
@@ -1124,6 +1133,10 @@ fn collect_loop_hints_in_stmts(
                 collect_loop_hints_in_stmts(fn_name, body, borrowed_params, in_loop, seen, hints);
             }
             Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } => {
+                collect_loop_hints_in_expr(fn_name, value, borrowed_params, in_loop, seen, hints);
+            }
+            Stmt::IndexAssign { target, value, .. } => {
+                collect_loop_hints_in_expr(fn_name, target, borrowed_params, in_loop, seen, hints);
                 collect_loop_hints_in_expr(fn_name, value, borrowed_params, in_loop, seen, hints);
             }
             Stmt::Expr { expr, .. } => {
@@ -1528,6 +1541,10 @@ fn collect_used_vars_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
         }
         Stmt::FieldAssign { object, value, .. } => {
             out.insert(object.clone());
+            collect_used_vars_in_expr(value, out);
+        }
+        Stmt::IndexAssign { target, value, .. } => {
+            collect_used_vars_in_expr(target, out);
             collect_used_vars_in_expr(value, out);
         }
         Stmt::If {

@@ -220,6 +220,10 @@ fn subst_stmt(stmt: &mut Stmt, subst: &HashMap<String, Type>) {
             subst_expr(value, subst);
         }
         Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } => subst_expr(value, subst),
+        Stmt::IndexAssign { target, value, .. } => {
+            subst_expr(target, subst);
+            subst_expr(value, subst);
+        }
         Stmt::Expr { expr, .. } => subst_expr(expr, subst),
         Stmt::If {
             cond,
@@ -919,6 +923,11 @@ impl MonoCtx {
                 self.rewrite_expr(value, env, exp.as_ref());
             }
             Stmt::FieldAssign { value, .. } => self.rewrite_expr(value, env, None),
+            Stmt::IndexAssign { target, value, .. } => {
+                self.rewrite_expr(target, env, None);
+                let expected = self.infer_quick_type(target, env);
+                self.rewrite_expr(value, env, expected.as_ref());
+            }
             Stmt::Expr { expr, .. } => self.rewrite_expr(expr, env, None),
             Stmt::If {
                 cond,

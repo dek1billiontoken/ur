@@ -202,6 +202,7 @@ fn stmt_fallback_reason(stmt: &Stmt) -> Option<String> {
             expr_fallback_reason(value)
         }
         Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } => expr_fallback_reason(value),
+        Stmt::IndexAssign { .. } => Some("vec element assignment".to_string()),
         Stmt::If {
             cond,
             then_body,
@@ -259,6 +260,9 @@ fn expr_fallback_reason(expr: &Expr) -> Option<String> {
         ExprKind::Call { args, .. } => args.iter().find_map(expr_fallback_reason),
         ExprKind::StructLit { fields, .. } => fields.iter().find_map(|(_, v)| expr_fallback_reason(v)),
         ExprKind::EnumLit { payload, .. } => payload.as_deref().and_then(expr_fallback_reason),
+        ExprKind::MethodCall { method, .. } if matches!(method.as_str(), "swap" | "sort") => {
+            Some(format!("method '{}'", method))
+        }
         ExprKind::MethodCall { receiver, args, .. } => {
             expr_fallback_reason(receiver).or_else(|| args.iter().find_map(expr_fallback_reason))
         }
@@ -541,6 +545,7 @@ fn emit_stmt(stmt: &Stmt, type_info: &TypeInfo) -> Result<String, YdirError> {
             json_escape(name),
             emit_expr(value)?
         )),
+        Stmt::IndexAssign { .. } => Err(YdirError::Unsupported("vec element assignment".to_string())),
         Stmt::FieldAssign {
             object,
             fields,

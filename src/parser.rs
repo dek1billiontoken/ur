@@ -1591,6 +1591,15 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let expr = self.parse_expr()?;
+                if self.peek().kind == TokenKind::Eq && is_index_place(&expr) {
+                    self.advance();
+                    let value = self.parse_expr()?;
+                    return Some(Stmt::IndexAssign {
+                        target: expr,
+                        value,
+                        span: sp,
+                    });
+                }
                 Some(Stmt::Expr { expr, span: sp })
             }
         }
@@ -2600,6 +2609,15 @@ fn postfix_base_to_string(expr: &Expr) -> String {
         | ExprKind::MatchExpr { .. }
         | ExprKind::Closure { .. } => parenthesized(expr),
         _ => expr_to_string(expr),
+    }
+}
+
+/// Whether `expr` names a place reached through at least one index, such as `v[i]` or `v[i].name`.
+fn is_index_place(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Index { .. } => true,
+        ExprKind::FieldAccess { object, .. } => is_index_place(object),
+        _ => false,
     }
 }
 

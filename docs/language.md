@@ -64,7 +64,7 @@ The loader resolves `<mod>.isr` in topological order, exposes only `pub` declara
 
 ## Perceus RC collections
 
-- `vec[T]`: `vec[T]()`, `[1, 2, 3]`, `push`, `pop`, `get`, `len`, bounds-checked `v[i]`, `for x in v`
+- `vec[T]`: `vec[T]()`, `[1, 2, 3]`, `push`, `pop`, `get`, `len`, `swap(i, j)`, `sort()`, bounds-checked `v[i]` and `v[i] = x`, `for x in v`
 - `map[K, V]`: `map[K, V]()` with `i64`, `bool`, or `str` keys, plus `set`, `get`, `has`, `remove`, `len`
 - Memory behavior in `runtime/isurus_rt.h`: in-place mutation when `rc == 1`, copy-on-write when `rc > 1`, telemetry via `rc_live()` and `rc_reuses()`.
 

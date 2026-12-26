@@ -836,6 +836,9 @@ impl WasmCompiler {
                 self.coerce(b, val_ty, info.ty);
                 b.local_set(info.index);
             }
+            Stmt::IndexAssign { .. } => {
+                return Err("wasm codegen: assigning to a vec element is not supported".to_string());
+            }
             Stmt::FieldAssign {
                 object,
                 fields,

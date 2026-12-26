@@ -4,6 +4,6 @@
 name = "kv_wal"
 path = "../kv_wal/lib.isr"
 version = "0.1.0"
-checksum = "sha256:43a5d50ea4781b2116f09a3a6ffd2ecbfbb2b3aba57c6372dbb0ecbba2ac2cec"
+checksum = "sha256:9a81e88bf3bd222a45c819e3b9bad4a1b924b76fcf720f1971defd5ee2d23bb6"
 hash = "fnv1a64:3cca17278d46edf9"
 capabilities = ["FS.Read", "FS.Write"]

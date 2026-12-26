@@ -567,6 +567,8 @@ impl<'a> CGen<'a> {
             Stmt::Let { value, .. }
             | Stmt::Assign { value, .. }
             | Stmt::FieldAssign { value, .. } => self.expr_is_pure_leaf(value),
+            // The bounds check reports a stack trace, so the frame must stay.
+            Stmt::IndexAssign { .. } => false,
             Stmt::If {
                 cond,
                 then_body,
@@ -857,6 +859,10 @@ impl<'a> CGen<'a> {
             | Stmt::FieldAssign { value, .. } => {
                 self.collect_str_len_idents_expr(value, out);
             }
+            Stmt::IndexAssign { target, value, .. } => {
+                self.collect_str_len_idents_expr(target, out);
+                self.collect_str_len_idents_expr(value, out);
+            }
             Stmt::If {
                 cond,
                 then_body,
@@ -950,6 +956,7 @@ impl<'a> CGen<'a> {
                     Self::collect_mutated_or_shadowed_idents(body, out);
                 }
                 Stmt::FieldAssign { .. }
+                | Stmt::IndexAssign { .. }
                 | Stmt::Return { .. }
                 | Stmt::Expr { .. }
                 | Stmt::Break { .. }
@@ -1124,6 +1131,7 @@ impl<'a> CGen<'a> {
             Stmt::Let { span, .. }
             | Stmt::Assign { span, .. }
             | Stmt::FieldAssign { span, .. }
+            | Stmt::IndexAssign { span, .. }
             | Stmt::If { span, .. }
             | Stmt::While { span, .. }
             | Stmt::For { span, .. }
@@ -3022,6 +3030,15 @@ impl<'a> CGen<'a> {
                     "ISURUS_DEFINE_VEC({}, {}, {}, {}, {})\n",
                     name, inner_c, opt_c, e_inc, e_dec
                 ));
+                if inner.is_sortable() {
+                    let less = match inner.as_ref() {
+                        Type::Str => "ISURUS_LESS_STR",
+                        Type::F32 | Type::F64 => "ISURUS_LESS_FLOAT",
+                        _ => "ISURUS_LESS_INT",
+                    };
+                    self.out
+                        .push_str(&format!("ISURUS_DEFINE_VEC_SORT({name}, {inner_c}, {less})\n"));
+                }
                 if name == "isurus_vec_str" {
                     self.pending_stdlib_wrappers.push(("isurus_stdlib_json_array_build", "static inline isurus_str isurus_stdlib_json_array_build(isurus_vec_str items) { return isurus_raw_json_array_build((const char* const*)(items ? items->data : NULL), items ? items->len : 0); }\n"));
                     self.pending_stdlib_wrappers.push(("isurus_stdlib_csv_encode_row", "static inline isurus_opt_str isurus_stdlib_csv_encode_row(isurus_vec_str items) { isurus_str v = isurus_raw_csv_encode_row((const char* const*)(items ? items->data : NULL), items ? items->len : 0); return v ? isurus_opt_str_some(v) : isurus_opt_str_none(); }\n"));
@@ -4402,6 +4419,71 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
         }
     }
 
+    /// Evaluates every index in a place expression, outermost container first.
+    fn emit_place_indices(
+        &mut self,
+        place: &Expr,
+        f: &FnDecl,
+        indent: usize,
+        prelude: &mut String,
+        indices: &mut Vec<String>,
+    ) {
+        match &place.kind {
+            ExprKind::FieldAccess { object, .. } => {
+                self.emit_place_indices(object, f, indent, prelude, indices);
+            }
+            ExprKind::Index { object, index } => {
+                self.emit_place_indices(object, f, indent, prelude, indices);
+                let idx_c = self.emit_expr(index, f, indent, prelude);
+                let tmp = self.fresh_tmp("slot_idx");
+                let pad = "    ".repeat(indent);
+                prelude.push_str(&format!("{pad}int64_t {tmp} = {idx_c};\n"));
+                indices.push(tmp);
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns a C lvalue for a place expression. Each vector on the path is made unique
+    /// first, so a write never reaches another value that shares the same buffer.
+    fn emit_place(
+        &mut self,
+        place: &Expr,
+        indices: &mut std::vec::IntoIter<String>,
+        indent: usize,
+        prelude: &mut String,
+    ) -> String {
+        match &place.kind {
+            ExprKind::Ident(name) => name.clone(),
+            ExprKind::FieldAccess { object, field } => {
+                let obj = self.emit_place(object, indices, indent, prelude);
+                format!("({obj}).{field}")
+            }
+            ExprKind::Index { object, .. } => {
+                let vec_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&object.span)
+                    .cloned()
+                    .unwrap_or_else(|| Type::Vec(Box::new(Type::I64)));
+                let elem_c = match &vec_ty {
+                    Type::Vec(elem) => self.c_type(elem),
+                    _ => unreachable!("checker only allows vec elements as places"),
+                };
+                let base = self.emit_place(object, indices, indent, prelude);
+                let idx = indices.next().expect("one index per Index node");
+                let tmp = self.fresh_tmp("slot");
+                let pad = "    ".repeat(indent);
+                prelude.push_str(&format!(
+                    "{pad}{elem_c}* {tmp} = {}_slot(&({base}), {idx});\n",
+                    self.c_type(&vec_ty)
+                ));
+                format!("(*{tmp})")
+            }
+            _ => unreachable!("checker rejects temporaries as places"),
+        }
+    }
+
     fn emit_scrutinee_drop(
         &self,
         ty: &Type,
@@ -4871,6 +4953,56 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 }
                 self.end_temp_drops(indent);
             }
+            Stmt::IndexAssign { target, value, .. } => {
+                let mut prelude = String::new();
+                self.begin_temp_drops();
+                // Indices and the value are evaluated before any element pointer is taken,
+                // because evaluating them may reallocate the vector.
+                let mut indices = Vec::new();
+                self.emit_place_indices(target, f, indent, &mut prelude, &mut indices);
+                let val_c = self.emit_expr(value, f, indent, &mut prelude);
+                let place_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&target.span)
+                    .cloned()
+                    .unwrap_or(Type::I64);
+                let val_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&value.span)
+                    .cloned()
+                    .unwrap_or_else(|| place_ty.clone());
+                let owned_c = if self.is_managed_ty(&val_ty)
+                    && Self::is_borrowed_alias(&value.kind)
+                    && !self.is_immortal_str_expr(&value.kind)
+                {
+                    format!("{}_inc({})", self.c_type(&val_ty), val_c)
+                } else {
+                    val_c
+                };
+                let owned_c = match (&place_ty, &val_ty) {
+                    (Type::DynTrait(_), Type::DynTrait(_)) => owned_c,
+                    (Type::DynTrait(tr), _) => {
+                        format!("IsurusDyn_{}_from_{}({})", tr, val_ty.c_mangled(), owned_c)
+                    }
+                    _ => owned_c,
+                };
+                let ct = self.c_type(&place_ty);
+                let new_tmp = self.fresh_tmp("elem_new");
+                prelude.push_str(&format!("{pad}{ct} {new_tmp} = {owned_c};\n"));
+                let place = self.emit_place(target, &mut indices.into_iter(), indent, &mut prelude);
+                if self.is_managed_ty(&place_ty) {
+                    let old_tmp = self.fresh_tmp("elem_old");
+                    prelude.push_str(&format!("{pad}{ct} {old_tmp} = {place};\n"));
+                    prelude.push_str(&format!("{pad}{place} = {new_tmp};\n"));
+                    prelude.push_str(&format!("{pad}{ct}_dec({old_tmp});\n"));
+                } else {
+                    prelude.push_str(&format!("{pad}{place} = {new_tmp};\n"));
+                }
+                self.out.push_str(&prelude);
+                self.end_temp_drops(indent);
+            }
             Stmt::If {
                 cond,
                 then_body,
@@ -5128,6 +5260,12 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             let mtmp = self.fresh_tmp("map");
                             let idx_tmp = self.fresh_tmp("idx");
                             self.out.push_str(&format!("{}{{\n", pad));
+                            // Hold a reference for the loop: the body may write to the same map.
+                            let iter_c = if Self::is_borrowed_alias(&iter.kind) {
+                                format!("{map_c}_inc({iter_c})")
+                            } else {
+                                iter_c
+                            };
                             self.out.push_str(&format!(
                                 "{}    {} {} = {};\n",
                                 pad, map_c, mtmp, iter_c
@@ -5153,11 +5291,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                     pad, val_c, vv, mtmp, idx_tmp
                                 ));
                             }
-                            let mut iter_scope = Vec::new();
-                            if !Self::is_borrowed_alias(&iter.kind) && self.is_managed_ty(&iter_ty)
-                            {
-                                iter_scope.push((mtmp.clone(), map_c.clone()));
-                            }
+                            let iter_scope = vec![(mtmp.clone(), map_c.clone())];
                             self.rc_scopes.push(iter_scope);
                             self.zeroize_scopes.push(Vec::new());
                             self.loop_rc_depths.push(self.rc_scopes.len());
@@ -5195,6 +5329,13 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             let vtmp = self.fresh_tmp("vec");
                             let idx_tmp = self.fresh_tmp("idx");
                             self.out.push_str(&format!("{}{{\n", pad));
+                            // Hold a reference for the loop: the body may write to the same vector.
+                            let iter_managed = self.is_managed_ty(&iter_ty);
+                            let iter_c = if iter_managed && Self::is_borrowed_alias(&iter.kind) {
+                                format!("{vec_c}_inc({iter_c})")
+                            } else {
+                                iter_c
+                            };
                             self.out.push_str(&format!(
                                 "{}    {} {} = {};\n",
                                 pad, vec_c, vtmp, iter_c
@@ -5212,10 +5353,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 "{}        {} {} = {}_{}({}, {});\n",
                                 pad, elem_c, var, vec_c, at_fn, vtmp, idx_tmp
                             ));
-                            // The scope owns a temporary vector, so leaving the loop early releases it.
+                            // The scope owns that reference, so leaving the loop early releases it.
                             let mut iter_scope = Vec::new();
-                            if !Self::is_borrowed_alias(&iter.kind) && self.is_managed_ty(&iter_ty)
-                            {
+                            if iter_managed {
                                 iter_scope.push((vtmp.clone(), vec_c.clone()));
                             }
                             self.rc_scopes.push(iter_scope);
@@ -7508,6 +7648,25 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     return self.emit_fused_iter_pipeline(
                         expr, receiver, method, args, f, indent, prelude,
                     );
+                }
+                if matches!(&recv_ty, Type::Vec(_))
+                    && matches!(method.as_str(), "swap" | "sort")
+                    && !self
+                        .type_info
+                        .resolved_methods
+                        .contains_key(&(f.name.clone(), expr.span))
+                {
+                    let mut indices = Vec::new();
+                    self.emit_place_indices(receiver, f, indent, prelude, &mut indices);
+                    let mut call_args = String::new();
+                    for a in args {
+                        let ac = self.emit_expr(a, f, indent, prelude);
+                        let tmp = self.fresh_tmp("swap_idx");
+                        prelude.push_str(&format!("{pad}int64_t {tmp} = {ac};\n"));
+                        call_args.push_str(&format!(", {tmp}"));
+                    }
+                    let place = self.emit_place(receiver, &mut indices.into_iter(), indent, prelude);
+                    return format!("{}_{}(&({}){})", self.c_type(&recv_ty), method, place, call_args);
                 }
                 let rc = self.emit_expr(receiver, f, indent, prelude);
                 match (&recv_ty, method.as_str()) {

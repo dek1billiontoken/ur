@@ -4,7 +4,7 @@
 name = "content_negotiation"
 path = "../../packages/content_negotiation/lib.isr"
 version = "0.1.0"
-checksum = "sha256:0b274001b55eb870d42257f8773786dee4be25a0ffb914f6e942031bfad5ae42"
+checksum = "sha256:24122b84dc76b4bc4a484603c282d4a02363e35773833c6060894eae3f5c5bcb"
 hash = "fnv1a64:da978dcb3be9df32"
 capabilities = []
 
@@ -12,7 +12,7 @@ capabilities = []
 name = "health_probe"
 path = "../../packages/health_probe/lib.isr"
 version = "0.1.0"
-checksum = "sha256:7f652c248660b4dd88aebb5acc1a9c375bba3bc37d471e16e7fe6628780146c3"
+checksum = "sha256:0c4c56957f93f7660f92f907a9730361ceba1d8ba3cbd86175d45a56ca01da6e"
 hash = "fnv1a64:23e23079dce0cfe2"
 capabilities = []
 
@@ -20,7 +20,7 @@ capabilities = []
 name = "http_cache_control"
 path = "../../packages/http_cache_control/lib.isr"
 version = "0.1.0"
-checksum = "sha256:cb5e555cef8cc317c1ad80ff61623a40c8aecdf88a0ce26372227130f506f57f"
+checksum = "sha256:a9a84c949bcf324728c7ea9e6a9fcba734f8f4e784f1c19388bfe36ef5862f0d"
 hash = "fnv1a64:1b62b4596f827edc"
 capabilities = []
 
@@ -28,7 +28,7 @@ capabilities = []
 name = "http_etag"
 path = "../../packages/http_etag/lib.isr"
 version = "0.1.0"
-checksum = "sha256:d6bcded9e313d4b1aee1c8410d6e6a4d1bfae81ebdd73f6b8c139facaef43857"
+checksum = "sha256:01ef0d14be4c03439a1a25d99e51e0b69ce7ca9f34888a1df8bc956d5bc754a8"
 hash = "fnv1a64:83e0d182b1e96477"
 capabilities = []
 
@@ -36,7 +36,7 @@ capabilities = []
 name = "http_problem"
 path = "../../packages/http_problem/lib.isr"
 version = "0.1.0"
-checksum = "sha256:8ae230235300b6acfd3c32f093a3f10b28ad8e1500b45ece7fd2cc1aaaf1091b"
+checksum = "sha256:b28b4a805adbf696b77bfc98f73863d0722f935d62b267f4ab0417304d2f0466"
 hash = "fnv1a64:d770beee52cc10e5"
 capabilities = []
 
@@ -44,6 +44,6 @@ capabilities = []
 name = "http_range"
 path = "../../packages/http_range/lib.isr"
 version = "0.1.0"
-checksum = "sha256:8888a18457ec5afe082f54a973f0013c77743fdb1bf444637d2acb96c78f965e"
+checksum = "sha256:0b58415ef947f0768824c627e9bf6d1f322a62b4e0e86a7a4f5b10fd410ecdd6"
 hash = "fnv1a64:8b00d5f7770b70e8"
 capabilities = []

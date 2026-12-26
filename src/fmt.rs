@@ -890,6 +890,11 @@ impl<'a> Printer<'a> {
                 let value = self.value(value, indent);
                 self.emit(out, indent, span.line, &format!("{name} = {value}"));
             }
+            Stmt::IndexAssign { target, value, .. } => {
+                let target = self.value(target, indent);
+                let value = self.value(value, indent);
+                self.emit(out, indent, span.line, &format!("{target} = {value}"));
+            }
             Stmt::FieldAssign {
                 object,
                 fields,
@@ -1182,6 +1187,7 @@ fn stmt_span(stmt: &Stmt) -> Span {
         Stmt::Let { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::FieldAssign { span, .. }
+        | Stmt::IndexAssign { span, .. }
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
         | Stmt::For { span, .. }

@@ -747,6 +747,8 @@ fn collect_assigned_vars(stmts: &[Stmt], out: &mut HashSet<String>) {
             Stmt::FieldAssign { object, .. } => {
                 out.insert(object.clone());
             }
+            // Writing an element never changes the length of a named vector.
+            Stmt::IndexAssign { .. } => {}
             Stmt::If {
                 then_body,
                 else_body,
@@ -779,7 +781,7 @@ fn expr_mutates_collection(expr: &Expr, state: &mut SymState) {
             args,
         } => {
             if let ExprKind::Ident(name) = &receiver.kind {
-                if !matches!(method.as_str(), "len" | "at" | "get" | "push") {
+                if !matches!(method.as_str(), "len" | "at" | "get" | "push" | "swap" | "sort") {
                     state.invalidate_collection(name);
                 }
             }
@@ -858,6 +860,16 @@ fn analyze_stmt(
             expr_mutates_collection(value, &mut state);
             state.invalidate_collection(object);
             state.set_iv(object.clone(), Interval::TOP);
+            Some(state)
+        }
+        Stmt::IndexAssign { target, value, .. } => {
+            if record {
+                let mut p = Some(&mut *plan);
+                let _ = eval_expr(target, &state, &mut p);
+                let _ = eval_expr(value, &state, &mut p);
+            }
+            expr_mutates_collection(target, &mut state);
+            expr_mutates_collection(value, &mut state);
             Some(state)
         }
         Stmt::If {
