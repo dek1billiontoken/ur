@@ -7,10 +7,10 @@ description: คู่มือติดตั้ง สร้างโปรเ
 
 # เริ่มต้นใช้งาน
 
-[ดาวน์โหลด Isurus](./download) แล้วเพิ่มไฟล์ปฏิบัติการลงใน `PATH` หรือหากต้องการคอมไพล์จากซอร์สโค้ด ให้ติดตั้ง Rust และ C compiler แล้วรันคำสั่งต่อไปนี้ ซึ่งจะคอมไพล์รีลีส 3.2.0:
+[ดาวน์โหลด Isurus](./download) แล้วเพิ่มไฟล์ปฏิบัติการลงใน `PATH` หรือหากต้องการคอมไพล์จากซอร์สโค้ด ให้ติดตั้ง Rust และ C compiler แล้วรันคำสั่งต่อไปนี้ ซึ่งจะคอมไพล์รีลีส 3.3.0:
 
 ```bash
-git clone --branch v3.2.0 https://github.com/benthica/isurus.git
+git clone --branch v3.3.0 https://github.com/benthica/isurus.git
 cd isurus
 cargo test --locked --release
 cargo install --locked --path .

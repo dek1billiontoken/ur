@@ -2,14 +2,14 @@
 lang: zh
 alt_url: /
 title: 概览
-description: Isurus v3.2.0 中文概览 — 面向 AI 的 90/10 系统编程语言，零依赖 Pure Rust 编译器直出 ISO C99。
+description: Isurus v3.3.0 中文概览 — 面向 AI 的 90/10 系统编程语言，零依赖 Pure Rust 编译器直出 ISO C99。
 ---
 
 # 90% 由 AI 编写，10% 由人类审计。
 
-<p class="lead"><strong>Isurus</strong>（<code>v3.2.0</code>）是一门面向 AI 的系统编程语言，由零外部依赖的 Pure Rust 编译器直接编译为 Linux、macOS 和 Windows 上的标准 ISO C99 代码。它在编译期静态追踪权限（capabilities）、契约（contracts）与内存所有权，无需手写生命周期标注，也没有垃圾回收停顿。</p>
+<p class="lead"><strong>Isurus</strong>（<code>v3.3.0</code>）是一门面向 AI 的系统编程语言，由零外部依赖的 Pure Rust 编译器直接编译为 Linux、macOS 和 Windows 上的标准 ISO C99 代码。它在编译期静态追踪权限（capabilities）、契约（contracts）与内存所有权，无需手写生命周期标注，也没有垃圾回收停顿。</p>
 
-<div class="lab-row"><a class="primary-link" href="{{ '/download' | relative_url }}">下载 Isurus v3.2.0</a><a href="{{ '/playground' | relative_url }}">在线体验 Playground →</a></div>
+<div class="lab-row"><a class="primary-link" href="{{ '/download' | relative_url }}">下载 Isurus v3.3.0</a><a href="{{ '/playground' | relative_url }}">在线体验 Playground →</a></div>
 
 <figure class="ratio-figure">
   <div class="ratio-bar" role="img" aria-label="90% 由 AI 编写，10% 由人类审计">
@@ -47,7 +47,7 @@ pub fn main() uses [IO] {
 }
 ```
 
-## 核心保障（`v3.2.0`）
+## 核心保障（`v3.3.0`）
 
 - **编译器级权限隔离**：所有副作用（`IO`、`FS.Read`、`FS.Write`、`Net.Http`、`Net.Https`、`Net.Listen`、`Env`、`Clock`、`Proc`、`FFI`、`Crypto.Rng`、`Crypto.HardwareKey` 等）均通过 `uses [...]` 静态验证，并可在 `isurus.toml` 中按策略拒绝。
 - **Perceus 引用计数**：`vec[T]`、`map[K, V]` 与动态 `str` 在唯一引用时原地复用，共享时写时复制，无内存泄漏。
@@ -60,15 +60,15 @@ pub fn main() uses [IO] {
 
 | 仓库 | 定位 | 核心特性 |
 | :--- | :--- | :--- |
-| **[`benthica/isurus`](https://github.com/benthica/isurus)** | 核心系统语言与编译器（`v3.2.0`） | 零依赖 Pure Rust → ISO C99、权限隔离、PQC、12 工具 MCP |
+| **[`benthica/isurus`](https://github.com/benthica/isurus)** | 核心系统语言与编译器（`v3.3.0`） | 零依赖 Pure Rust → ISO C99、权限隔离、PQC、12 工具 MCP |
 | **[`benthica/seabox`](https://github.com/benthica/seabox)** | 自治 ML 生态系统（`v0.8.0`） | Scout/Healer/Guardian、Dream Mode、多 Pod 海洋、SVG 水族箱与 WebSocket 守护进程 |
 | **[`benthica/sonar`](https://github.com/benthica/sonar)** | 私有演进声学密语协议（`v0.2.0`） | X-Wing + ML-DSA-65 信封、Honey Encryption 蜜罐诱饵、前向保密棘轮、10% 罗塞塔翻译器 |
 | **[`benthica/showcase`](https://github.com/benthica/showcase)** | 生产级参考应用 | 零信任 AI Agent 沙盒与 Honey Encryption 欺骗保险库 |
-| **[`benthica/homebrew-tap`](https://github.com/benthica/homebrew-tap)** | Homebrew 分发 | 尚未更新到 3.2.0，暂时无法安装 |
+| **[`benthica/homebrew-tap`](https://github.com/benthica/homebrew-tap)** | Homebrew 分发 | 尚未更新到 3.3.0，暂时无法安装 |
 
 ## 快速开始
 
-安装脚本会安装最新版本（撰写时为 3.2.0），并用发布的 SHA-256 校验和验证下载文件。
+安装脚本会安装最新版本（撰写时为 3.3.0），并用发布的 SHA-256 校验和验证下载文件。
 
 macOS / Linux（安装到 `~/.local/bin`；如该目录不在 `PATH` 中，请自行添加）：
 
@@ -82,13 +82,13 @@ Windows x64（PowerShell）：
 irm https://raw.githubusercontent.com/benthica/setup-isurus/main/install.ps1 | iex
 ```
 
-也可以用 Cargo 从源码构建 3.2.0（Isurus 尚未发布到 crates.io）：
+也可以用 Cargo 从源码构建 3.3.0（Isurus 尚未发布到 crates.io）：
 
 ```sh
-cargo install --locked --git https://github.com/benthica/isurus --tag v3.2.0 isurus
+cargo install --locked --git https://github.com/benthica/isurus --tag v3.3.0 isurus
 ```
 
-[Homebrew tap](https://github.com/benthica/homebrew-tap) 和 [Scoop bucket](https://github.com/benthica/scoop-bucket) 尚未更新到 3.2.0，它们指向的 2.7.0 下载文件已无法获取。
+[Homebrew tap](https://github.com/benthica/homebrew-tap) 和 [Scoop bucket](https://github.com/benthica/scoop-bucket) 尚未更新到 3.3.0，它们指向的 2.7.0 下载文件已无法获取。
 
 ```sh
 # 检查、测试与审计

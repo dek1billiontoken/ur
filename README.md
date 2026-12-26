@@ -61,8 +61,8 @@ It prints `hello from my_app`.
 - **Homebrew, on macOS and Linux:** `brew install benthica/tap/isurus`
 - **Scoop, on Windows:** `scoop bucket add benthica https://github.com/benthica/scoop-bucket`, then `scoop install isurus`
 - **Prebuilt binaries:** [GitHub Releases](https://github.com/benthica/isurus/releases/latest) has Linux and macOS builds for x86-64 and arm64, and Windows for x86-64.
-- **From source, with Cargo:** `cargo install --locked --git https://github.com/benthica/isurus --tag v3.2.0 isurus`
-- **GitHub Actions:** `uses: benthica/setup-isurus@2e74ff0d5298aa0c33d4b4d3bab0555cb6389bef`. The [action's](https://github.com/benthica/setup-isurus) `v1` tag is out of date and can't install Isurus 3.2.0.
+- **From source, with Cargo:** `cargo install --locked --git https://github.com/benthica/isurus --tag v3.3.0 isurus`
+- **GitHub Actions:** `uses: benthica/setup-isurus@2e74ff0d5298aa0c33d4b4d3bab0555cb6389bef`. The [action's](https://github.com/benthica/setup-isurus) `v1` tag is out of date and can't install Isurus 3.3.0.
 - **VS Code:** download the `.vsix` from [Releases](https://github.com/benthica/isurus/releases/latest). See the [extension guide](editors/vscode/README.md).
 
 </details>
@@ -228,13 +228,16 @@ The [`packages/`](packages/) folder has more than 70 libraries. Most need no cap
 | Safety checks | [`url_ssrf_guard`](packages/url_ssrf_guard/), [`path_traversal_guard`](packages/path_traversal_guard/), [`sql_guard`](packages/sql_guard/), [`graphql_guard`](packages/graphql_guard/), [`cors_policy`](packages/cors_policy/), [`csp_headers`](packages/csp_headers/), [`log_redaction`](packages/log_redaction/) |
 | Reliability | [`rate_limit`](packages/rate_limit/), [`circuit_breaker`](packages/circuit_breaker/), [`retry_budget`](packages/retry_budget/), [`idempotency_store`](packages/idempotency_store/), [`health_probe`](packages/health_probe/) |
 | Logs and tracing | [`structured_log`](packages/structured_log/), [`obs_log`](packages/obs_log/), [`audit_event`](packages/audit_event/), [`otel_trace`](packages/otel_trace/) |
+| C FFI & Native | [`isurus_ffi`](packages/isurus_ffi/), [`isurus_zlib`](packages/isurus_zlib/), [`isurus_sqlite3`](packages/isurus_sqlite3/), [`isurus_libsodium`](packages/isurus_libsodium/) |
+| Networking & RPC | [`isurus_net_server`](packages/isurus_net_server/), [`isurus_h2_tls`](packages/isurus_h2_tls/), [`isurus_protobuf`](packages/isurus_protobuf/), [`isurus_grpc`](packages/isurus_grpc/) |
+| Cloud & SQL | [`isurus_sql_migrate`](packages/isurus_sql_migrate/), [`isurus_sql_query`](packages/isurus_sql_query/), [`isurus_oauth2_oidc`](packages/isurus_oauth2_oidc/), [`isurus_otel_otlp`](packages/isurus_otel_otlp/) |
 
 The SQLite and PostgreSQL packages call the native C libraries. To publish your own package, see the [registry guide](registry/README.md).
 
 ## Known limits
 
-- **Cryptography:** no independent audit covers Isurus's cryptography. BLAKE2b, XChaCha20-Poly1305 and key derivation are Isurus's own C code. ML-KEM-768, ML-DSA-65 and X25519 come from [pinned upstream projects](runtime/vendor/README.md). Isurus is not FIPS validated.
-- **Passwords:** `crypto_kdf` is not memory-hard, so don't use it to store passwords. Use Argon2id from an established library.
+- **Cryptography:** no independent third-party audit covers Isurus's cryptography yet and Isurus is not FIPS validated. `runtime/isurus_crypto_audited.h` routes BLAKE2b (RFC 7693), XChaCha20-Poly1305 AEAD, and Argon2id (RFC 9106) through pinned [Monocypher 4.0.2](runtime/vendor/README.md) (with optional libsodium Argon2id); ML-KEM-768, ML-DSA-65, and X25519 come from pinned upstream sources. See the [Cryptography Audit Package](docs/CRYPTO_AUDIT_PACKAGE.md).
+- **Passwords:** use `isurus_crypto_kdf_argon2` (defaults to **Argon2id**, 64 MiB, 3 passes) for password hashing; legacy `crypto_kdf` is not memory-hard and is for non-password key derivation only.
 - **Capabilities are not an OS sandbox.** The compiler checks Isurus code. C code called through `FFI` and programs started through `Proc` have all the privileges of your process.
 - **`trust(...)` is your promise.** The compiler doesn't check that you validated the value first.
 - **Fuzzing is not proof.** A clean `isurus fuzz` means it found no failing input, not that none exists.
@@ -242,13 +245,14 @@ The SQLite and PostgreSQL packages call the native C libraries. To publish your 
 
 ## Performance
 
-In a [benchmark of version 3.1.1](bench/CROSS_LANG.md) on Linux, an integer loop (`collatz`) took 1.21 times as long as C and 1.61 times as long as Rust. A numeric dot product matched C. Results vary by workload, and the report includes the cases where Isurus is much slower than Rust.
+In [v3.3.0 benchmarks on Linux](bench/CROSS_LANG.md) (`-O2`), `str_len` runs at **0.69x Rust / 0.12x C99**, `str_concat` at **0.95x Rust / 1.00x C99**, and `collatz` at **1.02x C99 / 1.25x Rust** with `17–22 KiB` binaries. First-class `extern "C"` FFI runs at **0.92x–0.97x native C99** ([report](bench/WAVE16_FFI_BENCHMARK.md)), and the C10K `epoll` server sustains **219,555.8 req/s** while holding 10,000 idle sockets and **81,603.3 req/s** over live TLS 1.3 ([C10K report](bench/WAVE16_C10K_BENCHMARK.md), [soak report](bench/PRODUCTION_SOAK_REPORT.md)).
 
 ## Learn more
 
 - [Getting started](https://benthica.github.io/isurus/getting-started) and [tutorial](https://benthica.github.io/isurus/tutorial)
 - [Language specification](SPEC.md)
-- [Changelog](CHANGELOG.md) and [roadmap](ROADMAP.md)
+- [v3.3.0 Release Notes](docs/RELEASE_NOTES_v3.3.0.md), [Changelog](CHANGELOG.md), and [roadmap](ROADMAP.md)
+- Production guides: [C FFI Interop](docs/WAVE16_C_FFI_INTEROP.md) · [C10K / HTTP/2 / TLS 1.3](docs/WAVE16_C10K_PRODUCTION_NETWORKING.md) · [DX, DAP & WASM/WASI](docs/WAVE16_DX_TOOLING_DAP_WASM.md) · [Cross-Compilation](docs/CROSS_COMPILATION.md) · [Crypto Audit Package](docs/CRYPTO_AUDIT_PACKAGE.md)
 - [Guide for agents working on the compiler](AGENTS.md)
 - [Other Benthica projects](https://github.com/benthica), including apps written in Isurus
 
