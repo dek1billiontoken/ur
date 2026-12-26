@@ -283,6 +283,16 @@ Existing integer literals in the `i64` range still default to `i64` without an u
     - Interpolating unsupported types (such as `untrusted[T]`, structs, enums, or collections) is rejected with `E202_TYPE_MISMATCH`.
     - Non-literal `f"..."` expressions inside `#[no_heap]` functions are rejected with `E262_NO_HEAP_VIOLATION`.
 
+## `vec[T]` Element Mutation
+
+- **`v[i] = x`** replaces an element. The target can be nested: `grid[r][c] = x`, `s.items[i] = x`, `v[i].field = x`.
+- **`v.swap(i, j)`** exchanges two elements.
+- **`v.sort()`** sorts in ascending order, in place. It is stable, takes `O(n log n)` time, and accepts elements of type `i64`, `u8`, `u32`, `u64`, `f32`, `f64` and `str`. `str` compares by bytes; `NaN` sorts last. A trait method named `sort` or `swap` that the program defines for the same type takes precedence.
+- The variable at the root of the target must be `let mut` (`E203_IMMUTABLE_ASSIGN`). Indices are checked at run time (exit `102`), and a `secret[i64]` index is rejected (`E217_SECRET_IN_CONTROL_FLOW`).
+- Vectors keep value semantics: a write copies the buffer first if another value shares it. The indices and `x` are evaluated before the write.
+- A `for .. in` loop over a vector or map visits the elements it had when the loop started, even if the body changes the variable.
+- `map[K, V]` and `bytes[N]` use `.set(...)` instead. `#[no_heap]` functions can't write elements (`E262_NO_HEAP_VIOLATION`), and `isurus prove` reports functions that do as `UNSUPPORTED`. The WebAssembly, WGSL and Cranelift backends don't support these operations.
+
 ## Channels, Cancellation & Loop Invariants (v3.2.x Additions)
 
 - **Channel timeout and cancel-aware operations** (`runtime/isurus_rt.h`, `src/checker.rs`, `src/codegen_c.rs`; type-checked intrinsics, no extra capability):

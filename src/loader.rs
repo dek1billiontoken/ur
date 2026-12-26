@@ -776,6 +776,10 @@ fn rewrite_stmt(stmt: &mut Stmt, map: &RenameMap, scopes: &mut Vec<HashSet<Strin
         Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } => {
             rewrite_expr(value, map, scopes)
         }
+        Stmt::IndexAssign { target, value, .. } => {
+            rewrite_expr(target, map, scopes);
+            rewrite_expr(value, map, scopes);
+        }
         Stmt::If {
             cond,
             then_body,

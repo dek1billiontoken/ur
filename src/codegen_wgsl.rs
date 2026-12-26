@@ -267,6 +267,13 @@ impl<'a> Emitter<'a> {
                     .push_str(&format!("{}{} = {};\n", self.pad(), name, expr_s));
                 Ok(())
             }
+            Stmt::IndexAssign { span, .. } => Err(WgslError::new(
+                "E404_GPU_UNSUPPORTED_EXPR",
+                self.fn_name,
+                span.line,
+                span.col,
+                "assigning to a vec element is not supported in WGSL kernels",
+            )),
             Stmt::FieldAssign {
                 object,
                 fields,

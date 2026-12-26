@@ -3954,6 +3954,27 @@ impl<'a> FnChecker<'a> {
                     }
                 }
             }
+            Stmt::IndexAssign { target, value, span } => {
+                let expected = self.check_place(target, "assign to an element of");
+                let Some(expected) = expected else {
+                    let _ = self.check_expr(value, None);
+                    return;
+                };
+                if let Some(actual) = self.check_expr(value, Some(&expected)) {
+                    if actual != expected && !self.can_assign(&expected, &actual) {
+                        self.err(
+                            *span,
+                            "E202_TYPE_MISMATCH",
+                            format!(
+                                "cannot assign {} to '{}' of type {}",
+                                actual.display(),
+                                crate::parser::expr_to_string(target),
+                                expected.display()
+                            ),
+                        );
+                    }
+                }
+            }
             Stmt::If {
                 cond,
                 then_body,
@@ -4582,6 +4603,73 @@ impl<'a> FnChecker<'a> {
                 let _ = self.check_expr(expr, None);
             }
         }
+    }
+
+    /// Checks that `place` can be mutated in place and returns its type.
+    /// The root must be a `let mut` variable, and only `vec[T]` elements are assignable.
+    fn check_place(&mut self, place: &Expr, action: &str) -> Option<Type> {
+        if let ExprKind::Index { object, .. } = &place.kind {
+            if let Some(Type::Map(k, v)) = self.check_expr(object, None) {
+                self.err_patch(
+                    place.span,
+                    "E202_TYPE_MISMATCH",
+                    format!("cannot assign by index on map[{}, {}]", k.display(), v.display()),
+                    "use m.set(key, value)",
+                );
+                return None;
+            }
+        }
+        let ty = self.check_expr(place, None)?;
+        let mut cur = place;
+        loop {
+            match &cur.kind {
+                ExprKind::Ident(name) => {
+                    if self.lookup_var(name).is_some_and(|info| !info.mutable) {
+                        self.err_patch(
+                            place.span,
+                            "E203_IMMUTABLE_ASSIGN",
+                            format!("cannot {} immutable variable '{}'", action, name),
+                            format!("declare with 'let mut {} = ...'", name),
+                        );
+                    }
+                    return Some(ty);
+                }
+                ExprKind::FieldAccess { object, .. } => cur = object,
+                ExprKind::Index { object, .. } => {
+                    let obj_ty = self.type_info.expr_types.get(&object.span).cloned();
+                    match obj_ty {
+                        Some(Type::Vec(_)) | None => {}
+                        Some(other) => {
+                            self.err_patch(
+                                cur.span,
+                                "E202_TYPE_MISMATCH",
+                                format!(
+                                    "cannot assign through an index on {}; only vec[T] supports it",
+                                    other.display()
+                                ),
+                                "use .set(...) instead",
+                            );
+                            return None;
+                        }
+                    }
+                    cur = object;
+                }
+                _ => {
+                    self.err(
+                        place.span,
+                        "E203_IMMUTABLE_ASSIGN",
+                        format!("cannot {} a temporary value; store it in a 'let mut' variable first", action),
+                    );
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Whether an `impl` block gives `ty` its own method called `method`.
+    fn has_user_method(&self, ty: &Type, method: &str) -> bool {
+        self.trait_methods
+            .contains_key(&(ty.c_mangled(), method.to_string()))
     }
 
     fn bind_pattern(
@@ -6759,6 +6847,60 @@ impl<'a> FnChecker<'a> {
                         }
                         Some(Type::Opt(elem.clone()))
                     }
+                    (Type::Vec(_), "swap") if !self.has_user_method(&recv_ty, "swap") => {
+                        self.check_place(receiver, "call swap() on");
+                        if args.len() != 2 {
+                            self.err(
+                                expr.span,
+                                "E205_ARITY_MISMATCH",
+                                "vec.swap(i, j) expects 2 arguments",
+                            );
+                        }
+                        for a in args {
+                            match self.check_expr(a, Some(&Type::I64)) {
+                                Some(Type::I64) | None => {}
+                                Some(t @ Type::Secret(_)) => self.err_patch(
+                                    a.span,
+                                    "E217_SECRET_IN_CONTROL_FLOW",
+                                    format!("secret value of type {} cannot be used as an index (cache timing side-channel)", t.display()),
+                                    "avoid secret-dependent indexing or explicitly call declassify(...)",
+                                ),
+                                Some(t) => self.err(
+                                    a.span,
+                                    "E202_TYPE_MISMATCH",
+                                    format!("vec.swap() index must be i64, got {}", t.display()),
+                                ),
+                            }
+                        }
+                        Some(Type::Unit)
+                    }
+                    (Type::Vec(elem), "sort") if !self.has_user_method(&recv_ty, "sort") => {
+                        self.check_place(receiver, "call sort() on");
+                        if !args.is_empty() {
+                            self.err(
+                                expr.span,
+                                "E205_ARITY_MISMATCH",
+                                "vec.sort() takes 0 arguments",
+                            );
+                        }
+                        if matches!(**elem, Type::Secret(_)) {
+                            self.err(
+                                expr.span,
+                                "E217_SECRET_IN_CONTROL_FLOW",
+                                format!("cannot sort {}: comparisons would leak secret values through timing", recv_ty.display()),
+                            );
+                        } else if !elem.is_sortable() {
+                            self.err(
+                                expr.span,
+                                "E202_TYPE_MISMATCH",
+                                format!(
+                                    "vec.sort() needs elements of type i64, u8, u32, u64, f32, f64 or str, got {}",
+                                    elem.display()
+                                ),
+                            );
+                        }
+                        Some(Type::Unit)
+                    }
                     (Type::Map(_, _), "len") => {
                         if !args.is_empty() {
                             self.err(expr.span, "E205_ARITY_MISMATCH", "map.len() takes 0 arguments");
@@ -8917,6 +9059,10 @@ fn collect_free_vars_stmt(stmt: &Stmt, bound: &mut HashSet<String>, out: &mut Ve
             if !bound.contains(object) && !out.contains(object) {
                 out.push(object.clone());
             }
+            collect_free_vars_expr(value, bound, out);
+        }
+        Stmt::IndexAssign { target, value, .. } => {
+            collect_free_vars_expr(target, bound, out);
             collect_free_vars_expr(value, bound, out);
         }
         Stmt::If { cond, then_body, else_body, .. } => {

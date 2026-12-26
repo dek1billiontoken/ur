@@ -180,6 +180,14 @@ impl Type {
         }
     }
 
+    /// Element types with a built-in total order, accepted by `vec.sort()`.
+    pub fn is_sortable(&self) -> bool {
+        matches!(
+            self,
+            Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Str
+        )
+    }
+
     pub fn is_rc(&self) -> bool {
         matches!(
             self,
@@ -485,6 +493,13 @@ pub enum Stmt {
     FieldAssign {
         object: String,
         fields: Vec<String>,
+        value: Expr,
+        span: Span,
+    },
+    /// `v[i] = x`, `grid[r][c] = x`, `s.items[i] = x`, `v[i].field = x`.
+    /// `target` is a chain of `Index` / `FieldAccess` nodes with at least one `Index`.
+    IndexAssign {
+        target: Expr,
         value: Expr,
         span: Span,
     },

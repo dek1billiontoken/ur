@@ -5,6 +5,12 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 
 ## [Unreleased]
 
+### Added
+- `vec[T]` element mutation: `v[i] = x` (including `grid[r][c] = x`, `s.items[i] = x` and `v[i].field = x`), `v.swap(i, j)` and a stable `v.sort()` for integers, floats and `str` (`tests/vec_mutation.rs`).
+
+### Fixed
+- Use-after-free when the body of a `for x in v` or `for (k, v) in m` loop reassigned or changed the collection. The loop now holds its own reference and visits the elements the collection had when it started.
+
 ## [3.3.0] - 2026-12-26
 
 ### Wave 16–17 Production Parity Highlights (PRs #192–#200)

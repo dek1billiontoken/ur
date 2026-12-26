@@ -323,6 +323,16 @@ impl<'a> NoHeapChecker<'a> {
             Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } => {
                 self.check_expr(fn_name, value);
             }
+            Stmt::IndexAssign { target, value, span } => {
+                self.emit(
+                    span.line,
+                    span.col,
+                    format!("#[no_heap] function `{}` assigns to a vec element, which may copy the vec", fn_name),
+                    "use a fixed-size `bytes[N]` value or move this write to a non-`no_heap` caller",
+                );
+                self.check_expr(fn_name, target);
+                self.check_expr(fn_name, value);
+            }
             Stmt::If {
                 cond,
                 then_body,

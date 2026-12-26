@@ -628,6 +628,9 @@ impl<'a> SmtCtx<'a> {
                         env.insert(name.clone(), v);
                     }
                 }
+                Stmt::IndexAssign { .. } => {
+                    return Err("vec element mutation not supported in prover".to_string());
+                }
                 Stmt::FieldAssign { .. } => {
                     return Err("struct field mutation not supported in prover".to_string());
                 }
@@ -819,6 +822,9 @@ impl<'a> SmtCtx<'a> {
                             }
                         }
                     }
+                }
+                Stmt::IndexAssign { .. } => {
+                    return Err("vec element mutation not supported in prover".to_string());
                 }
                 Stmt::FieldAssign { .. } => {
                     return Err(
@@ -1918,6 +1924,9 @@ fn collect_paths(
                     cur.vars.insert(name.clone(), iv);
                     next_active.push(cur);
                 }
+                Stmt::IndexAssign { .. } => {
+                    return Err("vec element mutation not supported in prover".to_string());
+                }
                 Stmt::FieldAssign { .. } => {
                     return Err("struct field mutation not supported in interval prover".to_string());
                 }
@@ -2034,7 +2043,7 @@ fn eval_block_concrete(stmts: &[Stmt], env: &mut HashMap<String, i128>) -> Optio
                 let v = eval_concrete_int(value, env)?;
                 env.insert(name.clone(), v);
             }
-            Stmt::FieldAssign { .. } => return None,
+            Stmt::FieldAssign { .. } | Stmt::IndexAssign { .. } => return None,
             Stmt::Return { value: Some(e), .. } => {
                 return Some(Some(eval_concrete_int(e, env)?));
             }
@@ -2204,6 +2213,25 @@ fn try_interval_prove(f: &FnDecl) -> Option<(String, String)> {
     }
 }
 
+fn mutates_vec_elements(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::IndexAssign { .. } => true,
+        Stmt::Expr { expr, .. } => matches!(
+            &expr.kind,
+            ExprKind::MethodCall { method, .. } if matches!(method.as_str(), "swap" | "sort")
+        ),
+        Stmt::If { then_body, else_body, .. } => {
+            mutates_vec_elements(then_body) || mutates_vec_elements(else_body)
+        }
+        Stmt::While { body, .. }
+        | Stmt::For { body, .. }
+        | Stmt::Scope { body, .. }
+        | Stmt::Mock { body, .. } => mutates_vec_elements(body),
+        Stmt::Match { arms, .. } => arms.iter().any(|arm| mutates_vec_elements(&arm.body)),
+        _ => false,
+    })
+}
+
 pub fn prove_module(module: &Module, target_fn: Option<&str>, emit_only: bool) -> Vec<ProveResult> {
     prove_module_with_options(module, target_fn, emit_only, ProveOptions::default())
 }
@@ -2223,6 +2251,17 @@ pub fn prove_module_with_options(
             if f.name != t {
                 continue;
             }
+        }
+        // The proof models treat a vector as an immutable value, so an element write
+        // would be invisible to them and could prove a false contract.
+        if mutates_vec_elements(&f.body) {
+            results.push(ProveResult {
+                fn_name: f.name.clone(),
+                status: "unsupported".to_string(),
+                smt2: String::new(),
+                detail: "vec element mutation (v[i] = x, swap, sort) not supported in prover".to_string(),
+            });
+            continue;
         }
         // If the function has a top-level loop annotated with `invariant`,
         // emit and check the 3 sound inductive obligations (base, step, exit).

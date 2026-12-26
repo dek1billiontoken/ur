@@ -30,7 +30,7 @@ import v06_math
 
 ## คอลเลกชันแบบ Perceus RC
 
-- `vec[T]`: `vec[T]()`, `[1, 2, 3]`, `push`, `pop`, `get`, `len`, การเข้าถึงแบบตรวจขอบเขต `v[i]`, `for x in v`
+- `vec[T]`: `vec[T]()`, `[1, 2, 3]`, `push`, `pop`, `get`, `len`, `swap(i, j)`, `sort()`, การอ่านและเขียนแบบตรวจขอบเขต `v[i]` และ `v[i] = x`, `for x in v`
 - `map[K, V]`: `map[K, V]()` รองรับคีย์ `i64`, `bool` หรือ `str` พร้อม `set`, `get`, `has`, `remove`, `len`
 - พฤติกรรมหน่วยความจำใน `runtime/isurus_rt.h`: แก้ไขแบบ in-place เมื่อ `rc == 1`, ทำ copy-on-write เมื่อ `rc > 1` และตรวจสอบสถิติได้ผ่าน `rc_live()` และ `rc_reuses()`
 

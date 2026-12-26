@@ -2249,6 +2249,66 @@ static inline void isurus_closure_env_dec(void* env) {
     } \
     static inline ELEM_T NAME##_at_unchecked(NAME v, int64_t idx) { \
         return v->data[idx]; \
+    } \
+    /* Pointer to a writable element. Copies the buffer first if it is shared. */ \
+    static inline ELEM_T* NAME##_slot(NAME* vp, int64_t idx) { \
+        NAME v = *vp; \
+        if (!v || idx < 0 || idx >= v->len) isurus_bounds_fail(idx, v ? v->len : 0); \
+        if (!isurus_rc_is_unique(&v->hdr.rc)) { v = NAME##_ensure_unique(v); *vp = v; } \
+        return &v->data[idx]; \
+    } \
+    static inline void NAME##_swap(NAME* vp, int64_t i, int64_t j) { \
+        ELEM_T* a = NAME##_slot(vp, i); \
+        ELEM_T* b = NAME##_slot(vp, j); \
+        ELEM_T tmp = *a; \
+        *a = *b; \
+        *b = tmp; \
+    }
+
+/* Ascending order for vec.sort(). NaN sorts after every other float; str compares bytes. */
+#define ISURUS_LESS_INT(a, b) ((a) < (b))
+#define ISURUS_LESS_FLOAT(a, b) ((a) < (b) || ((b) != (b) && (a) == (a)))
+#define ISURUS_LESS_STR(a, b) (strcmp((a) ? (a) : "", (b) ? (b) : "") < 0)
+
+/* Stable merge sort: insertion-sorted runs of 16, then bottom-up merges. O(n log n) worst case.
+   Elements only move, so reference counts do not change. */
+#define ISURUS_DEFINE_VEC_SORT(NAME, ELEM_T, LESS) \
+    static inline void NAME##_sort(NAME* vp) { \
+        const int64_t run = 16; \
+        if (!*vp || (*vp)->len < 2) return; \
+        NAME v = NAME##_ensure_unique(*vp); \
+        *vp = v; \
+        int64_t n = v->len; \
+        ELEM_T* a = v->data; \
+        for (int64_t lo = 0; lo < n; lo += run) { \
+            int64_t hi = n - lo < run ? n : lo + run; \
+            for (int64_t i = lo + 1; i < hi; i++) { \
+                ELEM_T x = a[i]; \
+                int64_t j = i; \
+                while (j > lo && LESS(x, a[j - 1])) { a[j] = a[j - 1]; j--; } \
+                a[j] = x; \
+            } \
+        } \
+        if (n <= run) return; \
+        ELEM_T* buf = (ELEM_T*)malloc((size_t)n * sizeof(ELEM_T)); \
+        if (!buf) isurus_oom(); \
+        ELEM_T* src = a; \
+        ELEM_T* dst = buf; \
+        for (int64_t w = run; w < n; w *= 2) { \
+            for (int64_t lo = 0; lo < n; lo += 2 * w) { \
+                int64_t mid = n - lo < w ? n : lo + w; \
+                int64_t hi = n - lo < 2 * w ? n : lo + 2 * w; \
+                int64_t i = lo, j = mid, k = lo; \
+                while (i < mid && j < hi) { \
+                    if (LESS(src[j], src[i])) { dst[k++] = src[j++]; } else { dst[k++] = src[i++]; } \
+                } \
+                while (i < mid) dst[k++] = src[i++]; \
+                while (j < hi) dst[k++] = src[j++]; \
+            } \
+            ELEM_T* t = src; src = dst; dst = t; \
+        } \
+        if (src != a) memcpy(a, src, (size_t)n * sizeof(ELEM_T)); \
+        free(buf); \
     }
 
 /* Structured Concurrency Scope (Cross-platform: Win32 threads / POSIX pthreads) */
