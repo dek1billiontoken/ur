@@ -402,3 +402,21 @@ fn formatter_keeps_if_expressions() {
         "mod m\n\nfn f(a: i64) -> i64 {\n    let x = if a > 0 { 1 } else if a < 0 { 2 } else { 3 }\n    if a > 0 {\n        return 1\n    }\n    return (if a == 0 { x } else { a }) + (if a > 1 { 1 } else { 0 })\n}\n",
     );
 }
+
+/// A bounds check may only be dropped while the length it was proven against
+/// still holds: not after a `pop` anywhere in an expression or loop, and not for
+/// a different vector that shadows the name.
+#[test]
+fn elided_bounds_checks_follow_the_vector() {
+    for (name, body) in [
+        ("pop_in_literal", "let mut v = [1, 2, 3, 4]\n    let i = 3\n    if i < v.len() {\n        let x = [v.pop()]\n        print_i64(v[i])\n    }"),
+        ("pop_in_for", "let mut v = [1, 2, 3, 4]\n    let i = 3\n    if i < v.len() {\n        for j in 0..2 {\n            print_i64(v[i])\n            v.pop()\n        }\n    }"),
+        ("pop_in_condition", "let mut v = [1, 2, 3, 4]\n    let i = 3\n    if i < v.len() && match v.pop() { Some(x) => x > 0, None => false } {\n        print_i64(v[i])\n    }"),
+        ("shadow_let", "let v = [1, 2, 3, 4]\n    let i = 3\n    if i < v.len() {\n        let v = [9]\n        print_i64(v[i])\n    }"),
+        ("shadow_for", "let w = [1, 2, 3, 4]\n    let i = 3\n    if i < w.len() {\n        for w in [[7]] {\n            print_i64(w[i])\n        }\n    }"),
+        ("shadow_binding", "let w = [1, 2, 3, 4]\n    let i = 3\n    if i < w.len() {\n        match Some([8]) {\n            Some(w) => print_i64(w[i]),\n            None => print_i64(0),\n        }\n    }"),
+    ] {
+        let src = format!("mod m\n\npub fn main()\n    uses [IO]\n{{\n    {body}\n}}\n");
+        assert_traps(&format!("elide_{name}"), &src, 102);
+    }
+}
