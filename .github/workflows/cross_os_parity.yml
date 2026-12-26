@@ -100,7 +100,8 @@ jobs:
           #line 5 "isurus_dsym_probe.isr"
           int main(void) { return (int)(helper(41) - 42); }
           EOF
-          cc -g -std=c99 -O0 "$WORK/probe.c" -o "$WORK/probe"
+          cc -g -std=c99 -O0 -c "$WORK/probe.c" -o "$WORK/probe.o"
+          cc -g "$WORK/probe.o" -o "$WORK/probe"
           dsymutil "$WORK/probe" -o "$WORK/probe.dSYM"
           "$WORK/probe"
           dwarfdump --debug-line "$WORK/probe.dSYM" | grep -q "isurus_dsym_probe.isr"
