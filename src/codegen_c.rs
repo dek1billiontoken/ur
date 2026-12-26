@@ -4,6 +4,7 @@ use crate::ast::*;
 use crate::typegraph::TypeGraph;
 use crate::checker::TypeInfo;
 use crate::line_map::{LineEmitter, SourceMap};
+use crate::pg;
 use crate::pqc;
 use std::collections::{HashMap, HashSet};
 
@@ -45,6 +46,8 @@ pub fn emit_with_hook_options(
     hardened: bool,
     debug: bool,
 ) -> String {
+    let with_pg = type_info.uses_pg.then(|| pg::with_types(module));
+    let module: &Module = with_pg.as_ref().unwrap_or(module);
     let pqc_structs = pqc::structs();
     let perceus = perceus_opt::analyze_module(module);
     let range_plan = range_opt::analyze_module(module);
@@ -1184,6 +1187,111 @@ impl<'a> CGen<'a> {
             span.line,
             &fallback,
         );
+    }
+
+    fn is_pg_builtin(&self, name: &str, f: &FnDecl) -> bool {
+        self.type_info.uses_pg
+            && pg::BUILTINS.contains(&name)
+            && !self.type_info.pg_shadowed.contains(name)
+            && !f.params.iter().any(|param| param.name == name)
+            && !self.fn_locals.contains(name)
+    }
+
+    /// `#[derive(Row)]`: one `<S>_from_row` per struct, erroring with the column name.
+    fn emit_row_derives(&self) -> String {
+        let mut out = String::new();
+        for s in &self.module.structs {
+            if !s.derives.iter().any(|d| d == pg::DERIVE) {
+                continue;
+            }
+            let name = &s.name;
+            let ct = format!("isurus_struct_{name}");
+            let res = format!("isurus_res_{name}_str");
+            out.push_str(&format!(
+                "static inline {res} isurus_fn_{name}_from_row(isurus_struct_PgRow row) {{\n    {ct} out;\n    isurus_opt_str cell;\n    const char* why = \"\";\n    memset(&out, 0, sizeof(out));\n    cell = isurus_opt_str_none();\n    (void)row;\n    (void)cell;\n    (void)why;\n"
+            ));
+            for field in &s.fields {
+                let col = &field.name;
+                let (optional, ty) = match &field.ty {
+                    Type::Opt(inner) => (true, inner.as_ref()),
+                    other => (false, other),
+                };
+                let slot = format!("out.{col}");
+                let target = if optional { "value".to_string() } else { slot.clone() };
+                let set = match ty {
+                    Type::Str => format!("{target} = isurus_str_inc(cell.value);"),
+                    Type::Secret(_) | Type::Untrusted(_) => {
+                        format!("{target}.value = isurus_str_inc(cell.value);")
+                    }
+                    Type::Bool => format!(
+                        "if (!isurus_pg_parse_bool(cell.value, &{target})) {{ why = \"column '{col}': not a bool\"; goto fail; }}"
+                    ),
+                    Type::F32 | Type::F64 => format!(
+                        "{{ double n; if (!isurus_pg_parse_f64(cell.value, &n)) {{ why = \"column '{col}': not a number\"; goto fail; }} {target} = ({})n; }}",
+                        self.c_type(ty)
+                    ),
+                    Type::U64 => format!(
+                        "if (!isurus_pg_parse_u64(cell.value, &{target})) {{ why = \"column '{col}': not a u64\"; goto fail; }}"
+                    ),
+                    _ => {
+                        let (lo, hi) = match ty {
+                            Type::U8 => ("0", "UINT8_MAX"),
+                            Type::U32 => ("0", "UINT32_MAX"),
+                            _ => ("INT64_MIN", "INT64_MAX"),
+                        };
+                        format!(
+                            "{{ int64_t n; if (!isurus_pg_parse_i64(cell.value, {lo}, {hi}, &n)) {{ why = \"column '{col}': not a {}\"; goto fail; }} {target} = ({})n; }}",
+                            ty.display(),
+                            self.c_type(ty)
+                        )
+                    }
+                };
+                out.push_str(&format!(
+                    "    switch (isurus_pg_row_cell(row, \"{col}\", &cell)) {{\n    case 1: why = \"column '{col}': not in the row\"; goto fail;\n    case 2: why = \"column '{col}': appears more than once\"; goto fail;\n    default: break;\n    }}\n"
+                ));
+                if optional {
+                    let opt = self.c_type(&field.ty);
+                    let inner = self.c_type(ty);
+                    out.push_str(&format!(
+                        "    if (cell.is_some) {{\n        {inner} value;\n        memset(&value, 0, sizeof(value));\n        {set}\n        {slot} = {opt}_some(value);\n    }} else {{\n        {slot} = {opt}_none();\n    }}\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "    if (!cell.is_some) {{ why = \"column '{col}': NULL in a non-opt field\"; goto fail; }}\n    {set}\n"
+                    ));
+                }
+            }
+            out.push_str(&format!("    return {res}_ok(out);\n"));
+            if !s.fields.is_empty() {
+                out.push_str("fail:\n");
+                for field in s.fields.iter().filter(|f| self.ty_needs_rc(&f.ty)) {
+                    let fct = self.c_type(&field.ty);
+                    out.push_str(&format!("    {fct}_dec(out.{});\n", field.name));
+                }
+                out.push_str(&format!("    return {res}_err(why);\n"));
+            }
+            out.push_str("}\n");
+        }
+        out
+    }
+
+    /// The C type of a managed value that a call statement drops on the floor.
+    /// Only calls that are known to return an owned value: program functions and
+    /// the PostgreSQL built-ins.
+    fn discarded_call_owner(&self, expr: &Expr, f: &FnDecl) -> Option<String> {
+        let call = match &expr.kind {
+            ExprKind::Try(inner) => &inner.kind,
+            kind => kind,
+        };
+        let ExprKind::Call { callee, .. } = call else {
+            return None;
+        };
+        let owned = self.is_pg_builtin(callee, f)
+            || (self.module.functions.iter().any(|fun| fun.name == *callee && !fun.is_extern)
+                && !f.params.iter().any(|p| p.name == *callee)
+                && !self.fn_locals.contains(callee.as_str()));
+        let ty = self.type_info.expr_types.get(&expr.span)?;
+        (owned && *ty != Type::Str && self.is_managed_ty(ty)).then(|| self.c_type(ty))
     }
 
     fn pqc_builtin(&mut self, name: &str, f: &FnDecl) -> Option<pqc::Builtin> {
@@ -3277,6 +3385,20 @@ impl<'a> CGen<'a> {
         for t in self.type_info.let_types.values() {
             visit(t, &mut seen, &mut ordered);
         }
+        if self.type_info.uses_pg {
+            for name in pg::BUILTINS {
+                let builtin = pg::builtin(name).expect("registered PostgreSQL builtin");
+                for ty in builtin.params.iter().chain(std::iter::once(&builtin.ret)) {
+                    visit(ty, &mut seen, &mut ordered);
+                }
+            }
+            for s in &self.module.structs {
+                if s.derives.iter().any(|d| d == pg::DERIVE) {
+                    let res_ty = Type::Res(Box::new(Type::Named(s.name.clone())), Box::new(Type::Str));
+                    visit(&res_ty, &mut seen, &mut ordered);
+                }
+            }
+        }
         for name in pqc::BUILTINS {
             let builtin = pqc::builtin(name).expect("registered PQC builtin");
             for ty in builtin.params.iter().chain(std::iter::once(&builtin.ret)) {
@@ -4640,11 +4762,21 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             );
             pqc_sources.push_str(include_str!("../runtime/isurus_live_net_bridge.h"));
             pqc_sources.push_str(
-                "static inline isurus_res_str_str isurus_stdlib_pg_query(isurus_str host, int64_t port, isurus_str user, isurus_str db, isurus_str sql) { int ok = 0; char* s = isurus_live_pg_query_str(host, port, user, db, sql, &ok); isurus_str out = s ? isurus_str_own(s) : \"out of memory\"; return ok ? isurus_res_str_str_ok(out) : isurus_res_str_str_err(out); }\n\
+                "static inline isurus_res_str_str isurus_stdlib_pg_query(isurus_str host, int64_t port, isurus_str user, isurus_str db, isurus_str sql) { if (!isurus_policy_host_allowed(host)) return isurus_res_str_str_err(\"pg_query: host is not in [policy].allow_hosts\"); int ok = 0; char* s = isurus_live_pg_query_str(host, port, user, db, sql, &ok); isurus_str out = s ? isurus_str_own(s) : \"out of memory\"; return ok ? isurus_res_str_str_ok(out) : isurus_res_str_str_err(out); }\n\
                  static inline isurus_res_str_str isurus_stdlib_redis_cmd(isurus_str host, int64_t port, isurus_str cmd, isurus_str key, isurus_str val) { int ok = 0; char* s = isurus_live_redis_cmd_str(host, port, cmd, key, val, &ok); isurus_str out = s ? isurus_str_own(s) : \"out of memory\"; return ok ? isurus_res_str_str_ok(out) : isurus_res_str_str_err(out); }\n\
                  static inline isurus_res_str_str isurus_stdlib_http_live_request(isurus_str host, int64_t port, isurus_str method, isurus_str path, isurus_str body) { int ok = 0; char* s = isurus_live_http_req_str(host, port, method, path, NULL, body, &ok); isurus_str out = s ? isurus_str_own(s) : \"out of memory\"; return ok ? isurus_res_str_str_ok(out) : isurus_res_str_str_err(out); }\n\
                  static inline isurus_res_str_str isurus_stdlib_http_live_post_json(isurus_str host, int64_t port, isurus_str path, isurus_str body) { int ok = 0; char* s = isurus_live_http_req_str(host, port, \"POST\", path, \"Content-Type: application/json\\r\\n\", body, &ok); isurus_str out = s ? isurus_str_own(s) : \"out of memory\"; return ok ? isurus_res_str_str_ok(out) : isurus_res_str_str_err(out); }\n"
             );
+        }
+        if self.type_info.uses_pg {
+            pqc_sources.push_str(
+                "#if defined(__clang__)\n#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Wunused-function\"\n#endif\n",
+            );
+            pqc_sources.push_str(include_str!("../runtime/isurus_pg_wire.h"));
+            pqc_sources.push_str(include_str!("../runtime/isurus_pg_driver.h"));
+            pqc_sources.push_str(include_str!("../runtime/isurus_pg_glue.h"));
+            pqc_sources.push_str(&self.emit_row_derives());
+            pqc_sources.push_str("#if defined(__clang__)\n#pragma clang diagnostic pop\n#endif\n");
         }
         if self.emits_async_runtime {
             let async_hdr = include_str!("../runtime/isurus_async_runtime.h")
@@ -6230,6 +6362,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 let pqc_builtin = self.pqc_builtin(callee, f);
                 let c_callee = match callee.as_str() {
                     _ if pqc_builtin.is_some() => format!("isurus_{callee}"),
+                    name if self.is_pg_builtin(name, f) => format!("isurus_stdlib_{name}"),
                     "print" => "isurus_print".to_string(),
                     "print_i64" => "isurus_print_i64".to_string(),
                     "print_bool" => "isurus_print_bool".to_string(),
@@ -6707,6 +6840,11 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         "{}{{ isurus_str {} = {}; isurus_str_dec({}); }}\n",
                         pad, tmp, expr_c, tmp
                     ));
+                } else if let Some(ct) = self.discarded_call_owner(expr, f) {
+                    // `f()?` or `pg_exec(...)` as a statement still owns the value.
+                    self.out.push_str(&format!("{pad}{ct}_dec({expr_c});\n"));
+                } else if matches!(expr.kind, ExprKind::Try(_)) {
+                    self.out.push_str(&format!("{pad}(void){expr_c};\n"));
                 } else {
                     self.out.push_str(&format!("{}{};\n", pad, expr_c));
                 }
@@ -7256,6 +7394,14 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 }
                 if self.pqc_builtin(callee, f).is_some() {
                     return format!("isurus_{callee}({})", ac.join(", "));
+                }
+                if callee == "pg_text" && self.is_pg_builtin(callee, f) {
+                    let tainted = args
+                        .first()
+                        .and_then(|a| self.type_info.expr_types.get(&a.span))
+                        .is_some_and(|t| matches!(t, Type::Untrusted(_)));
+                    let value = if tainted { format!("({}).value", ac[0]) } else { ac[0].clone() };
+                    return format!("isurus_stdlib_pg_text({value})");
                 }
                 let is_intrinsic = matches!(
                     callee.as_str(),
@@ -7959,6 +8105,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         self.emits_live_net = true;
                         "isurus_stdlib_pg_query".to_string()
                     }
+                    name if self.is_pg_builtin(name, f) => format!("isurus_stdlib_{name}"),
                     "redis_cmd" => {
                         self.emits_live_net = true;
                         "isurus_stdlib_redis_cmd".to_string()

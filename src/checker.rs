@@ -510,6 +510,12 @@ pub struct TypeInfo {
     pub closure_captures: HashMap<Span, Vec<CaptureInfo>>,
     /// For `a.b.c = x`, the struct that declares the last field, by statement.
     pub field_assign_owners: HashMap<Span, String>,
+    /// The program uses the PostgreSQL built-ins, so C needs their types and driver.
+    pub uses_pg: bool,
+    /// Program functions that have the name of a PostgreSQL built-in.
+    pub pg_shadowed: HashSet<String>,
+    /// A built-in PostgreSQL type name that the program declares itself.
+    pub pg_taken_type: Option<&'static str>,
 }
 
 fn subst_self_ty(ty: &Type, target: &Type) -> Type {
@@ -555,6 +561,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
     let mut opaque_types: HashSet<String> = HashSet::new();
     let mut variadic_fns: HashSet<String> = HashSet::new();
     let pqc_structs = crate::pqc::structs();
+    let pg_structs = crate::pg::structs();
 
     for ot in &module.opaque_types {
         opaque_types.insert(ot.name.clone());
@@ -610,6 +617,27 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
         }
     }
 
+    for s in &pg_structs {
+        if crate::pg::is_taken(module, &s.name) {
+            type_info.pg_taken_type = crate::pg::TYPES.iter().find(|t| **t == s.name).copied();
+        } else {
+            structs.insert(s.name.clone(), s);
+        }
+    }
+    type_info.pg_shadowed = module
+        .functions
+        .iter()
+        .filter(|f| crate::pg::BUILTINS.contains(&f.name.as_str()))
+        .map(|f| f.name.clone())
+        .collect();
+    type_info.uses_pg = type_info.pg_taken_type.is_none()
+        && (module.structs.iter().any(|s| {
+            s.derives.iter().any(|d| d == crate::pg::DERIVE)
+                || s.fields.iter().any(|f| crate::pg::mentions_type(&f.ty))
+        }) || module.functions.iter().any(|f| {
+            crate::pg::mentions_type(&f.ret_ty) || f.params.iter().any(|p| crate::pg::mentions_type(&p.ty))
+        }));
+
     // Validate struct field types and enum variant payload types
     for s in &module.structs {
         for f in &s.fields {
@@ -643,6 +671,14 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
     let type_graph = TypeGraph::new(module);
 
     // Builtins
+    for name in crate::pg::BUILTINS {
+        let builtin = crate::pg::builtin(name).expect("registered PostgreSQL builtin");
+        fns.insert(name.into(), FnSig {
+            params: builtin.params,
+            ret: builtin.ret,
+            uses: if builtin.net { vec!["Net".into()] } else { vec![] },
+        });
+    }
     for name in crate::pqc::BUILTINS {
         let builtin = crate::pqc::builtin(name).expect("registered PQC builtin");
         fns.insert(name.into(), FnSig {
@@ -2893,6 +2929,18 @@ fn is_json_field_type(
     }
 }
 
+fn is_row_field_type(ty: &Type) -> bool {
+    let scalar = |ty: &Type| match ty {
+        Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool | Type::Str => true,
+        Type::Secret(inner) | Type::Untrusted(inner) => **inner == Type::Str,
+        _ => false,
+    };
+    match ty {
+        Type::Opt(inner) => scalar(inner),
+        other => scalar(other),
+    }
+}
+
 fn contains_secret_deep(ty: &Type) -> bool {
     if crate::pqc::contains_secret(ty) {
         return true;
@@ -2990,12 +3038,14 @@ fn check_and_register_derives(
         }
         let (mut has_json, mut has_eq, mut has_clone, mut has_debug) =
             (false, false, false, false);
+        let mut has_row = false;
         for d in &s.derives {
             match d.as_str() {
                 "Json" => has_json = true,
                 "Eq" => has_eq = true,
                 "Clone" => has_clone = true,
                 "Debug" => has_debug = true,
+                "Row" => has_row = true,
                 _ => {
                     diags.push(
                         Diagnostic::new(
@@ -3005,9 +3055,51 @@ fn check_and_register_derives(
                             s.span.col,
                             format!("unknown derive '{}' on struct '{}'", d, s.name),
                         )
-                        .with_patch("supported derives: Json, Eq, Clone, Debug"),
+                        .with_patch("supported derives: Json, Eq, Clone, Debug, Row"),
                     );
                 }
+            }
+        }
+
+        if has_row {
+            let mut valid = true;
+            let mut reject = |span: Span, message: String| {
+                valid = false;
+                diags.push(Diagnostic::new("E202_TYPE_MISMATCH", file, span.line, span.col, message));
+            };
+            if s.is_linear {
+                reject(s.span, format!("#[derive(Row)] is not supported on linear struct '{}'", s.name));
+            }
+            if !s.type_params.is_empty() {
+                reject(s.span, format!("#[derive(Row)] is not supported on generic struct '{}'", s.name));
+            }
+            if crate::pg::TYPES.iter().any(|t| crate::pg::is_taken(module, t)) {
+                reject(s.span, "#[derive(Row)] needs the built-in types PgParam, PgRow and PgRows; rename the program's type".to_string());
+            }
+            for f in &s.fields {
+                if !is_row_field_type(&f.ty) {
+                    reject(
+                        f.span,
+                        format!(
+                            "#[derive(Row)] field '{}.{}' has unsupported type '{}' (supported: i64, u8, u32, u64, f32, f64, bool, str, secret[str], untrusted[str], and opt of these)",
+                            s.name, f.name, f.ty.display()
+                        ),
+                    );
+                }
+            }
+            if valid {
+                register_derived_fn(
+                    file,
+                    s.span,
+                    format!("{}_from_row", s.name),
+                    FnSig {
+                        params: vec![Type::Named(crate::pg::ROW.into())],
+                        ret: Type::Res(Box::new(Type::Named(s.name.clone())), Box::new(Type::Str)),
+                        uses: vec![],
+                    },
+                    fns,
+                    diags,
+                );
             }
         }
 
@@ -5574,6 +5666,14 @@ impl<'a> FnChecker<'a> {
                     }
                     Some(info.ty)
                 } else if let Some(sig) = self.fns.get(name) {
+                    if crate::pg::BUILTINS.contains(&name.as_str()) && !self.type_info.pg_shadowed.contains(name) {
+                        self.err_patch(
+                            expr.span,
+                            "E202_TYPE_MISMATCH",
+                            format!("built-in '{name}' cannot be used as a value"),
+                            "call it directly, or wrap it in your own function",
+                        );
+                    }
                     let mut uses = sig.uses.clone();
                     uses.sort();
                     uses.dedup();
@@ -6473,6 +6573,19 @@ impl<'a> FnChecker<'a> {
                     return None;
                 };
 
+                let pg_builtin = crate::pg::BUILTINS.contains(&callee.as_str())
+                    && !self.type_info.pg_shadowed.contains(callee);
+                if pg_builtin {
+                    match self.type_info.pg_taken_type {
+                        Some(name) => self.err(
+                            expr.span,
+                            "E202_TYPE_MISMATCH",
+                            format!("'{name}' is a built-in type used by '{callee}'; rename the program's type"),
+                        ),
+                        None => self.type_info.uses_pg = true,
+                    }
+                }
+
                 let is_var = self.variadic_fns.contains(callee);
                 let arity_bad = if is_var { args.len() < sig.params.len() } else { args.len() != sig.params.len() };
                 if arity_bad {
@@ -6494,6 +6607,10 @@ impl<'a> FnChecker<'a> {
                     }
                     for (i, (arg, exp)) in args.iter().zip(sig.params.iter()).enumerate() {
                         if let Some(actual) = self.check_expr(arg, Some(exp)) {
+                            // A query parameter may be trusted or untrusted text.
+                            if pg_builtin && callee == "pg_text" && actual == Type::Str {
+                                continue;
+                            }
                             if matches!(actual, Type::Secret(_)) && !matches!(exp, Type::Secret(_)) {
                                 let is_leak_sink = matches!(
                                     callee.as_str(),
@@ -6512,6 +6629,9 @@ impl<'a> FnChecker<'a> {
                                         | "http_get"
                                         | "http_post"
                                         | "pg_query"
+                                        | "pg_pool"
+                                        | "pg_exec"
+                                        | "pg_text"
                                         | "redis_cmd"
                                         | "http_live_request"
                                         | "http_live_post_json"
@@ -6564,6 +6684,8 @@ impl<'a> FnChecker<'a> {
                                         | "http_get"
                                         | "http_post"
                                         | "pg_query"
+                                        | "pg_pool"
+                                        | "pg_exec"
                                         | "redis_cmd"
                                         | "http_live_request"
                                         | "http_live_post_json"
