@@ -7162,6 +7162,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     format!("(({fn_ct}){{ .fn = {wname}, .env = NULL }})")
                 } else if !self.fn_locals.contains(s)
                     && !f.params.iter().any(|p| p.name == *s)
+                    // A local that shadows a function name is not a function reference.
+                    && !self.type_info.expr_types.get(&expr.span).is_some_and(|t| !matches!(t, Type::Fn(..)))
                     && self.module.functions.iter().any(|fun| fun.name == *s)
                 {
                     let target_fn = self.module.functions.iter().find(|fun| fun.name == *s).unwrap().clone();
