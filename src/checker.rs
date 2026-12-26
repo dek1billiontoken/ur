@@ -3985,22 +3985,7 @@ impl<'a> FnChecker<'a> {
                 else_body,
                 ..
             } => {
-                if let Some(t) = self.check_expr(cond, Some(&Type::Bool)) {
-                    if matches!(t, Type::Secret(_)) {
-                        self.err_patch(
-                            cond.span,
-                            "E217_SECRET_IN_CONTROL_FLOW",
-                            format!("secret value of type {} cannot be used in an if condition (timing side-channel)", t.display()),
-                            "use ct_eq(...) or explicitly call declassify(...) only after constant-time checks",
-                        );
-                    } else if t != Type::Bool {
-                        self.err(
-                            cond.span,
-                            "E202_TYPE_MISMATCH",
-                            format!("if condition must be bool, got {}", t.display()),
-                        );
-                    }
-                }
+                self.check_if_condition(cond);
                 let base_intervals = self.intervals.clone();
 
                 self.scopes.push(HashMap::new());
@@ -8271,6 +8256,11 @@ impl<'a> FnChecker<'a> {
                 self.loop_depth = saved_loop_depth;
                 Some(Type::Fn(resolved_params, Box::new(resolved_ret), uses.clone()))
             }
+            ExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => self.check_if_expr(expr.span, cond, then_expr, else_expr, expected),
             ExprKind::MatchExpr { scrutinee, arms } => {
                 let scrut_ty = self.check_expr(scrutinee, None)?;
                 if matches!(scrut_ty, Type::Secret(_)) {
@@ -8342,6 +8332,81 @@ impl<'a> FnChecker<'a> {
 
                 self.check_exhaustiveness(&scrut_ty, expr.span, &covered, has_wildcard);
                 result_ty
+            }
+        }
+    }
+
+    /// Checks `if` in value position with the same rules as the statement form:
+    /// no secret condition, and both branches are checked for moves and capabilities.
+    fn check_if_expr(
+        &mut self,
+        span: Span,
+        cond: &Expr,
+        then_expr: &Expr,
+        else_expr: &Expr,
+        expected: Option<&Type>,
+    ) -> Option<Type> {
+        self.check_if_condition(cond);
+        let base = self.intervals.clone();
+        let then_ty = self.check_branch(cond, false, then_expr, expected);
+        self.intervals = base.clone();
+        let else_ty = self.check_branch(cond, true, else_expr, then_ty.as_ref().or(expected));
+        self.intervals = base;
+        let (then_ty, else_ty) = (then_ty?, else_ty?);
+        if then_ty != else_ty {
+            self.err(
+                span,
+                "E202_TYPE_MISMATCH",
+                format!(
+                    "if branch type mismatch: expected {}, got {}",
+                    then_ty.display(),
+                    else_ty.display()
+                ),
+            );
+        } else if then_ty == Type::Unit {
+            self.err_patch(
+                span,
+                "E202_TYPE_MISMATCH",
+                "an if expression needs branches that produce a value",
+                "use an 'if' statement",
+            );
+        }
+        Some(then_ty)
+    }
+
+    fn check_branch(
+        &mut self,
+        cond: &Expr,
+        negated: bool,
+        branch: &Expr,
+        expected: Option<&Type>,
+    ) -> Option<Type> {
+        self.scopes.push(HashMap::new());
+        self.intervals.push(HashMap::new());
+        if let Some((name, iv)) = self.narrow_cond(cond, negated) {
+            self.set_interval(name, Some(iv));
+        }
+        let ty = self.check_expr(branch, expected);
+        self.intervals.pop();
+        self.scopes.pop();
+        ty
+    }
+
+    fn check_if_condition(&mut self, cond: &Expr) {
+        if let Some(t) = self.check_expr(cond, Some(&Type::Bool)) {
+            if matches!(t, Type::Secret(_)) {
+                self.err_patch(
+                    cond.span,
+                    "E217_SECRET_IN_CONTROL_FLOW",
+                    format!("secret value of type {} cannot be used in an if condition (timing side-channel)", t.display()),
+                    "use ct_eq(...) or explicitly call declassify(...) only after constant-time checks",
+                );
+            } else if t != Type::Bool {
+                self.err(
+                    cond.span,
+                    "E202_TYPE_MISMATCH",
+                    format!("if condition must be bool, got {}", t.display()),
+                );
             }
         }
     }
@@ -9020,6 +9085,15 @@ fn collect_free_vars_expr(expr: &Expr, bound: &HashSet<String>, out: &mut Vec<St
         }
         ExprKind::EnumLit { payload: Some(inner), .. } => {
             collect_free_vars_expr(inner, bound, out);
+        }
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_free_vars_expr(cond, bound, out);
+            collect_free_vars_expr(then_expr, bound, out);
+            collect_free_vars_expr(else_expr, bound, out);
         }
         ExprKind::MatchExpr { scrutinee, arms } => {
             collect_free_vars_expr(scrutinee, bound, out);

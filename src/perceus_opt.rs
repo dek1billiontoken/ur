@@ -512,6 +512,14 @@ impl<'a> EscapeCtx<'a> {
             } if matches!(method.as_str(), "get" | "at") => {
                 self.collect_expr_param_sources(receiver, out);
             }
+            ExprKind::If {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.collect_expr_param_sources(then_expr, out);
+                self.collect_expr_param_sources(else_expr, out);
+            }
             ExprKind::MatchExpr { arms, .. } => {
                 for arm in arms {
                     self.collect_expr_param_sources(&arm.expr, out);
@@ -782,6 +790,15 @@ impl<'a> EscapeCtx<'a> {
                 self.visit_expr(object, escaping);
                 self.visit_expr(index, false);
             }
+            ExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.visit_expr(cond, false);
+                self.visit_expr(then_expr, escaping);
+                self.visit_expr(else_expr, escaping);
+            }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 let mut scr_params = HashSet::new();
                 self.collect_expr_param_sources(scrutinee, &mut scr_params);
@@ -1023,6 +1040,15 @@ fn collect_free_vars_in_expr(
                 }
             }
         }
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_free_vars_in_expr(cond, bound, free);
+            collect_free_vars_in_expr(then_expr, bound, free);
+            collect_free_vars_in_expr(else_expr, bound, free);
+        }
         ExprKind::MatchExpr { scrutinee, arms } => {
             collect_free_vars_in_expr(scrutinee, bound, free);
             for arm in arms {
@@ -1224,6 +1250,15 @@ fn collect_loop_hints_in_expr(
                 if let FStrPart::Expr(e) = part {
                     collect_loop_hints_in_expr(fn_name, e, borrowed_params, in_loop, seen, hints);
                 }
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            for e in [cond, then_expr, else_expr] {
+                collect_loop_hints_in_expr(fn_name, e, borrowed_params, in_loop, seen, hints);
             }
         }
         ExprKind::MatchExpr { scrutinee, arms } => {

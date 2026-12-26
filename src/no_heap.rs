@@ -629,6 +629,15 @@ impl<'a> NoHeapChecker<'a> {
                     self.check_expr(fn_name, p);
                 }
             }
+            ExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.check_expr(fn_name, cond);
+                self.check_expr(fn_name, then_expr);
+                self.check_expr(fn_name, else_expr);
+            }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 self.check_expr(fn_name, scrutinee);
                 for arm in arms {

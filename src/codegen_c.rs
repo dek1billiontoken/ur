@@ -686,6 +686,15 @@ impl<'a> CGen<'a> {
             ExprKind::OptSome(inner) | ExprKind::ResOk(inner) | ExprKind::ResErr(inner) => {
                 self.expr_is_pure_leaf(inner)
             }
+            ExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.expr_is_pure_leaf(cond)
+                    && self.expr_is_pure_leaf(then_expr)
+                    && self.expr_is_pure_leaf(else_expr)
+            }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 self.expr_is_pure_leaf(scrutinee)
                     && arms.iter().all(|a| self.expr_is_pure_leaf(&a.expr))
@@ -8503,6 +8512,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     .cloned()
                     .unwrap_or_else(|| Type::Vec(Box::new(Type::I64)));
                 let oc = self.emit_expr(object, f, indent, prelude);
+                let oc = self.release_indexed_temporary(object, &obj_ty, oc, &pad, prelude);
                 let ic = self.emit_expr(index, f, indent, prelude);
                 if matches!(obj_ty, Type::Vec(_)) && self.range_plan.can_elide_bounds(expr.span) {
                     format!("{}_at_unchecked({}, {})", self.c_type(&obj_ty), oc, ic)
@@ -9067,6 +9077,29 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     format!("(({fn_ct}){{ .fn = {cname}, .env = (void*){env_tmp} }})")
                 }
             }
+            // Each branch retains what it borrows, so the result is always owned
+            // and `collect_returned_vars` need not look inside.
+            ExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let res_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&expr.span)
+                    .cloned()
+                    .unwrap_or(Type::I64);
+                let rct = self.c_type(&res_ty);
+                let cc = self.emit_expr(cond, f, indent, prelude);
+                let rtmp = self.fresh_tmp("ifres");
+                prelude.push_str(&format!("{pad}{rct} {rtmp};\n{pad}if ({cc}) {{\n"));
+                self.emit_branch_value(then_expr, &res_ty, &rtmp, f, indent + 1, prelude);
+                prelude.push_str(&format!("{pad}}} else {{\n"));
+                self.emit_branch_value(else_expr, &res_ty, &rtmp, f, indent + 1, prelude);
+                prelude.push_str(&format!("{pad}}}\n"));
+                rtmp
+            }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 let scrut_ty = self
                     .type_info
@@ -9195,6 +9228,56 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             }
             ExprKind::Range { .. } => "0".to_string(),
         }
+    }
+
+    /// Indexing the vector an `if` expression made must release it afterwards.
+    /// Only for elements that are copied out: a counted element borrowed from
+    /// the vector has to stay valid for as long as its consumer needs it.
+    fn release_indexed_temporary(
+        &mut self,
+        object: &Expr,
+        ty: &Type,
+        value: String,
+        pad: &str,
+        prelude: &mut String,
+    ) -> String {
+        let copied = matches!(ty, Type::Vec(elem) if !self.is_managed_ty(elem));
+        if !copied || !matches!(object.kind, ExprKind::If { .. }) {
+            return value;
+        }
+        let ct = self.c_type(ty);
+        let tmp = self.fresh_tmp("stmp");
+        prelude.push_str(&format!("{pad}{ct} {tmp} = {value};\n"));
+        if let Some(top) = self.temp_drops.last_mut() {
+            top.push((tmp.clone(), ct));
+        }
+        tmp
+    }
+
+    /// Evaluates one branch of an `if` expression into `result`, with its own
+    /// temporaries, so that only the taken branch runs.
+    fn emit_branch_value(
+        &mut self,
+        branch: &Expr,
+        ty: &Type,
+        result: &str,
+        f: &FnDecl,
+        indent: usize,
+        prelude: &mut String,
+    ) {
+        let pad = "    ".repeat(indent);
+        self.begin_temp_drops();
+        let mut branch_pre = String::new();
+        let value = self.emit_expr(branch, f, indent, &mut branch_pre);
+        prelude.push_str(&branch_pre);
+        let immortal = *ty == Type::Str && self.is_immortal_str_expr(&branch.kind);
+        if self.is_managed_ty(ty) && Self::is_borrowed_alias(&branch.kind) && !immortal {
+            let ct = self.c_type(ty);
+            prelude.push_str(&format!("{pad}{result} = {ct}_inc({value});\n"));
+        } else {
+            prelude.push_str(&format!("{pad}{result} = {value};\n"));
+        }
+        self.emit_temp_drops_into(prelude, indent);
     }
 
     fn emit_bit_count(&self, expr: &Expr, value: &str) -> String {

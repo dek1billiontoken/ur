@@ -2119,6 +2119,49 @@ impl<'a> Parser<'a> {
         args
     }
 
+    /// `if` in value position. Each branch is one expression and `else` is required.
+    fn parse_if_expr(&mut self) -> Option<Expr> {
+        let span = self.advance().span;
+        let cond = self.parse_expr_no_struct()?;
+        let then_expr = self.parse_branch_expr()?;
+        if self.peek().kind != TokenKind::Else {
+            let sp = self.peek().span;
+            self.err(sp, "an if expression needs an 'else' branch");
+            return None;
+        }
+        self.advance();
+        let else_expr = if self.peek().kind == TokenKind::If {
+            self.parse_if_expr()?
+        } else {
+            self.parse_branch_expr()?
+        };
+        Some(Expr {
+            kind: ExprKind::If {
+                cond: Box::new(cond),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            },
+            span,
+        })
+    }
+
+    fn parse_branch_expr(&mut self) -> Option<Expr> {
+        if !self.expect(TokenKind::LBrace, "'{'") {
+            return None;
+        }
+        // Inside braces a struct literal cannot be mistaken for a block.
+        let prev = std::mem::replace(&mut self.no_struct_lit, false);
+        let expr = self.parse_expr();
+        self.no_struct_lit = prev;
+        if !self.expect(
+            TokenKind::RBrace,
+            "'}' (each branch of an if expression is a single expression)",
+        ) {
+            return None;
+        }
+        expr
+    }
+
     fn parse_primary(&mut self) -> Option<Expr> {
         let tok = self.peek().clone();
         match tok.kind {
@@ -2442,6 +2485,7 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
+            TokenKind::If => self.parse_if_expr(),
             TokenKind::Match => {
                 self.advance();
                 let scrutinee = self.parse_expr_no_struct()?;
@@ -2692,7 +2736,7 @@ fn operand_to_string(expr: &Expr, prec: u8, is_right: bool) -> String {
         ExprKind::Binary { op, .. } => {
             op.precedence() < prec || (is_right && op.precedence() == prec)
         }
-        ExprKind::MatchExpr { .. } | ExprKind::Closure { .. } => true,
+        ExprKind::If { .. } | ExprKind::MatchExpr { .. } | ExprKind::Closure { .. } => true,
         _ => false,
     };
     if needs_parens {
@@ -2708,6 +2752,7 @@ fn postfix_base_to_string(expr: &Expr) -> String {
         ExprKind::Binary { .. }
         | ExprKind::Unary { .. }
         | ExprKind::Cast { .. }
+        | ExprKind::If { .. }
         | ExprKind::MatchExpr { .. }
         | ExprKind::Closure { .. } => parenthesized(expr),
         _ => expr_to_string(expr),
@@ -2868,6 +2913,21 @@ pub fn expr_to_string(expr: &Expr) -> String {
         ExprKind::ResErr(inner) => format!("Err({})", expr_to_string(inner)),
         ExprKind::Try(inner) => format!("{}?", postfix_base_to_string(inner)),
         ExprKind::Closure { .. } => crate::fmt::closure_to_string(expr),
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let tail = match else_expr.kind {
+                ExprKind::If { .. } => expr_to_string(else_expr),
+                _ => format!("{{ {} }}", expr_to_string(else_expr)),
+            };
+            format!(
+                "if {} {{ {} }} else {tail}",
+                expr_to_string(cond),
+                expr_to_string(then_expr)
+            )
+        }
         ExprKind::MatchExpr { scrutinee, arms } => {
             let a: Vec<String> = arms
                 .iter()

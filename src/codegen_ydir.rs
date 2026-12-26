@@ -283,6 +283,7 @@ fn expr_fallback_reason(expr: &Expr) -> Option<String> {
         ExprKind::Range { start, end, .. } => {
             expr_fallback_reason(start).or_else(|| expr_fallback_reason(end))
         }
+        ExprKind::If { .. } => Some("if expression".to_string()),
         ExprKind::MatchExpr { scrutinee, arms } => expr_fallback_reason(scrutinee)
             .or_else(|| arms.iter().find_map(|a| expr_fallback_reason(&a.expr))),
         ExprKind::Closure {
@@ -803,6 +804,7 @@ fn emit_expr(expr: &Expr) -> Result<String, YdirError> {
             "{{\"kind\":\"try\",\"expr\":{}}}",
             emit_expr(inner)?
         )),
+        ExprKind::If { .. } => Err(YdirError::Unsupported("if expression".to_string())),
         ExprKind::MatchExpr { scrutinee, arms } => {
             let mut arms_json = Vec::with_capacity(arms.len());
             for arm in arms {

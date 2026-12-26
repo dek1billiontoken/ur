@@ -1001,6 +1001,15 @@ fn rewrite_expr(expr: &mut Expr, map: &RenameMap, scopes: &mut Vec<HashSet<Strin
             rewrite_expr(start, map, scopes);
             rewrite_expr(end, map, scopes);
         }
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            rewrite_expr(cond, map, scopes);
+            rewrite_expr(then_expr, map, scopes);
+            rewrite_expr(else_expr, map, scopes);
+        }
         ExprKind::MatchExpr { scrutinee, arms } => {
             rewrite_expr(scrutinee, map, scopes);
             for arm in arms {

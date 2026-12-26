@@ -747,6 +747,12 @@ pub enum ExprKind {
     ResOk(Box<Expr>),
     ResErr(Box<Expr>),
     Try(Box<Expr>),
+    /// `if a { x } else { y }` as a value. `else if` nests in `else_expr`.
+    If {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
     MatchExpr {
         scrutinee: Box<Expr>,
         arms: Vec<MatchExprArm>,

@@ -187,6 +187,15 @@ fn subst_expr(expr: &mut Expr, subst: &HashMap<String, Type>) {
                 subst_stmt(st, subst);
             }
         }
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            subst_expr(cond, subst);
+            subst_expr(then_expr, subst);
+            subst_expr(else_expr, subst);
+        }
         ExprKind::MatchExpr { scrutinee, arms } => {
             subst_expr(scrutinee, subst);
             for arm in arms {
@@ -319,6 +328,7 @@ impl MonoCtx {
             ExprKind::Bool(_) => Some(Type::Bool),
             ExprKind::Str(_) => Some(Type::Str),
             ExprKind::Ident(n) => env.get(n).cloned(),
+            ExprKind::If { then_expr, .. } => self.infer_quick_type(then_expr, env),
             ExprKind::StructLit {
                 name, type_args, ..
             } => {
@@ -874,6 +884,15 @@ impl MonoCtx {
                 for st in body {
                     self.rewrite_stmt(st, &mut inner_env, Some(&ret_clone));
                 }
+            }
+            ExprKind::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.rewrite_expr(cond, env, Some(&Type::Bool));
+                self.rewrite_expr(then_expr, env, expected_ty);
+                self.rewrite_expr(else_expr, env, expected_ty);
             }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 self.rewrite_expr(scrutinee, env, None);

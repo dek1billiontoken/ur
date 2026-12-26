@@ -53,6 +53,15 @@ pub(crate) fn each_child(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             f(start);
             f(end);
         }
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            f(cond);
+            f(then_expr);
+            f(else_expr);
+        }
         ExprKind::MatchExpr { scrutinee, arms } => {
             f(scrutinee);
             for arm in arms {

@@ -1284,7 +1284,7 @@ fn fmt_operand(expr: &Expr, prec: u8, is_right: bool) -> String {
         ExprKind::Binary { op, .. } => {
             op.precedence() < prec || (is_right && op.precedence() == prec)
         }
-        ExprKind::MatchExpr { .. } | ExprKind::Closure { .. } => true,
+        ExprKind::If { .. } | ExprKind::MatchExpr { .. } | ExprKind::Closure { .. } => true,
         _ => false,
     };
     if needs_parens {
@@ -1298,6 +1298,7 @@ fn fmt_postfix_base(expr: &Expr) -> String {
     match &expr.kind {
         ExprKind::Binary { .. }
         | ExprKind::Unary { .. }
+        | ExprKind::If { .. }
         | ExprKind::MatchExpr { .. }
         | ExprKind::Closure { .. } => format!("({})", fmt_expr(expr)),
         _ => fmt_expr(expr),
@@ -1415,6 +1416,21 @@ fn fmt_expr(expr: &Expr) -> String {
         ExprKind::ResErr(inner) => format!("Err({})", fmt_expr(inner)),
         ExprKind::Try(inner) => format!("{}?", fmt_postfix_base(inner)),
         ExprKind::Closure { .. } => closure_to_string(expr),
+        ExprKind::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let tail = match else_expr.kind {
+                ExprKind::If { .. } => fmt_expr(else_expr),
+                _ => format!("{{ {} }}", fmt_expr(else_expr)),
+            };
+            format!(
+                "if {} {{ {} }} else {tail}",
+                fmt_expr(cond),
+                fmt_expr(then_expr)
+            )
+        }
         ExprKind::MatchExpr { scrutinee, arms } => {
             let a: Vec<String> = arms
                 .iter()
