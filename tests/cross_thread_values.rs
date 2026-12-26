@@ -28,6 +28,8 @@ fn run_many(name: &str, src: &str, runs: usize, flags: Option<&str>, expected: &
     let exe = d.join(if cfg!(windows) { "app.exe" } else { "app" });
     let mut build = Command::new(env!("CARGO_BIN_EXE_isurus"));
     build.current_dir(&d).args(["build", "main.isr", "-o"]).arg(&exe);
+    // The build cache does not look at C flags.
+    build.env("ISURUS_NO_CACHE", "1");
     if let Some(flags) = flags {
         let inherited = std::env::var("ISURUS_CC_FLAGS").unwrap_or_default();
         build.env("ISURUS_CC_FLAGS", format!("{inherited} {flags}"));

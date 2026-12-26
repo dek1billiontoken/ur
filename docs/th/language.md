@@ -89,6 +89,8 @@ scope {
 
 ทั้งสองรูปแบบรับ `vec`, `map`, `str` รวมถึง struct, enum, `opt`, `res` และ channel ที่บรรจุค่าเหล่านี้ เธรดจะได้ค่าเป็นของตัวเอง การเขียนของฝั่งใดหลัง `spawn` อีกฝั่งจะไม่เห็น และจะไม่มีการคัดลอกข้อมูลจนกว่าจะมีฝั่งหนึ่งเขียน
 
+task หนึ่งตัว `await` ได้ครั้งเดียว `await t` ครั้งแรกจะได้ผลลัพธ์ ครั้งที่สองไม่ว่าผ่าน `t` หรือสำเนาของมัน โปรแกรมจะหยุดพร้อมข้อความ `ISURUS CONCURRENCY FAILURE: task was already awaited` (exit `104`) กรณีสองเธรด await task เดียวกันก็เช่นกัน รวมถึงการ `await t` หลัง `async_timeout_task(t, ms)` หรือ `async_race_2(t, u)` เก็บ task ไว้ใน `vec[Task[T]]` หรือฟิลด์ของ struct ได้ ควร await ทุก task เพราะ task ที่ไม่ถูก await จะเก็บผลลัพธ์ไว้จนโปรแกรมจบ
+
 ```isurus
 let mut v: vec[i64] = [1, 2, 3]
 let t = spawn total(v)

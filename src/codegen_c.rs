@@ -4792,12 +4792,12 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                  static pthread_mutex_t __isurus_global_rt_mu = PTHREAD_MUTEX_INITIALIZER;\n\
                  static pthread_once_t __isurus_global_rt_once = PTHREAD_ONCE_INIT;\n\
                  static inline void __isurus_global_rt_atexit(void) {\n\
+                     int inited;\n\
                      pthread_mutex_lock(&__isurus_global_rt_mu);\n\
-                     if (__isurus_global_rt_inited) {\n\
-                         isurus_async_runtime_shutdown(&__isurus_global_rt, 1);\n\
-                         __isurus_global_rt_inited = 0;\n\
-                     }\n\
+                     inited = __isurus_global_rt_inited;\n\
                      pthread_mutex_unlock(&__isurus_global_rt_mu);\n\
+                     /* Unlocked: a task that spawns while we drain takes this lock. */\n\
+                     if (inited) isurus_async_runtime_shutdown(&__isurus_global_rt, 1);\n\
                  }\n\
                  static inline void __isurus_global_rt_reg_atexit(void) {\n\
                      (void)atexit(__isurus_global_rt_atexit);\n\
@@ -4818,7 +4818,6 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                  static inline void __isurus_global_rt_atexit(void) {\n\
                      if (__isurus_global_rt_inited) {\n\
                          isurus_async_runtime_shutdown(&__isurus_global_rt, 1);\n\
-                         __isurus_global_rt_inited = 0;\n\
                      }\n\
                  }\n\
                  static inline isurus_async_runtime_t* __isurus_get_global_rt(void) {\n\
@@ -9563,8 +9562,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         prelude.push_str(&format!("{}{}->a{} = {};\n", pad, ap, i, val));
                     }
                     prelude.push_str(&format!(
-                        "{}isurus_task_handle_t {} = {{ NULL }};\n{}(void)isurus_async_spawn(__isurus_get_global_rt(), {}, {}, NULL, &{});\n",
-                        pad, th, pad, tid, ap, th
+                        "{}isurus_task_handle_t {} = isurus_async_spawn_or_run(__isurus_get_global_rt(), {}, {});\n",
+                        pad, th, tid, ap
                     ));
                 } else {
                     let mut val = self.emit_expr(inner, f, indent, prelude);
@@ -9594,8 +9593,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         prelude.push_str(&format!("{}{}->v = {};\n", pad, ap, val));
                     }
                     prelude.push_str(&format!(
-                        "{}isurus_task_handle_t {} = {{ NULL }};\n{}(void)isurus_async_spawn(__isurus_get_global_rt(), {}, {}, NULL, &{});\n",
-                        pad, th, pad, tid, ap, th
+                        "{}isurus_task_handle_t {} = isurus_async_spawn_or_run(__isurus_get_global_rt(), {}, {});\n",
+                        pad, th, tid, ap
                     ));
                 }
                 th
@@ -9627,21 +9626,17 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         Type::Task(t) => *t,
                         other => other,
                     };
-                    let hv = if let ExprKind::Ident(ref name) = inner.kind {
-                        name.clone()
-                    } else {
-                        let v = self.emit_expr(inner, f, indent, prelude);
-                        let ht = self.fresh_tmp("ath");
-                        prelude.push_str(&format!("{}isurus_task_handle_t {} = {};\n", pad, ht, v));
-                        ht
-                    };
+                    let v = self.emit_expr(inner, f, indent, prelude);
+                    let ht = self.fresh_tmp("ath");
+                    prelude.push_str(&format!("{}isurus_task_handle_t {} = {};\n", pad, ht, v));
+                    let hv = ht;
                     (hv, rt)
                 };
                 let raw = self.fresh_tmp("araw");
                 let rc = self.fresh_tmp("arc");
                 prelude.push_str(&format!(
-                    "{}void* {} = NULL;\n{}int {} = isurus_async_await(&{}, &{}, -1, NULL);\n{}isurus_task_handle_release(&{});\n",
-                    pad, raw, pad, rc, h_var, raw, pad, h_var
+                    "{}void* {} = NULL;\n{}int {} = isurus_async_await(&{}, &{}, -1, NULL);\n{}if ({} == ISURUS_ASYNC_AWAITED) isurus_task_fail(\"task was already awaited\");\n",
+                    pad, raw, pad, rc, h_var, raw, pad, rc
                 ));
                 if ret_ty == Type::Unit {
                     prelude.push_str(&format!("{}(void){};\n{}(void){};\n", pad, rc, pad, raw));

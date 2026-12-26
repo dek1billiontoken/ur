@@ -102,7 +102,8 @@ typedef enum {
     ISURUS_ASYNC_FULL      =  4,
     ISURUS_ASYNC_EMPTY     =  5,
     ISURUS_ASYNC_SHUTDOWN  =  6,
-    ISURUS_ASYNC_EOF       =  7
+    ISURUS_ASYNC_EOF       =  7,
+    ISURUS_ASYNC_AWAITED = 8
 } isurus_async_status_t;
 
 typedef enum {
@@ -710,41 +711,158 @@ static inline int isurus_async_chan_recv(
 
 typedef void* (*isurus_async_fn)(void* arg, isurus_cancel_token_t* cancel);
 
+/*
+ * A task state is never freed. When its task has finished and its result has
+ * been taken (or given up), the state goes on a free list and `gen` goes up.
+ * A handle is {state, gen}, so an old copy of a handle can always be read
+ * safely and is seen to be used up. The memory held is bounded by the largest
+ * number of tasks that were alive at one time.
+ */
+#ifndef ISURUS_TASK_HANDLE_DEFINED
+#define ISURUS_TASK_HANDLE_DEFINED
+struct isurus_task_state;
 typedef struct {
-    isurus_async_fn        fn;
-    void*                  arg;
-    isurus_cancel_token_t* cancel_tok;
-    isurus_async_mutex_t   mu;
-    isurus_async_cond_t    done_cv;
-    int                    status;
-    void*                  result;
-    int                    ref_count;
+    struct isurus_task_state* state;
+    uint64_t                  gen;
+} isurus_task_handle_t;
+#endif
+
+struct isurus_async_runtime;
+
+#define ISURUS_TASK_OPEN     0 /* nobody has awaited it */
+#define ISURUS_TASK_AWAITING 1 /* one await is in progress */
+#define ISURUS_TASK_CONSUMED 2 /* awaited or given up */
+
+typedef struct isurus_task_state {
+    isurus_async_fn              fn;
+    void*                        arg;
+    isurus_cancel_token_t*       cancel_tok;
+    isurus_async_mutex_t         mu;
+    isurus_async_cond_t          done_cv;
+    int                          status;
+    void*                        result;
+    int                          ref_count;
+    uint64_t                     gen;
+    int                          claim;
+    int                          released;      /* released during an await */
+    void                       (*drop)(void*);  /* frees a result nobody takes */
+    struct isurus_async_runtime* rt;
+    size_t                       home;          /* worker whose deque holds it */
+    struct isurus_task_state*    next_free;
 } isurus_task_state_t;
 
-typedef struct {
-    isurus_task_state_t* state;
-} isurus_task_handle_t;
+static isurus_task_state_t* isurus_task_free_list = NULL;
+#ifdef _WIN32
+static SRWLOCK isurus_task_pool_mu = SRWLOCK_INIT;
+#define ISURUS_TASK_POOL_LOCK() AcquireSRWLockExclusive(&isurus_task_pool_mu)
+#define ISURUS_TASK_POOL_UNLOCK() ReleaseSRWLockExclusive(&isurus_task_pool_mu)
+#else
+static pthread_mutex_t isurus_task_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+#define ISURUS_TASK_POOL_LOCK() (void)pthread_mutex_lock(&isurus_task_pool_mu)
+#define ISURUS_TASK_POOL_UNLOCK() (void)pthread_mutex_unlock(&isurus_task_pool_mu)
+#endif
+
+/* Stops the process. Safe from any thread, including a pool worker. */
+static inline void isurus_task_fail(const char* what) {
+    fprintf(stderr, "ISURUS CONCURRENCY FAILURE: %s\n", what);
+    fflush(stdout);
+    fflush(stderr);
+    _Exit(104);
+}
+
+/* Takes a state from the free list, or makes one. NULL if out of memory. */
+static inline isurus_task_state_t* isurus_task_state_new(
+    isurus_async_fn fn,
+    void* arg,
+    isurus_cancel_token_t* cancel,
+    int ref_count
+) {
+    isurus_task_state_t* st;
+    ISURUS_TASK_POOL_LOCK();
+    st = isurus_task_free_list;
+    if (st) isurus_task_free_list = st->next_free;
+    ISURUS_TASK_POOL_UNLOCK();
+    if (!st) {
+        st = (isurus_task_state_t*)calloc(1, sizeof(isurus_task_state_t));
+        if (!st) return NULL;
+        if (isurus_async_mutex_init(&st->mu) != 0) {
+            free(st);
+            return NULL;
+        }
+        if (isurus_async_cond_init(&st->done_cv) != 0) {
+            isurus_async_mutex_destroy(&st->mu);
+            free(st);
+            return NULL;
+        }
+    }
+    isurus_async_mutex_lock(&st->mu);
+    st->fn = fn;
+    st->arg = arg;
+    st->cancel_tok = cancel;
+    st->status = ISURUS_TASK_PENDING;
+    st->result = NULL;
+    st->ref_count = ref_count;
+    st->claim = ISURUS_TASK_OPEN;
+    st->released = 0;
+    st->drop = NULL;
+    st->rt = NULL;
+    st->home = 0;
+    st->next_free = NULL;
+    isurus_async_mutex_unlock(&st->mu);
+    return st;
+}
+
+/* Drops one reference. The caller holds st->mu. */
+static inline void isurus_task_state_unref_locked(isurus_task_state_t* st) {
+    if (--st->ref_count > 0) return;
+    st->gen++;
+    st->fn = NULL;
+    st->arg = NULL;
+    st->result = NULL;
+    st->cancel_tok = NULL;
+    ISURUS_TASK_POOL_LOCK();
+    st->next_free = isurus_task_free_list;
+    isurus_task_free_list = st;
+    ISURUS_TASK_POOL_UNLOCK();
+}
 
 static inline void isurus_task_state_release(isurus_task_state_t* st) {
-    int last = 0;
     if (!st) return;
     isurus_async_mutex_lock(&st->mu);
-    st->ref_count--;
-    if (st->ref_count <= 0) {
-        last = 1;
+    isurus_task_state_unref_locked(st);
+    isurus_async_mutex_unlock(&st->mu);
+}
+
+/* Gives up the handle's claim on the task. The caller holds st->mu. */
+static inline void isurus_task_state_consume_locked(isurus_task_state_t* st) {
+    st->claim = ISURUS_TASK_CONSUMED;
+    if (st->result && st->drop) {
+        st->drop(st->result);
+        st->result = NULL;
+    }
+    isurus_task_state_unref_locked(st);
+}
+
+/* Gives up a task nobody will await. `drop` frees its result, when it has one. */
+static inline void isurus_task_handle_abandon(isurus_task_handle_t* h, void (*drop)(void*)) {
+    isurus_task_state_t* st;
+    if (!h || !h->state) return;
+    st = h->state;
+    isurus_async_mutex_lock(&st->mu);
+    if (st->gen == h->gen) {
+        if (drop) st->drop = drop;
+        if (st->claim == ISURUS_TASK_OPEN) {
+            isurus_task_state_consume_locked(st);
+        } else if (st->claim == ISURUS_TASK_AWAITING) {
+            st->released = 1;
+        }
     }
     isurus_async_mutex_unlock(&st->mu);
-    if (last) {
-        isurus_async_cond_destroy(&st->done_cv);
-        isurus_async_mutex_destroy(&st->mu);
-        free(st);
-    }
+    h->state = NULL;
 }
 
 static inline void isurus_task_handle_release(isurus_task_handle_t* h) {
-    if (!h || !h->state) return;
-    isurus_task_state_release(h->state);
-    h->state = NULL;
+    isurus_task_handle_abandon(h, NULL);
 }
 
 /* Per-worker ring deque (owner LIFO pop_bottom, thief FIFO steal_top). */
@@ -853,7 +971,26 @@ static inline isurus_task_state_t* isurus_async_deque_steal_top(isurus_async_deq
     return t;
 }
 
-struct isurus_async_runtime;
+/* Removes `t` from the deque if it is still there. Returns 1 if it was. */
+static inline int isurus_async_deque_take(isurus_async_deque_t* dq, const isurus_task_state_t* t) {
+    size_t n, i;
+    int found = 0;
+    isurus_async_mutex_lock(&dq->mu);
+    /* Newest first: a task is usually awaited soon after it was spawned. */
+    for (n = dq->count; n > 0; n--) {
+        if (dq->items[(dq->head + n - 1U) & dq->mask] != t) continue;
+        for (i = n; i < dq->count; i++) {
+            dq->items[(dq->head + i - 1U) & dq->mask] = dq->items[(dq->head + i) & dq->mask];
+        }
+        dq->tail = (dq->tail + dq->cap - 1U) & dq->mask;
+        dq->items[dq->tail] = NULL;
+        dq->count--;
+        found = 1;
+        break;
+    }
+    isurus_async_mutex_unlock(&dq->mu);
+    return found;
+}
 
 typedef struct {
     struct isurus_async_runtime* rt;
@@ -888,6 +1025,13 @@ typedef struct {
     uint64_t steals;
     size_t   pending;
 } isurus_async_stats_t;
+
+/* Set on pool threads only. */
+#ifdef _MSC_VER
+static __declspec(thread) isurus_async_worker_t* isurus_async_this_worker = NULL;
+#else
+static __thread isurus_async_worker_t* isurus_async_this_worker = NULL;
+#endif
 
 static inline void isurus_async_execute_task(
     isurus_async_runtime_t* rt,
@@ -932,6 +1076,10 @@ static inline void isurus_async_execute_task(
             st->status = ISURUS_TASK_DONE;
         }
         st->result = res;
+        if (st->claim == ISURUS_TASK_CONSUMED && res && st->drop) {
+            st->drop(res);
+            st->result = NULL;
+        }
         isurus_async_cond_broadcast(&st->done_cv);
         isurus_async_mutex_unlock(&st->mu);
     }
@@ -961,8 +1109,41 @@ static inline isurus_task_state_t* isurus_async_worker_next_task(
     return NULL;
 }
 
+/*
+ * A pool thread about to block on a task that has not started runs it itself.
+ * Without this, tasks that await their own subtasks can occupy every worker
+ * while the subtasks sit in the queues. Does nothing on other threads.
+ */
+static inline void isurus_async_help(const isurus_task_handle_t* h) {
+    isurus_async_worker_t* w = isurus_async_this_worker;
+    isurus_task_state_t* st = h->state;
+    isurus_async_runtime_t* rt;
+    size_t home;
+    int cancel_now;
+
+    if (!w || !st) return;
+    isurus_async_mutex_lock(&st->mu);
+    if (st->gen != h->gen || st->status != ISURUS_TASK_PENDING || st->rt != w->rt) {
+        isurus_async_mutex_unlock(&st->mu);
+        return;
+    }
+    rt = st->rt;
+    home = st->home;
+    st->ref_count++; /* keeps the state while it is unlocked */
+    isurus_async_mutex_unlock(&st->mu);
+
+    if (isurus_async_deque_take(&rt->workers[home].deque, st)) {
+        isurus_async_mutex_lock(&rt->wake_mu);
+        cancel_now = rt->cancel_pending;
+        isurus_async_mutex_unlock(&rt->wake_mu);
+        isurus_async_execute_task(rt, w, st, cancel_now);
+    }
+    isurus_task_state_release(st);
+}
+
 static inline void isurus_async_worker_loop(isurus_async_worker_t* w) {
     isurus_async_runtime_t* rt = w->rt;
+    isurus_async_this_worker = w;
     for (;;) {
         isurus_task_state_t* st = isurus_async_worker_next_task(rt, w);
         int cancel_now = 0;
@@ -1119,46 +1300,32 @@ static inline int isurus_async_spawn(
     rt->total_submitted++;
     isurus_async_mutex_unlock(&rt->wake_mu);
 
-    st = (isurus_task_state_t*)calloc(1, sizeof(isurus_task_state_t));
+    st = isurus_task_state_new(fn, arg, cancel, out_handle ? 2 : 1);
     if (!st) {
         isurus_async_mutex_lock(&rt->wake_mu);
         if (rt->pending_tasks > 0) rt->pending_tasks--;
         isurus_async_mutex_unlock(&rt->wake_mu);
         return ISURUS_ASYNC_ERR;
     }
-    if (isurus_async_mutex_init(&st->mu) != 0) {
-        free(st);
-        isurus_async_mutex_lock(&rt->wake_mu);
-        if (rt->pending_tasks > 0) rt->pending_tasks--;
-        isurus_async_mutex_unlock(&rt->wake_mu);
-        return ISURUS_ASYNC_ERR;
-    }
-    if (isurus_async_cond_init(&st->done_cv) != 0) {
-        isurus_async_mutex_destroy(&st->mu);
-        free(st);
-        isurus_async_mutex_lock(&rt->wake_mu);
-        if (rt->pending_tasks > 0) rt->pending_tasks--;
-        isurus_async_mutex_unlock(&rt->wake_mu);
-        return ISURUS_ASYNC_ERR;
-    }
-    st->fn = fn;
-    st->arg = arg;
-    st->cancel_tok = cancel;
-    st->status = ISURUS_TASK_PENDING;
-    st->ref_count = out_handle ? 2 : 1;
-
-    if (isurus_async_deque_push(&rt->workers[target].deque, st) != ISURUS_ASYNC_OK) {
-        isurus_async_cond_destroy(&st->done_cv);
-        isurus_async_mutex_destroy(&st->mu);
-        free(st);
-        isurus_async_mutex_lock(&rt->wake_mu);
-        if (rt->pending_tasks > 0) rt->pending_tasks--;
-        isurus_async_mutex_unlock(&rt->wake_mu);
-        return ISURUS_ASYNC_ERR;
-    }
-
+    isurus_async_mutex_lock(&st->mu);
+    st->rt = rt;
+    st->home = target;
+    isurus_async_mutex_unlock(&st->mu);
     if (out_handle) {
         out_handle->state = st;
+        out_handle->gen = st->gen; /* cannot change while we hold the handle */
+    }
+
+    if (isurus_async_deque_push(&rt->workers[target].deque, st) != ISURUS_ASYNC_OK) {
+        isurus_async_mutex_lock(&st->mu);
+        st->ref_count = 1;
+        isurus_task_state_unref_locked(st);
+        isurus_async_mutex_unlock(&st->mu);
+        if (out_handle) out_handle->state = NULL;
+        isurus_async_mutex_lock(&rt->wake_mu);
+        if (rt->pending_tasks > 0) rt->pending_tasks--;
+        isurus_async_mutex_unlock(&rt->wake_mu);
+        return ISURUS_ASYNC_ERR;
     }
 
     isurus_async_mutex_lock(&rt->wake_mu);
@@ -1167,35 +1334,83 @@ static inline int isurus_async_spawn(
     return ISURUS_ASYNC_OK;
 }
 
-static inline int isurus_async_await(
+/*
+ * Spawns, and never loses the task: if it cannot be queued (the pool is shut
+ * down or did not start, or a queue cannot grow) it runs now on the caller.
+ * The queues have no size limit, so there is never a need to wait for room.
+ */
+static inline isurus_task_handle_t isurus_async_spawn_or_run(
+    isurus_async_runtime_t* rt,
+    isurus_async_fn fn,
+    void* arg
+) {
+    isurus_task_handle_t h;
+    isurus_task_state_t* st;
+    void* res;
+
+    h.state = NULL;
+    h.gen = 0;
+    if (isurus_async_spawn(rt, fn, arg, NULL, &h) == ISURUS_ASYNC_OK) return h;
+
+    st = isurus_task_state_new(fn, arg, NULL, 1);
+    if (!st) isurus_task_fail("could not create a task");
+    h.state = st;
+    h.gen = st->gen;
+    res = fn(arg, NULL);
+    isurus_async_mutex_lock(&st->mu);
+    st->result = res;
+    st->status = ISURUS_TASK_DONE;
+    isurus_async_mutex_unlock(&st->mu);
+    return h;
+}
+
+/*
+ * Only the first await of a task gets its result. A later or concurrent one,
+ * through any copy of the handle, returns ISURUS_ASYNC_AWAITED. An await that
+ * times out or is cancelled leaves the task awaitable, unless
+ * `drop_on_timeout` is set: then a timeout gives the task up.
+ */
+static inline int isurus_async_await_or_abandon(
     isurus_task_handle_t* h,
     void** out_result,
     int64_t timeout_ms,
-    isurus_cancel_token_t* cancel
+    isurus_cancel_token_t* cancel,
+    void (*drop_on_timeout)(void*)
 ) {
     isurus_task_state_t* st;
     int64_t deadline;
+    int rc = ISURUS_ASYNC_OK;
 
     if (!h || !h->state) return ISURUS_ASYNC_ERR;
     st = h->state;
     deadline = (timeout_ms > 0) ? isurus_async_deadline_from_timeout(timeout_ms) : 0;
 
     isurus_async_mutex_lock(&st->mu);
+    if (st->gen != h->gen || st->claim != ISURUS_TASK_OPEN) {
+        isurus_async_mutex_unlock(&st->mu);
+        return ISURUS_ASYNC_AWAITED;
+    }
+    st->claim = ISURUS_TASK_AWAITING;
+    if (timeout_ms < 0 && !cancel && st->status == ISURUS_TASK_PENDING) {
+        isurus_async_mutex_unlock(&st->mu);
+        isurus_async_help(h);
+        isurus_async_mutex_lock(&st->mu);
+    }
     while (st->status == ISURUS_TASK_PENDING || st->status == ISURUS_TASK_RUNNING) {
         int64_t wait_ms = ISURUS_ASYNC_CANCEL_SLICE_MS;
         if (timeout_ms == 0) {
-            isurus_async_mutex_unlock(&st->mu);
-            return ISURUS_ASYNC_TIMEOUT;
+            rc = ISURUS_ASYNC_TIMEOUT;
+            break;
         }
         if (isurus_cancel_is_cancelled(cancel)) {
-            isurus_async_mutex_unlock(&st->mu);
-            return ISURUS_ASYNC_CANCELLED;
+            rc = ISURUS_ASYNC_CANCELLED;
+            break;
         }
         if (deadline > 0) {
             int64_t rem = deadline - isurus_async_now_ms();
             if (rem <= 0) {
-                isurus_async_mutex_unlock(&st->mu);
-                return ISURUS_ASYNC_TIMEOUT;
+                rc = ISURUS_ASYNC_TIMEOUT;
+                break;
             }
             if (rem < wait_ms) wait_ms = rem;
         } else if (!cancel) {
@@ -1204,13 +1419,34 @@ static inline int isurus_async_await(
         }
         (void)isurus_async_cond_timedwait_ms(&st->done_cv, &st->mu, wait_ms);
     }
-    if (out_result) *out_result = st->result;
-    if (st->status == ISURUS_TASK_CANCELLED) {
-        isurus_async_mutex_unlock(&st->mu);
-        return ISURUS_ASYNC_CANCELLED;
+    if (rc != ISURUS_ASYNC_OK) {
+        if (rc == ISURUS_ASYNC_TIMEOUT && drop_on_timeout) {
+            st->drop = drop_on_timeout;
+            isurus_task_state_consume_locked(st);
+        } else if (st->released) {
+            isurus_task_state_consume_locked(st);
+        } else {
+            st->claim = ISURUS_TASK_OPEN;
+        }
+    } else {
+        if (st->status == ISURUS_TASK_CANCELLED) rc = ISURUS_ASYNC_CANCELLED;
+        if (out_result) {
+            *out_result = st->result; /* the caller owns it now */
+            st->result = NULL;
+        }
+        isurus_task_state_consume_locked(st);
     }
     isurus_async_mutex_unlock(&st->mu);
-    return ISURUS_ASYNC_OK;
+    return rc;
+}
+
+static inline int isurus_async_await(
+    isurus_task_handle_t* h,
+    void** out_result,
+    int64_t timeout_ms,
+    isurus_cancel_token_t* cancel
+) {
+    return isurus_async_await_or_abandon(h, out_result, timeout_ms, cancel, NULL);
 }
 
 static inline int isurus_async_join_all(
@@ -1244,7 +1480,11 @@ static inline int isurus_async_join_all(
     return first_err;
 }
 
-/* Poll 2+ task handles until the first one finishes (DONE or CANCELLED). */
+/*
+ * Poll 2+ task handles until the first one finishes (DONE or CANCELLED).
+ * It does not take the result: `out_result` stays owned by the task until it
+ * is awaited.
+ */
 static inline int isurus_async_select_first(
     isurus_task_handle_t* handles,
     size_t count,
@@ -1255,17 +1495,23 @@ static inline int isurus_async_select_first(
 ) {
     int64_t deadline;
     size_t i;
+    size_t spins = 0;
 
     if (!handles || count == 0) return ISURUS_ASYNC_ERR;
     deadline = (timeout_ms > 0) ? isurus_async_deadline_from_timeout(timeout_ms) : 0;
 
-    for (;;) {
+    for (;; spins++) {
         for (i = 0; i < count; i++) {
             isurus_task_state_t* st = handles[i].state;
             int status;
             void* res;
             if (!st) continue;
             isurus_async_mutex_lock(&st->mu);
+            if (st->gen != handles[i].gen || st->claim != ISURUS_TASK_OPEN) {
+                isurus_async_mutex_unlock(&st->mu);
+                if (out_index) *out_index = i;
+                return ISURUS_ASYNC_AWAITED;
+            }
             status = st->status;
             res = st->result;
             isurus_async_mutex_unlock(&st->mu);
@@ -1278,6 +1524,10 @@ static inline int isurus_async_select_first(
         if (timeout_ms == 0) return ISURUS_ASYNC_TIMEOUT;
         if (isurus_cancel_is_cancelled(cancel)) return ISURUS_ASYNC_CANCELLED;
         if (deadline > 0 && isurus_async_now_ms() >= deadline) return ISURUS_ASYNC_TIMEOUT;
+        /* On a pool thread with every worker busy, run one of them here. */
+        if (timeout_ms < 0 && !cancel && spins >= 50U) {
+            isurus_async_help(&handles[(spins - 50U) % count]);
+        }
         isurus_async_sleep_ms(1U);
     }
 }
@@ -1301,6 +1551,8 @@ static inline void isurus_async_runtime_stats(
 static inline void isurus_async_runtime_shutdown(isurus_async_runtime_t* rt, int drain) {
     size_t i;
     if (!rt || !rt->started) return;
+    /* exit() inside a task runs this on a worker, which cannot join itself. */
+    if (isurus_async_this_worker && isurus_async_this_worker->rt == rt) return;
 
     isurus_async_mutex_lock(&rt->wake_mu);
     rt->shutting_down = 1;

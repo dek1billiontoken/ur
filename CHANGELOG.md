@@ -23,6 +23,11 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 - A trait method called on a temporary, such as `make().total()`, no longer leaks the temporary (`tests/trait_methods.rs`).
 - A trait method that returns a struct no longer fails to compile with gcc.
 - Discarding the result of a program function call, such as `f()?`, no longer leaks a returned `vec`, `res` or struct value.
+- Awaiting a task twice, through the handle or a copy of it, no longer reads freed memory or returns zero. The program stops with `ISURUS CONCURRENCY FAILURE: task was already awaited` (exit `104`). The same applies after `async_timeout_task` and `async_race_2`.
+- A task that could not be queued was dropped silently. It now runs on the thread that spawned it.
+- Tasks that await their own subtasks no longer deadlock when they outnumber the 8 pool threads.
+- A task that spawns while `main` is returning, and a runtime failure inside a task, no longer hang the program.
+- `vec[Task[T]]` and structs with a `Task` field now compile.
 
 ## [3.3.1] - 2026-12-26
 

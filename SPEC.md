@@ -116,6 +116,7 @@ Existing integer literals in the `i64` range still default to `i64` without an u
   - `==` and `debug` stop past 1000 nested values; `to_json` and `from_json` stop past 64 nested objects and arrays. `==`, `debug` and `to_json` exit with `108` and `ISURUS DEPTH FAILURE`; `from_json` returns `Err`.
   - Only the C99 backend supports them. `isurus prove` reports `UNSUPPORTED` for functions that take them.
 - **Runtime exit codes**: `101` contract, `102` bounds, `103` OOM, `104` concurrency, `105` assertion, `106` arithmetic, `108` value too deep.
+- **Task handles**: `let t = spawn f(x)` gives a `Task[T]`. The first `await` of a task gets its result. A later or concurrent `await` of the same task, through any copy of the handle, prints `ISURUS CONCURRENCY FAILURE: task was already awaited` and exits `104`. This is checked at run time, so one `await` in each branch of an `if` is valid. `async_timeout_task` and `async_race_2` use up the tasks passed to them, also when the timeout expires. A task that cannot be queued runs on the thread that spawned it. A task that is never awaited keeps its result until the program ends.
 
 ## v1.5 Secrets and Memory Hygiene
 

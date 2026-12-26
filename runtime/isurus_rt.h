@@ -116,6 +116,17 @@ ISURUS_RT_API void isurus_net_init(void);
 
 typedef const char* isurus_str;
 
+/* A spawned task, as `Task[T]`. See isurus_async_runtime.h. Declared here so
+ * that collections and structs can hold one. */
+#ifndef ISURUS_TASK_HANDLE_DEFINED
+#define ISURUS_TASK_HANDLE_DEFINED
+struct isurus_task_state;
+typedef struct {
+    struct isurus_task_state* state;
+    uint64_t                  gen;
+} isurus_task_handle_t;
+#endif
+
 /* Overridable parser resource limits (ROADMAP #10) */
 #ifndef ISURUS_MAX_PARSE_BYTES
 #define ISURUS_MAX_PARSE_BYTES (16u * 1024u * 1024u)

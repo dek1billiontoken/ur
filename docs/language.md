@@ -123,6 +123,8 @@ The `spawn f(x)` statement is valid only inside a lexical `scope { ... }` (`E209
 
 Both forms accept `vec`, `map`, `str`, and structs, enums, `opt`, `res` and channels of them. The thread gets its own value: a write on either side after `spawn` is not seen by the other. No data is copied until one side writes.
 
+A task can be awaited once. The first `await t` gets the result. A second one, through `t` or any copy of it, stops the program with `ISURUS CONCURRENCY FAILURE: task was already awaited` (exit `104`). The same holds when two threads await one task, and for `t` after `async_timeout_task(t, ms)` or `async_race_2(t, u)`. Tasks can be kept in a `vec[Task[T]]` or a struct field. Await every task: one that is never awaited keeps its result until the program ends.
+
 ```isurus
 let mut v: vec[i64] = [1, 2, 3]
 let t = spawn total(v)
