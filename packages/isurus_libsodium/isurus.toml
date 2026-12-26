@@ -1,0 +1,14 @@
+[package]
+name = "isurus_libsodium"
+version = "0.1.0"
+entry = "src/lib.isr"
+
+[policy]
+allow = ["FFI(\"sodium\")"]
+allow_ffi = ["sodium"]
+
+[native]
+native_id = "sodium"
+native_mode = "system_lib"
+native_link_libs = ["sodium"]
+native_min_cc = "any"

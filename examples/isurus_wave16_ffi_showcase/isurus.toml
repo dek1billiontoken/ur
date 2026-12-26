@@ -1,0 +1,8 @@
+[package]
+name = "isurus_wave16_ffi_showcase"
+version = "0.1.0"
+entry = "src/main.isr"
+
+[policy]
+allow = ["IO", "FFI(\"z\")", "FFI(\"sqlite3\")", "FFI(\"sodium\")"]
+allow_ffi = ["z", "sqlite3", "sodium"]

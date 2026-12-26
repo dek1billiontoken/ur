@@ -457,6 +457,7 @@ enum FnContext {
 
 enum Item<'m> {
     Import(&'m ImportDecl),
+    Opaque(&'m OpaqueTypeDecl),
     Struct(&'m StructDecl),
     Enum(&'m EnumDecl),
     Trait(&'m TraitDecl),
@@ -468,6 +469,7 @@ impl Item<'_> {
     fn position(&self) -> (usize, usize) {
         let span = match self {
             Item::Import(item) => item.span,
+            Item::Opaque(item) => item.span,
             Item::Struct(item) => item.span,
             Item::Enum(item) => item.span,
             Item::Trait(item) => item.span,
@@ -510,6 +512,7 @@ impl<'a> Printer<'a> {
     fn module(&mut self, module: &Module) -> String {
         let mut items: Vec<Item> = Vec::new();
         items.extend(module.imports.iter().map(Item::Import));
+        items.extend(module.opaque_types.iter().map(Item::Opaque));
         items.extend(module.structs.iter().map(Item::Struct));
         items.extend(module.enums.iter().map(Item::Enum));
         items.extend(module.traits.iter().map(Item::Trait));
@@ -566,6 +569,11 @@ impl<'a> Printer<'a> {
             }
 
             match &items[idx] {
+                Item::Opaque(o) => {
+                    out.push('\n');
+                    let vis = if o.is_pub { "pub " } else { "" };
+                    self.emit(&mut out, 0, o.span.line, &format!("{vis}opaque type {};", o.name));
+                }
                 Item::Struct(s) => {
                     out.push('\n');
                     self.struct_decl(s, &mut out);
@@ -650,6 +658,9 @@ impl<'a> Printer<'a> {
 
     fn struct_decl(&mut self, s: &StructDecl, out: &mut String) {
         self.leading(s.span.line, 0, out);
+        if s.is_repr_c {
+            self.emit(out, 0, s.span.line, "#[repr(C)]");
+        }
         if !s.derives.is_empty() {
             self.emit(
                 out,
@@ -753,11 +764,38 @@ impl<'a> Printer<'a> {
         if f.is_no_heap {
             self.emit(out, indent, f.span.line, "#[no_heap]");
         }
+        if let Some(ref lk) = f.link {
+            let mut parts = Vec::new();
+            if let Some(ref lib) = lk.lib {
+                parts.push(format!("lib = \"{}\"", lib));
+            }
+            if let Some(ref hdr) = lk.header {
+                parts.push(format!("header = \"{}\"", hdr));
+            }
+            if let Some(ref fw) = lk.framework {
+                parts.push(format!("framework = \"{}\"", fw));
+            }
+            if !parts.is_empty() {
+                self.emit(out, indent, f.span.line, &format!("#[link({})]", parts.join(", ")));
+            }
+        }
+        if let Some(ref ln) = f.link_name {
+            self.emit(out, indent, f.span.line, &format!("#[link_name = \"{}\"]", ln));
+        }
+        if let Some(ref en) = f.export_name {
+            self.emit(out, indent, f.span.line, &format!("#[export_name = \"{}\"]", en));
+        }
         let prefix = match context {
             FnContext::TopLevel => format!(
                 "{}{}{}",
                 if f.is_pub { "pub " } else { "" },
-                if f.is_extern { "extern " } else { "" },
+                if f.is_c_abi {
+                    "extern \"C\" "
+                } else if f.is_extern {
+                    "extern "
+                } else {
+                    ""
+                },
                 if f.is_async { "async " } else { "" }
             ),
             FnContext::Trait | FnContext::Impl => {
@@ -772,7 +810,7 @@ impl<'a> Printer<'a> {
             "{prefix}fn {}{}({}){}",
             f.name,
             type_params_text(&f.type_params, &f.type_param_bounds),
-            params_text(&f.params),
+            params_text_variadic(&f.params, f.is_variadic),
             ret_text(&f.ret_ty)
         );
         let has_body = match context {
@@ -1158,6 +1196,17 @@ fn stmt_span(stmt: &Stmt) -> Span {
     }
 }
 
+fn params_text_variadic(params: &[Param], is_variadic: bool) -> String {
+    let mut parts: Vec<String> = params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, p.ty.display()))
+        .collect();
+    if is_variadic {
+        parts.push("...".to_string());
+    }
+    parts.join(", ")
+}
+
 fn params_text(params: &[Param]) -> String {
     params
         .iter()
@@ -1217,6 +1266,7 @@ fn fmt_postfix_base(expr: &Expr) -> String {
 
 fn fmt_expr(expr: &Expr) -> String {
     match &expr.kind {
+        ExprKind::Cast { expr: inner, target_ty } => format!("{} as {}", fmt_expr(inner), target_ty.display()),
         ExprKind::Spawn(inner) => format!("spawn {}", fmt_expr(inner)),
         ExprKind::Await(inner) => format!("await {}", fmt_expr(inner)),
         ExprKind::FStr(parts) => {

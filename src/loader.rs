@@ -149,6 +149,9 @@ pub fn load_module_dag_with_context(
     let mut traits = Vec::new();
     let mut impls = Vec::new();
     let mut functions = Vec::new();
+    let mut opaque_types = Vec::new();
+    let mut links = Vec::new();
+    let mut seen_opaques: HashSet<String> = HashSet::new();
     let mut seen_structs: HashMap<String, (PathBuf, StructDecl)> = HashMap::new();
     let mut seen_enums: HashMap<String, (PathBuf, EnumDecl)> = HashMap::new();
     let mut seen_traits: HashMap<String, (PathBuf, TraitDecl)> = HashMap::new();
@@ -245,6 +248,16 @@ pub fn load_module_dag_with_context(
                 Some(_) => {}
             }
         }
+        for op in dep.opaque_types {
+            if seen_opaques.insert(op.name.clone()) {
+                opaque_types.push(op);
+            }
+        }
+        for lk in dep.links {
+            if !links.contains(&lk) {
+                links.push(lk);
+            }
+        }
         for im in dep.impls {
             if seen_impls.insert((im.trait_name.clone(), im.target_ty.c_mangled()), ()).is_none() {
                 impls.push(im);
@@ -288,6 +301,16 @@ pub fn load_module_dag_with_context(
         return Err(diags);
     }
 
+    for op in merged.opaque_types {
+        if seen_opaques.insert(op.name.clone()) {
+            opaque_types.push(op);
+        }
+    }
+    for lk in merged.links {
+        if !links.contains(&lk) {
+            links.push(lk);
+        }
+    }
     structs.extend(merged.structs);
     enums.extend(merged.enums);
     traits.extend(merged.traits);
@@ -299,6 +322,8 @@ pub fn load_module_dag_with_context(
     merged.traits = traits;
     merged.impls = impls;
     merged.functions = functions;
+    merged.opaque_types = opaque_types;
+    merged.links = links;
 
     Ok(merged)
 }
@@ -845,6 +870,10 @@ fn rewrite_expr(expr: &mut Expr, map: &RenameMap, scopes: &mut Vec<HashSet<Strin
                     *n = new_f.clone();
                 }
             }
+        }
+        ExprKind::Cast { expr: inner, target_ty } => {
+            rewrite_expr(inner, map, scopes);
+            rewrite_type(target_ty, map);
         }
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::OptSome(inner)

@@ -7,6 +7,9 @@
   ],
   "patterns": [
     {
+      "include": "#wave16-ffi"
+    },
+    {
       "include": "#comments"
     },
     {
@@ -427,6 +430,18 @@
         {
           "name": "punctuation.separator.isurus",
           "match": "[,:;.]"
+        }
+      ]
+    },
+    "wave16-ffi": {
+      "patterns": [
+        {
+          "name": "keyword.other.ffi.isurus",
+          "match": "\\b(opaque|extern)\\b"
+        },
+        {
+          "name": "storage.type.ffi.isurus",
+          "match": "\\b(Ptr|MutPtr|c_str|c_char|c_int|c_uint|c_long|c_ulong|c_size|c_ssize|c_void)\\b"
         }
       ]
     }

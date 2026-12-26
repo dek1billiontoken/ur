@@ -325,9 +325,22 @@ fn hover_info(uri: &str, text: &str, line_zero: usize, char_zero: usize) -> Opti
                 }
             }
         }
-        for s in &module.structs {
+        match ident.as_str() {
+        "ptr_null" => return Some("```isurus\nfn ptr_null[T]() -> Ptr[T]\n```\nReturns a typed NULL pointer.".to_string()),
+        "ptr_is_null" => return Some("```isurus\nfn ptr_is_null[T](p: Ptr[T]) -> bool\n```\nReturns `true` if the C pointer is NULL.".to_string()),
+        "cstr_from_str" => return Some("```isurus\nfn cstr_from_str(s: str) -> c_str\n```\nZero-copy conversion from `str` to `const char*`.".to_string()),
+        "str_from_cstr" => return Some("```isurus\nfn str_from_cstr(p: c_str) -> str\n```\nCopies a NUL-terminated `const char*` into an owned `str`.".to_string()),
+        _ => {}
+    }
+        for o in &module.opaque_types {
+        if o.name == ident {
+            let vis = if o.is_pub { "pub " } else { "" };
+            return Some(format!("```isurus\n{vis}opaque type {};\n```\nOpaque C FFI handle (pass via `Ptr[{}]` or `MutPtr[{}]`).", o.name, o.name, o.name));
+        }
+    }
+    for s in &module.structs {
             if s.name == ident {
-                let kind = if s.is_linear { "linear struct" } else { "struct" };
+                let kind = if s.is_repr_c { "#[repr(C)] struct" } else if s.is_linear { "linear struct" } else { "struct" };
                 let tparams = if s.type_params.is_empty() {
                     String::new()
                 } else {
@@ -527,6 +540,9 @@ fn document_symbols_json(uri: &str, text: &str) -> String {
             end_col
         ));
     };
+    for o in &module.opaque_types {
+        push_sym(&mut items, &o.name, 23, o.span);
+    }
     for s in &module.structs {
         push_sym(&mut items, &s.name, 23, s.span);
     }
@@ -549,18 +565,30 @@ fn document_symbols_json(uri: &str, text: &str) -> String {
 }
 
 const ISURUS_KEYWORDS: &[&str] = &[
-    "mod", "import", "pub", "struct", "linear", "enum", "trait", "impl", "extern", "fn", "uses",
+    "mod", "import", "pub", "struct", "linear", "enum", "trait", "impl", "extern", "opaque", "fn", "uses",
     "pre", "post", "invariant", "let", "mut", "if", "else", "while", "for", "in", "match",
     "scope", "spawn", "async", "await", "dyn", "mock", "return", "continue", "break", "true",
     "false", "Some", "None", "Ok", "Err",
 ];
 
 const ISURUS_TYPES: &[&str] = &[
-    "i64", "u8", "u32", "u64", "f32", "f64", "bool", "str", "unit", "ptr", "bytes", "tensor",
+    "i64", "u8", "u32", "u64", "f32", "f64", "bool", "str", "unit", "ptr", "Ptr", "MutPtr", "c_str", "c_char", "c_int", "c_uint", "c_long", "c_ulong", "c_size", "c_ssize", "c_void", "bytes", "tensor",
     "secret", "untrusted", "canary", "uncertain", "opt", "res", "vec", "chan", "map", "Task",
 ];
 
 const ISURUS_BUILTINS: &[(&str, &str)] = &[
+    ("ptr_null", "fn ptr_null[T]() -> Ptr[T] — typed NULL C pointer"),
+    ("ptr_is_null", "fn ptr_is_null[T](p: Ptr[T]) -> bool — check if C pointer is NULL"),
+    ("ptr_cast", "fn ptr_cast[T, U](p: Ptr[T]) -> Ptr[U] — reinterpret C pointer type"),
+    ("ptr_offset", "fn ptr_offset[T](p: Ptr[T], n: i64) -> Ptr[T] — pointer arithmetic"),
+    ("ptr_read", "fn ptr_read[T](p: Ptr[T]) -> T — dereference C pointer"),
+    ("ptr_write", "fn ptr_write[T](p: MutPtr[T], v: T) — write through mutable C pointer"),
+    ("cstr_from_str", "fn cstr_from_str(s: str) -> c_str — zero-copy str to const char*"),
+    ("str_from_cstr", "fn str_from_cstr(p: c_str) -> str — copy const char* into owned str"),
+    ("c_sizeof", "fn c_sizeof[T]() -> c_size — C sizeof(T) in bytes"),
+    ("c_alignof", "fn c_alignof[T]() -> c_size — C alignof(T) in bytes"),
+    ("ffi_sizeof", "fn ffi_sizeof[T]() -> c_size — C sizeof(T) in bytes"),
+    ("ffi_errno", "fn ffi_errno() -> c_int — read thread-local C errno"),
     (
         "iter",
         "method / builtin — Creates a lazy iterator over a collection (vec, range, or string) for chaining `.map`, `.filter`, `.fold`, `.collect`.",
@@ -719,6 +747,14 @@ fn completion_items_json(uri: &str, text: &str, line_zero: usize, char_zero: usi
             }
         }
         if let Some(ref m) = module {
+            for o in &m.opaque_types {
+                if matches_prefix(&o.name) {
+                    items.push(format!(
+                        "{{\"label\":\"{}\",\"kind\":22,\"detail\":\"opaque type\"}}",
+                        json_escape(&o.name)
+                    ));
+                }
+            }
             for s in &m.structs {
                 if matches_prefix(&s.name) {
                     let detail = format!("struct ({} fields)", s.fields.len());

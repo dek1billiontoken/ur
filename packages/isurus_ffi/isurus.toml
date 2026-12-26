@@ -1,0 +1,14 @@
+[package]
+name = "isurus_ffi"
+version = "0.1.0"
+entry = "src/lib.isr"
+
+[policy]
+allow = ["FFI(\"c\")", "FFI(\"dl\")"]
+allow_ffi = ["c", "dl"]
+
+[native]
+native_id = "c_abi_core"
+native_mode = "system_lib"
+native_link_libs = ["c", "dl"]
+native_min_cc = "any"

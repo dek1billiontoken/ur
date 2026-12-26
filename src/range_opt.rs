@@ -1085,6 +1085,11 @@ mod tests {
         let inc_span = s(3, 5);
         let bounded = FnDecl {
             is_pub: true,
+            is_c_abi: false,
+            is_variadic: false,
+            link: None,
+            link_name: None,
+            export_name: None,
             is_extern: false,
             is_no_heap: false,
             is_async: false,
@@ -1151,6 +1156,11 @@ mod tests {
         let inc_span2 = s(13, 5);
         let unbounded = FnDecl {
             is_pub: true,
+            is_c_abi: false,
+            is_variadic: false,
+            link: None,
+            link_name: None,
+            export_name: None,
             is_extern: false,
             is_no_heap: false,
             is_async: false,
@@ -1249,6 +1259,11 @@ mod tests {
         let inc_span = s(23, 5);
         let bounded_with_pre = FnDecl {
             is_pub: true,
+            is_c_abi: false,
+            is_variadic: false,
+            link: None,
+            link_name: None,
+            export_name: None,
             is_extern: false,
             is_no_heap: false,
             is_async: false,
@@ -1300,6 +1315,11 @@ mod tests {
         let div_span = s(32, 5);
         let math_with_pre = FnDecl {
             is_pub: true,
+            is_c_abi: false,
+            is_variadic: false,
+            link: None,
+            link_name: None,
+            export_name: None,
             is_extern: false,
             is_no_heap: false,
             is_async: false,
@@ -1349,6 +1369,11 @@ mod tests {
         let unsafe_mul_span = s(41, 5);
         let contradictory_pre = FnDecl {
             is_pub: true,
+            is_c_abi: false,
+            is_variadic: false,
+            link: None,
+            link_name: None,
+            export_name: None,
             is_extern: false,
             is_no_heap: false,
             is_async: false,
@@ -1417,6 +1442,11 @@ mod tests {
         let neg_span = s(52, 5);
         let f = FnDecl {
             is_pub: true,
+            is_c_abi: false,
+            is_variadic: false,
+            link: None,
+            link_name: None,
+            export_name: None,
             is_extern: false,
             is_no_heap: false,
             is_async: false,

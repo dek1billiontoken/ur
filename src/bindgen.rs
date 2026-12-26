@@ -18,8 +18,10 @@ use std::path::{Path, PathBuf};
 pub struct BindgenOptions {
     pub header_path: PathBuf,
     pub cap_name: String,
+    pub lib_name: Option<String>,
     pub out_path: Option<PathBuf>,
     pub module_name: Option<String>,
+    pub legacy: bool,
 }
 
 /// Simplified C type representation parsed from headers.
@@ -219,8 +221,10 @@ pub struct ParsedHeader {
 pub fn parse_cli_args(args: &[String]) -> Result<BindgenOptions, String> {
     let mut header_path: Option<PathBuf> = None;
     let mut cap_name: Option<String> = None;
+    let mut lib_name: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut module_name: Option<String> = None;
+    let mut legacy = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -245,6 +249,19 @@ pub fn parse_cli_args(args: &[String]) -> Result<BindgenOptions, String> {
             }
             s if s.starts_with("--out=") => {
                 out_path = Some(PathBuf::from(&s["--out=".len()..]));
+            }
+            "--lib" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("isurus bindgen: --lib requires a library name".to_string());
+                }
+                lib_name = Some(args[i].clone());
+            }
+            s if s.starts_with("--lib=") => {
+                lib_name = Some(s["--lib=".len()..].to_string());
+            }
+            "--legacy" => {
+                legacy = true;
             }
             "--mod" => {
                 i += 1;
@@ -286,8 +303,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<BindgenOptions, String> {
     Ok(BindgenOptions {
         header_path,
         cap_name,
+        lib_name,
         out_path,
         module_name,
+        legacy,
     })
 }
 
@@ -335,7 +354,28 @@ pub fn generate_from_file(opts: &BindgenOptions) -> Result<String, String> {
         .module_name
         .clone()
         .unwrap_or_else(|| default_module_name(&opts.header_path));
-    Ok(emit_isurus(&parsed, &mod_name, &opts.cap_name))
+    if opts.legacy {
+        Ok(emit_isurus(&parsed, &mod_name, &opts.cap_name))
+    } else {
+        let lib = opts.lib_name.clone().unwrap_or_else(|| {
+            let stem = opts
+                .header_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&opts.cap_name);
+            if stem == "zlib" {
+                "z".to_string()
+            } else {
+                stem.strip_prefix("lib").unwrap_or(stem).to_string()
+            }
+        });
+        let hdr_name = opts
+            .header_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("header.h");
+        Ok(emit_isurus_v2(&parsed, &mod_name, &opts.cap_name, &lib, hdr_name))
+    }
 }
 
 /// Derives a valid Isurus module name from a header file path.
@@ -553,6 +593,198 @@ pub fn emit_isurus(header: &ParsedHeader, module_name: &str, cap_name: &str) -> 
                 escaped_cap
             ));
         }
+    }
+
+    out
+}
+
+impl CType {
+    /// Maps a C type to Wave 16 typed FFI syntax (`Ptr[T]`, `MutPtr[T]`, `c_str`, `c_int`, etc.).
+    pub fn to_isurus_v2(
+        &self,
+        typedefs: &BTreeMap<String, CType>,
+        known_structs: &HashSet<String>,
+        known_enums: &HashSet<String>,
+    ) -> String {
+        let mut cur = self.clone();
+        let mut depth = 0usize;
+        while depth < 8 {
+            if let Some(target) = typedefs.get(&cur.base) {
+                let mut next = target.clone();
+                next.ptr_depth += cur.ptr_depth;
+                next.is_const = next.is_const || cur.is_const;
+                cur = next;
+                depth += 1;
+            } else {
+                break;
+            }
+        }
+        let base_trimmed = cur.base.trim();
+        if cur.ptr_depth == 1 && base_trimmed == "char" && cur.is_const {
+            return "c_str".to_string();
+        }
+        if cur.ptr_depth >= 1 {
+            if base_trimmed == "void" {
+                return if cur.ptr_depth == 1 {
+                    if cur.is_const { "Ptr[c_void]".to_string() } else { "MutPtr[c_void]".to_string() }
+                } else {
+                    "MutPtr[MutPtr[c_void]]".to_string()
+                };
+            }
+            let mut inner = cur.clone();
+            inner.ptr_depth -= 1;
+            let inner_ty = inner.to_isurus_v2(typedefs, known_structs, known_enums);
+            return if cur.is_const && cur.ptr_depth == 1 {
+                format!("Ptr[{}]", inner_ty)
+            } else {
+                format!("MutPtr[{}]", inner_ty)
+            };
+        }
+        match base_trimmed {
+            "void" => "c_void".to_string(),
+            "bool" | "_Bool" => "bool".to_string(),
+            "char" | "signed char" => "c_char".to_string(),
+            "unsigned char" | "uint8_t" | "u_char" | "Byte" | "Bytef" => "u8".to_string(),
+            "int8_t" => "i8".to_string(),
+            "short" | "short int" | "signed short" | "int16_t" => "i16".to_string(),
+            "unsigned short" | "unsigned short int" | "uint16_t" => "u16".to_string(),
+            "int" | "signed" | "signed int" => "c_int".to_string(),
+            "unsigned" | "unsigned int" | "uInt" => "c_uint".to_string(),
+            "int32_t" => "i32".to_string(),
+            "uint32_t" => "u32".to_string(),
+            "long" | "long int" | "signed long" => "c_long".to_string(),
+            "unsigned long" | "unsigned long int" | "uLong" | "uLongf" => "c_ulong".to_string(),
+            "long long" | "long long int" | "int64_t" | "ssize_t" | "intptr_t" | "off_t" => "i64".to_string(),
+            "unsigned long long" | "uint64_t" | "uintptr_t" => "u64".to_string(),
+            "size_t" => "c_size".to_string(),
+            "float" => "f32".to_string(),
+            "double" | "long double" => "f64".to_string(),
+            other => {
+                if known_structs.contains(other) || known_enums.contains(other) {
+                    sanitize_ident(other)
+                } else {
+                    "i64".to_string()
+                }
+            }
+        }
+    }
+}
+
+/// Emits a Wave 16 Isurus (`.isr`) module using `extern "C" { ... }`, `#[link(...)]`,
+/// `pub opaque type`, `#[repr(C)]`, and typed pointers (`Ptr[T]`, `MutPtr[T]`, `c_str`).
+pub fn emit_isurus_v2(
+    header: &ParsedHeader,
+    module_name: &str,
+    cap_name: &str,
+    lib_name: &str,
+    header_name: &str,
+) -> String {
+    let mut out = String::new();
+    let escaped_cap = escape_isr_string(cap_name);
+    let escaped_lib = escape_isr_string(lib_name);
+    let escaped_hdr = escape_isr_string(header_name);
+    let mod_ident = sanitize_ident(module_name);
+
+    let mut typedef_map: BTreeMap<String, CType> = BTreeMap::new();
+    for td in &header.typedefs {
+        typedef_map.insert(td.alias.clone(), td.target.clone());
+    }
+    let known_structs: HashSet<String> = header.structs.iter().map(|s| s.name.clone()).collect();
+    let known_enums: HashSet<String> = header.enums.iter().map(|e| e.name.clone()).collect();
+
+    out.push_str(&format!(
+        "// Generated by `isurus bindgen` (v2) — capability scope: FFI(\"{}\")\n",
+        escaped_cap
+    ));
+    out.push_str(&format!("mod {}\n", mod_ident));
+
+    if !header.defines.is_empty() {
+        out.push_str("\n// Numeric constants from #define\n");
+        for def in &header.defines {
+            let fname = sanitize_ident(&def.name);
+            let ret_ty = if def.is_float { "f64" } else { "i64" };
+            out.push_str(&format!(
+                "pub fn {}() -> {} {{ return {} }}\n",
+                fname, ret_ty, def.value
+            ));
+        }
+    }
+
+    if !header.enums.is_empty() {
+        out.push_str("\n// Enums\n");
+        for en in &header.enums {
+            let ename = sanitize_ident(&en.name);
+            out.push_str("#[repr(C)]\n");
+            out.push_str(&format!("pub enum {} {{\n", ename));
+            for v in &en.variants {
+                let vname = sanitize_ident(&v.name);
+                if let Some(ref val) = v.value {
+                    out.push_str(&format!("  {}, // = {}\n", vname, val));
+                } else {
+                    out.push_str(&format!("  {},\n", vname));
+                }
+            }
+            out.push_str("}\n\n");
+        }
+    }
+
+    if !header.structs.is_empty() {
+        out.push_str("\n// Structs & Opaque Types\n");
+        for st in &header.structs {
+            let sname = sanitize_ident(&st.name);
+            if st.is_opaque || st.fields.is_empty() {
+                out.push_str(&format!("pub opaque type {};\n", sname));
+            } else {
+                out.push_str("#[repr(C)]\n");
+                out.push_str(&format!("pub struct {} {{\n", sname));
+                for f in &st.fields {
+                    let fname = sanitize_ident(&f.name);
+                    let fty = f.ty.to_isurus_v2(&typedef_map, &known_structs, &known_enums);
+                    out.push_str(&format!("  {}: {},\n", fname, fty));
+                }
+                out.push_str("}\n\n");
+            }
+        }
+    }
+
+    if !header.functions.is_empty() {
+        out.push_str(&format!(
+            "\n#[link(lib = \"{}\", header = \"{}\")]\nextern \"C\" {{\n",
+            escaped_lib, escaped_hdr
+        ));
+        for func in &header.functions {
+            let fname = sanitize_ident(&func.name);
+            let mut params: Vec<String> = func
+                .params
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}: {}",
+                        sanitize_ident(&p.name),
+                        p.ty.to_isurus_v2(&typedef_map, &known_structs, &known_enums)
+                    )
+                })
+                .collect();
+            if func.variadic {
+                params.push("...".to_string());
+            }
+            let rty = func
+                .ret_ty
+                .to_isurus_v2(&typedef_map, &known_structs, &known_enums);
+            let ret_part = if rty == "c_void" {
+                String::new()
+            } else {
+                format!(" -> {}", rty)
+            };
+            out.push_str(&format!(
+                "  pub fn {}({}){} uses [FFI(\"{}\")];\n",
+                fname,
+                params.join(", "),
+                ret_part,
+                escaped_cap
+            ));
+        }
+        out.push_str("}\n");
     }
 
     out

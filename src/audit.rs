@@ -623,6 +623,8 @@ mod tests {
         let m = Module {
             name: "app".to_string(),
             imports: Vec::new(),
+            opaque_types: vec![],
+            links: vec![],
             structs: Vec::new(),
             enums: Vec::new(),
             traits: Vec::new(),

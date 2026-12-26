@@ -126,21 +126,71 @@ fn fn_types_assignable(expected: &Type, actual: &Type) -> bool {
 }
 
 fn is_integer_type(ty: &Type) -> bool {
-    matches!(ty, Type::I64 | Type::U8 | Type::U32 | Type::U64)
+    matches!(ty, Type::I64 | Type::U8 | Type::U32 | Type::U64) || ty.is_c_int()
 }
 
 fn is_copy_type(ty: &Type) -> bool {
     matches!(
         ty,
-        Type::I64
-            | Type::U8
-            | Type::U32
-            | Type::U64
-            | Type::F32
-            | Type::F64
-            | Type::Bool
-            | Type::Unit
-    )
+        Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool | Type::Unit
+            | Type::Ptr | Type::PtrT(_) | Type::MutPtrT(_) | Type::CStr
+    ) || ty.is_c_numeric()
+}
+
+fn is_valid_link_header(header: &str) -> bool {
+    if header.is_empty() || header.len() > 256 {
+        return false;
+    }
+    if header.starts_with('/') || header.starts_with('\\') || header.contains("..") {
+        return false;
+    }
+    header.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'+'))
+}
+
+fn is_ffi_safe_type(
+    ty: &Type,
+    structs: &HashMap<String, &StructDecl>,
+    enums: &HashMap<String, &EnumDecl>,
+    opaque_types: &HashSet<String>,
+    visited: &mut HashSet<String>,
+) -> bool {
+    match ty {
+        Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool
+        | Type::Ptr | Type::PtrT(_) | Type::MutPtrT(_) | Type::CStr => true,
+        t if t.is_c_numeric() => true,
+        Type::Named(name) => {
+            if opaque_types.contains(name) {
+                return false;
+            }
+            if !visited.insert(name.clone()) {
+                return true;
+            }
+            let ok = if let Some(sd) = structs.get(name) {
+                sd.is_repr_c
+                    && sd.fields.iter().all(|f| is_ffi_safe_type(&f.ty, structs, enums, opaque_types, visited))
+            } else if let Some(ed) = enums.get(name) {
+                ed.is_repr_c && ed.variants.iter().all(|v| v.payload.is_none())
+            } else {
+                false
+            };
+            visited.remove(name);
+            ok
+        }
+        _ => false,
+    }
+}
+
+fn ffi_ptr_assignable(expected: &Type, actual: &Type) -> bool {
+    match (expected, actual) {
+        (Type::PtrT(a), Type::PtrT(b)) => a == b,
+        (Type::PtrT(a), Type::MutPtrT(b)) => a == b,
+        (Type::MutPtrT(a), Type::MutPtrT(b)) => a == b,
+        (Type::Ptr, Type::Ptr | Type::PtrT(_) | Type::MutPtrT(_) | Type::CStr) => true,
+        (Type::CStr, Type::CStr) => true,
+        (Type::CStr, Type::PtrT(inner)) if matches!(inner.as_ref(), Type::CChar | Type::U8) => true,
+        (Type::PtrT(inner), Type::CStr) if matches!(inner.as_ref(), Type::CChar | Type::U8) => true,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -277,13 +327,47 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
     let mut fns: HashMap<String, FnSig> = HashMap::new();
     let mut structs: HashMap<String, &StructDecl> = HashMap::new();
     let mut enums: HashMap<String, &EnumDecl> = HashMap::new();
+    let mut opaque_types: HashSet<String> = HashSet::new();
+    let mut variadic_fns: HashSet<String> = HashSet::new();
     let pqc_structs = crate::pqc::structs();
 
+    for ot in &module.opaque_types {
+        opaque_types.insert(ot.name.clone());
+    }
     for s in &module.structs {
         structs.insert(s.name.clone(), s);
     }
     for e in &module.enums {
         enums.insert(e.name.clone(), e);
+    }
+    let mut all_links: Vec<&LinkSpec> = module.links.iter().collect();
+    for f in &module.functions {
+        if let Some(ref lk) = f.link {
+            all_links.push(lk);
+        }
+    }
+    for lk in all_links {
+        if let Some(ref lib) = lk.lib {
+            if let Err(d) = crate::native_spec::validate_native_link_lib(file, lk.span.line, lib) {
+                diags.push(d);
+            }
+        }
+        if let Some(ref fw) = lk.framework {
+            if let Err(d) = crate::native_spec::validate_native_link_lib(file, lk.span.line, fw) {
+                diags.push(d);
+            }
+        }
+        if let Some(ref hdr) = lk.header {
+            if !is_valid_link_header(hdr) {
+                diags.push(Diagnostic::new(
+                    "E254_INVALID_NATIVE_SPEC",
+                    file,
+                    lk.span.line,
+                    lk.span.col,
+                    format!("invalid #[link(header = \"{}\")] path", hdr),
+                ));
+            }
+        }
     }
     for s in &pqc_structs {
         if let Some(span) = structs.get(&s.name).map(|decl| decl.span)
@@ -304,7 +388,22 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
     // Validate struct field types and enum variant payload types
     for s in &module.structs {
         for f in &s.fields {
-            validate_type(file, &f.ty, f.span, &structs, &enums, &mut diags);
+            validate_type_ctx(file, &f.ty, f.span, &structs, &enums, &opaque_types, false, &mut diags);
+            if s.is_repr_c {
+                let mut vis = HashSet::new();
+                if !is_ffi_safe_type(&f.ty, &structs, &enums, &opaque_types, &mut vis) {
+                    diags.push(Diagnostic::new(
+                        "E265_NON_FFI_SAFE_REPR_C",
+                        file,
+                        f.span.line,
+                        f.span.col,
+                        format!(
+                            "#[repr(C)] struct '{}' field '{}' has non-FFI-safe type {}",
+                            s.name, f.name, f.ty.display()
+                        ),
+                    ));
+                }
+            }
         }
     }
     for e in &module.enums {
@@ -2134,11 +2233,11 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
     for f in &module.functions {
         for p in &f.params {
             if f.type_params.is_empty() {
-                validate_type(file, &p.ty, p.span, &structs, &enums, &mut diags);
+                validate_type_ctx(file, &p.ty, p.span, &structs, &enums, &opaque_types, false, &mut diags);
             }
         }
         if f.type_params.is_empty() {
-            validate_type(file, &f.ret_ty, f.span, &structs, &enums, &mut diags);
+            validate_type_ctx(file, &f.ret_ty, f.span, &structs, &enums, &opaque_types, false, &mut diags);
         }
 
         for cap in &f.uses {
@@ -2156,12 +2255,20 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
                 );
             }
         }
+        let mut eff_uses = f.uses.clone();
+        if f.is_extern && f.is_c_abi && !eff_uses.iter().any(|c| split_cap(c).0 == "FFI") {
+            let cap_scope = f.link.as_ref().and_then(|l| l.lib.clone()).unwrap_or_else(|| "c".to_string());
+            eff_uses.push(format!("FFI(\"{}\")", cap_scope));
+        }
+        if f.is_variadic {
+            variadic_fns.insert(f.name.clone());
+        }
         fns.insert(
             f.name.clone(),
             FnSig {
                 params: f.params.iter().map(|p| p.ty.clone()).collect(),
                 ret: f.ret_ty.clone(),
-                uses: f.uses.clone(),
+                uses: eff_uses,
             },
         );
     }
@@ -2363,7 +2470,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
             }
         }
         if f.is_extern {
-            if !f.uses.iter().any(|c| split_cap(c).0 == "FFI") {
+            if !f.is_c_abi && !f.uses.iter().any(|c| split_cap(c).0 == "FFI") {
                 diags.push(Diagnostic::new(
                     "E204_MISSING_CAPABILITY",
                     file,
@@ -2389,6 +2496,8 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
             seen_impls: &seen_impls,
             structs: &structs,
             enums: &enums,
+            opaque_types: &opaque_types,
+            variadic_fns: &variadic_fns,
             diags: &mut diags,
             type_info: &mut type_info,
             scopes: vec![HashMap::new()],
@@ -2471,6 +2580,8 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
                 seen_impls: &seen_impls,
                 structs: &structs,
                 enums: &enums,
+                opaque_types: &opaque_types,
+                variadic_fns: &variadic_fns,
                 diags: &mut diags,
                 type_info: &mut type_info,
                 scopes: vec![HashMap::new()],
@@ -3186,8 +3297,40 @@ fn validate_type(
     enums: &HashMap<String, &EnumDecl>,
     diags: &mut Vec<Diagnostic>,
 ) {
+    let empty_opaque = HashSet::new();
+    validate_type_ctx(file, ty, span, structs, enums, &empty_opaque, false, diags);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_type_ctx(
+    file: &str,
+    ty: &Type,
+    span: Span,
+    structs: &HashMap<String, &StructDecl>,
+    enums: &HashMap<String, &EnumDecl>,
+    opaque_types: &HashSet<String>,
+    behind_ptr: bool,
+    diags: &mut Vec<Diagnostic>,
+) {
     match ty {
-        Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit | Type::Ptr => {}
+        Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit | Type::Ptr
+        | Type::CStr | Type::CInt | Type::CUInt | Type::CLong | Type::CULong
+        | Type::CShort | Type::CUShort | Type::CChar | Type::CUChar
+        | Type::CSize | Type::CSSize | Type::CFloat | Type::CDouble => {}
+        Type::CVoid => {
+            if !behind_ptr {
+                diags.push(Diagnostic::new(
+                    "E264_OPAQUE_BY_VALUE",
+                    file,
+                    span.line,
+                    span.col,
+                    "c_void cannot be used by value; wrap in Ptr[c_void] or MutPtr[c_void]".to_string(),
+                ));
+            }
+        }
+        Type::PtrT(inner) | Type::MutPtrT(inner) => {
+            validate_type_ctx(file, inner, span, structs, enums, opaque_types, true, diags);
+        }
         Type::GenericInst(name, args) => {
             for a in args {
                 validate_type(file, a, span, structs, enums, diags);
@@ -3264,7 +3407,17 @@ fn validate_type(
             }
         }
         Type::Named(name) => {
-            if !structs.contains_key(name) && !enums.contains_key(name) {
+            if opaque_types.contains(name) {
+                if !behind_ptr {
+                    diags.push(Diagnostic::new(
+                        "E264_OPAQUE_BY_VALUE",
+                        file,
+                        span.line,
+                        span.col,
+                        format!("opaque type '{}' cannot be used by value; wrap in Ptr[{}] or MutPtr[{}]", name, name, name),
+                    ));
+                }
+            } else if !structs.contains_key(name) && !enums.contains_key(name) {
                 diags.push(Diagnostic::new(
                     "E201_UNKNOWN_SYMBOL",
                     file,
@@ -3276,21 +3429,21 @@ fn validate_type(
         }
         Type::Fn(params, ret, _) => {
             for p in params {
-                validate_type(file, p, span, structs, enums, diags);
+                validate_type_ctx(file, p, span, structs, enums, opaque_types, false, diags);
             }
-            validate_type(file, ret, span, structs, enums, diags);
+            validate_type_ctx(file, ret, span, structs, enums, opaque_types, false, diags);
         }
         Type::DynTrait(_) => {}
         Type::Opt(inner) | Type::Vec(inner) | Type::Iter(inner) | Type::Chan(inner) | Type::Task(inner) | Type::Secret(inner) | Type::Untrusted(inner) | Type::Canary(inner) | Type::Uncertain(inner) => {
-            validate_type(file, inner, span, structs, enums, diags);
+            validate_type_ctx(file, inner, span, structs, enums, opaque_types, false, diags);
         }
         Type::Res(ok, err) => {
-            validate_type(file, ok, span, structs, enums, diags);
-            validate_type(file, err, span, structs, enums, diags);
+            validate_type_ctx(file, ok, span, structs, enums, opaque_types, false, diags);
+            validate_type_ctx(file, err, span, structs, enums, opaque_types, false, diags);
         }
         Type::Map(k, v) => {
-            validate_type(file, k, span, structs, enums, diags);
-            validate_type(file, v, span, structs, enums, diags);
+            validate_type_ctx(file, k, span, structs, enums, opaque_types, false, diags);
+            validate_type_ctx(file, v, span, structs, enums, opaque_types, false, diags);
             if !matches!(k.as_ref(), Type::I64 | Type::Bool | Type::Str) {
                 diags.push(Diagnostic::new(
                     "E202_TYPE_MISMATCH",
@@ -3315,6 +3468,8 @@ struct FnChecker<'a> {
     seen_impls: &'a HashSet<(String, String)>,
     structs: &'a HashMap<String, &'a StructDecl>,
     enums: &'a HashMap<String, &'a EnumDecl>,
+    opaque_types: &'a HashSet<String>,
+    variadic_fns: &'a HashSet<String>,
     diags: &'a mut Vec<Diagnostic>,
     type_info: &'a mut TypeInfo,
     scopes: Vec<HashMap<String, VarInfo>>,
@@ -3341,7 +3496,7 @@ impl<'a> FnChecker<'a> {
     }
 
     fn can_assign(&self, expected: &Type, actual: &Type) -> bool {
-        fn_types_assignable(expected, actual) || self.can_coerce_to_dyn(expected, actual)
+        fn_types_assignable(expected, actual) || ffi_ptr_assignable(expected, actual) || self.can_coerce_to_dyn(expected, actual)
     }
 
     fn lookup_interval(&self, name: &str) -> Option<Interval> {
@@ -3642,7 +3797,7 @@ impl<'a> FnChecker<'a> {
                 span,
             } => {
                 if let Some(t) = ty {
-                    validate_type(self.file, t, *span, self.structs, self.enums, self.diags);
+                    validate_type_ctx(self.file, t, *span, self.structs, self.enums, self.opaque_types, false, self.diags);
                 }
                 let inferred = self.check_expr(value, ty.as_ref());
                 let final_ty = match (ty, inferred) {
@@ -4880,7 +5035,8 @@ impl<'a> FnChecker<'a> {
     fn is_send_type(&self, ty: &Type) -> bool {
         match ty {
             Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit | Type::Bytes(_) => true,
-            Type::Ptr => false,
+            Type::Ptr | Type::PtrT(_) | Type::MutPtrT(_) | Type::CStr | Type::CVoid => false,
+            Type::CInt | Type::CUInt | Type::CLong | Type::CULong | Type::CShort | Type::CUShort | Type::CChar | Type::CUChar | Type::CSize | Type::CSSize | Type::CFloat | Type::CDouble => true,
             Type::Tensor(elem, _) => self.is_send_type(elem),
             Type::Vec(_) | Type::Iter(_) | Type::Map(_, _) => false,
             Type::Chan(inner) => self.is_send_type(inner),
@@ -4904,7 +5060,14 @@ impl<'a> FnChecker<'a> {
 
     fn check_expr_inner(&mut self, expr: &Expr, expected: Option<&Type>) -> Option<Type> {
         match &expr.kind {
-            ExprKind::Int(n) if *n < 0 => Some(Type::I64),
+            ExprKind::Int(n) if *n < 0 => {
+                if let Some(exp) = expected {
+                    if matches!(exp, Type::CInt | Type::CLong | Type::CShort | Type::CChar | Type::CSSize) {
+                        return Some(exp.clone());
+                    }
+                }
+                Some(Type::I64)
+            }
             ExprKind::Int(_) | ExprKind::UInt(_) => {
                 let (magnitude, default) = match expr.kind {
                     ExprKind::Int(n) => (n as u64, Type::I64),
@@ -4913,11 +5076,15 @@ impl<'a> FnChecker<'a> {
                 };
                 let ty = expected.filter(|ty| is_integer_type(ty)).unwrap_or(&default);
                 let max = match ty {
-                    Type::I64 => i64::MAX as u64,
-                    Type::U8 => u8::MAX as u64,
-                    Type::U32 => u32::MAX as u64,
-                    Type::U64 => u64::MAX,
-                    _ => unreachable!(),
+                    Type::I64 | Type::CLong | Type::CSSize => i64::MAX as u64,
+                    Type::U8 | Type::CUChar => u8::MAX as u64,
+                    Type::CChar => i8::MAX as u64,
+                    Type::CShort => i16::MAX as u64,
+                    Type::CUShort => u16::MAX as u64,
+                    Type::CInt => i32::MAX as u64,
+                    Type::U32 | Type::CUInt => u32::MAX as u64,
+                    Type::U64 | Type::CULong | Type::CSize => u64::MAX,
+                    _ => u64::MAX,
                 };
                 if magnitude > max {
                     self.err(
@@ -4928,11 +5095,34 @@ impl<'a> FnChecker<'a> {
                 }
                 Some(ty.clone())
             }
-            ExprKind::Float(_) => Some(if matches!(expected, Some(Type::F32)) {
-                Type::F32
-            } else {
-                Type::F64
+            ExprKind::Float(_) => Some(match expected {
+                Some(Type::F32) => Type::F32,
+                Some(Type::CFloat) => Type::CFloat,
+                Some(Type::CDouble) => Type::CDouble,
+                _ => Type::F64,
             }),
+            ExprKind::Cast { expr: inner, target_ty } => {
+                let src_ty = self.check_expr(inner, None)?;
+                let num_or_bool = |t: &Type| {
+                    matches!(t, Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool)
+                        || t.is_c_numeric()
+                };
+                let ptr_like = |t: &Type| {
+                    t.is_ffi_ptr() || matches!(t, Type::U64 | Type::I64 | Type::CSize | Type::CULong)
+                };
+                if num_or_bool(&src_ty) && num_or_bool(target_ty) {
+                    Some(target_ty.clone())
+                } else if ptr_like(&src_ty) && ptr_like(target_ty) {
+                    Some(target_ty.clone())
+                } else {
+                    self.err(
+                        expr.span,
+                        "E267_INVALID_FFI_CAST",
+                        format!("cannot cast {} to {}", src_ty.display(), target_ty.display()),
+                    );
+                    Some(target_ty.clone())
+                }
+            }
             ExprKind::Bool(_) => Some(Type::Bool),
             ExprKind::Str(_) => Some(Type::Str),
             ExprKind::FStr(parts) => {
@@ -5775,6 +5965,108 @@ impl<'a> FnChecker<'a> {
                     }
                     return Some(lt);
                 }
+                match callee.as_str() {
+                    "ptr_null" => {
+                        if !args.is_empty() {
+                            self.err(expr.span, "E205_ARITY_MISMATCH", "ptr_null() takes 0 arguments".to_string());
+                        }
+                        return Some(match expected {
+                            Some(t) if t.is_ffi_ptr() => t.clone(),
+                            _ => Type::Ptr,
+                        });
+                    }
+                    "mut_ptr_null" => {
+                        if !args.is_empty() {
+                            self.err(expr.span, "E205_ARITY_MISMATCH", "mut_ptr_null() takes 0 arguments".to_string());
+                        }
+                        return Some(match expected {
+                            Some(t @ (Type::MutPtrT(_) | Type::Ptr)) => t.clone(),
+                            _ => Type::Ptr,
+                        });
+                    }
+                    "ptr_is_null" => {
+                        if args.len() != 1 {
+                            self.err(expr.span, "E205_ARITY_MISMATCH", "ptr_is_null(p) takes 1 argument".to_string());
+                        } else if let Some(t) = self.check_expr(&args[0], None) {
+                            if !t.is_ffi_ptr() {
+                                self.err(args[0].span, "E202_TYPE_MISMATCH", format!("ptr_is_null expects pointer type, got {}", t.display()));
+                            }
+                        }
+                        return Some(Type::Bool);
+                    }
+                    "ptr_addr" => {
+                        if args.len() != 1 {
+                            self.err(expr.span, "E205_ARITY_MISMATCH", "ptr_addr(p) takes 1 argument".to_string());
+                        } else if let Some(t) = self.check_expr(&args[0], None) {
+                            if !t.is_ffi_ptr() {
+                                self.err(args[0].span, "E202_TYPE_MISMATCH", format!("ptr_addr expects pointer type, got {}", t.display()));
+                            }
+                        }
+                        return Some(Type::U64);
+                    }
+                    "cstr_from_str" => {
+                        if args.len() != 1 {
+                            self.err(expr.span, "E205_ARITY_MISMATCH", "cstr_from_str(s) takes 1 argument".to_string());
+                        } else if let Some(t) = self.check_expr(&args[0], Some(&Type::Str)) {
+                            if t != Type::Str {
+                                self.err(args[0].span, "E202_TYPE_MISMATCH", format!("cstr_from_str expects str, got {}", t.display()));
+                            }
+                        }
+                        return Some(Type::CStr);
+                    }
+                    "str_from_cstr" => {
+                        if args.len() != 1 {
+                            self.err(expr.span, "E205_ARITY_MISMATCH", "str_from_cstr(p) takes 1 argument".to_string());
+                        } else if let Some(t) = self.check_expr(&args[0], Some(&Type::CStr)) {
+                            if !t.is_ffi_ptr() {
+                                self.err(args[0].span, "E202_TYPE_MISMATCH", format!("str_from_cstr expects c_str or pointer, got {}", t.display()));
+                            }
+                        }
+                        return Some(Type::Str);
+                    }
+                    "cstr_len" => {
+                        if args.len() != 1 {
+                            self.err(expr.span, "E205_ARITY_MISMATCH", "cstr_len(p) takes 1 argument".to_string());
+                        } else if let Some(t) = self.check_expr(&args[0], Some(&Type::CStr)) {
+                            if !t.is_ffi_ptr() {
+                                self.err(args[0].span, "E202_TYPE_MISMATCH", format!("cstr_len expects c_str or pointer, got {}", t.display()));
+                            }
+                        }
+                        return Some(Type::U64);
+                    }
+                    "ffi_errno" => {
+                        if !args.is_empty() {
+                            self.err(expr.span, "E205_ARITY_MISMATCH", "ffi_errno() takes 0 arguments".to_string());
+                        }
+                        return Some(Type::I64);
+                    }
+                    "ffi_sizeof" | "ffi_alignof" => {
+                        if args.len() != 1 {
+                            self.err(expr.span, "E205_ARITY_MISMATCH", format!("{}(x) takes 1 argument", callee));
+                        } else {
+                            let _ = self.check_expr(&args[0], None);
+                        }
+                        return Some(Type::U64);
+                    }
+                    "addr_of" => {
+                        if args.len() != 1 {
+                            self.err(expr.span, "E205_ARITY_MISMATCH", "addr_of(x) takes 1 argument".to_string());
+                            return Some(Type::Ptr);
+                        }
+                        let inner = self.check_expr(&args[0], None).unwrap_or(Type::CVoid);
+                        return Some(Type::PtrT(Box::new(inner)));
+                    }
+                    "mut_addr_of" => {
+                        if args.len() != 1 {
+                            self.err(expr.span, "E205_ARITY_MISMATCH", "mut_addr_of(x) takes 1 argument".to_string());
+                            return Some(Type::Ptr);
+                        }
+                        let inner = self.check_expr(&args[0], None).unwrap_or(Type::CVoid);
+                        return Some(Type::MutPtrT(Box::new(inner)));
+                    }
+                    _ => {}
+                }
+
                 let Some(sig) = self.fns.get(callee).cloned() else {
                     self.err(
                         expr.span,
@@ -5787,7 +6079,9 @@ impl<'a> FnChecker<'a> {
                     return None;
                 };
 
-                if args.len() != sig.params.len() {
+                let is_var = self.variadic_fns.contains(callee);
+                let arity_bad = if is_var { args.len() < sig.params.len() } else { args.len() != sig.params.len() };
+                if arity_bad {
                     self.err(
                         expr.span,
                         "E205_ARITY_MISMATCH",
@@ -5799,6 +6093,11 @@ impl<'a> FnChecker<'a> {
                         ),
                     );
                 } else {
+                    if is_var && args.len() > sig.params.len() {
+                        for extra_arg in &args[sig.params.len()..] {
+                            let _ = self.check_expr(extra_arg, None);
+                        }
+                    }
                     for (i, (arg, exp)) in args.iter().zip(sig.params.iter()).enumerate() {
                         if let Some(actual) = self.check_expr(arg, Some(exp)) {
                             if matches!(actual, Type::Secret(_)) && !matches!(exp, Type::Secret(_)) {
@@ -6118,6 +6417,14 @@ impl<'a> FnChecker<'a> {
                 Some(sig.ret)
             }
             ExprKind::StructLit { name, fields, .. } => {
+                if self.opaque_types.contains(name) {
+                    self.err(
+                        expr.span,
+                        "E264_OPAQUE_BY_VALUE",
+                        format!("cannot construct opaque type '{}' directly; obtain via Ptr[{}] or MutPtr[{}]", name, name, name),
+                    );
+                    return None;
+                }
                 let Some(sdecl) = self.structs.get(name).copied() else {
                     self.err(
                         expr.span,
@@ -6131,7 +6438,7 @@ impl<'a> FnChecker<'a> {
                     seen.insert(fname.as_str());
                     if let Some(fdecl) = sdecl.fields.iter().find(|f| f.name == *fname) {
                         if let Some(actual) = self.check_expr(fexpr, Some(&fdecl.ty)) {
-                            if actual != fdecl.ty {
+                            if !self.can_assign(&fdecl.ty, &actual) {
                                 self.err(
                                     fexpr.span,
                                     "E202_TYPE_MISMATCH",
@@ -7484,7 +7791,7 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::VecLit { elem_ty, elems } => {
                 if let Some(et) = elem_ty {
-                    validate_type(self.file, et, expr.span, self.structs, self.enums, self.diags);
+                    validate_type_ctx(self.file, et, expr.span, self.structs, self.enums, self.opaque_types, false, self.diags);
                     return Some(Type::Vec(Box::new(et.clone())));
                 }
                 if elems.is_empty() {
@@ -7523,7 +7830,7 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::MapLit { key_ty, val_ty } => {
                 let mty = Type::Map(Box::new(key_ty.clone()), Box::new(val_ty.clone()));
-                validate_type(self.file, &mty, expr.span, self.structs, self.enums, self.diags);
+                validate_type_ctx(self.file, &mty, expr.span, self.structs, self.enums, self.opaque_types, false, self.diags);
                 Some(mty)
             }
             ExprKind::Range { start, end, .. } => {

@@ -1,0 +1,14 @@
+[package]
+name = "isurus_sqlite3"
+version = "0.1.0"
+entry = "src/lib.isr"
+
+[policy]
+allow = ["FFI(\"sqlite3\")", "FS.Read", "FS.Write"]
+allow_ffi = ["sqlite3"]
+
+[native]
+native_id = "sqlite3"
+native_mode = "system_lib"
+native_link_libs = ["sqlite3"]
+native_min_cc = "any"

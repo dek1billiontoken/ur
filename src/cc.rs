@@ -787,12 +787,54 @@ pub fn ensure_precompiled_rt(
     Some(obj_path)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeLinkOptions {
+    pub libs: Vec<String>,
+    pub frameworks: Vec<String>,
+    pub search_dirs: Vec<String>,
+    pub include_dirs: Vec<String>,
+    pub c_sources: Vec<String>,
+}
+
+impl NativeLinkOptions {
+    pub fn is_empty(&self) -> bool {
+        self.libs.is_empty()
+            && self.frameworks.is_empty()
+            && self.search_dirs.is_empty()
+            && self.include_dirs.is_empty()
+            && self.c_sources.is_empty()
+    }
+
+    pub fn push_lib(&mut self, lib: String) {
+        if !self.libs.contains(&lib) {
+            self.libs.push(lib);
+        }
+    }
+
+    pub fn push_framework(&mut self, fw: String) {
+        if !self.frameworks.contains(&fw) {
+            self.frameworks.push(fw);
+        }
+    }
+}
+
 pub fn compile_c_target_with_rt(
     src_c: &Path,
     out_path: &Path,
     opt: OptLevel,
     target: Option<&str>,
     rt_obj: Option<&Path>,
+) -> Result<PathBuf, String> {
+    compile_c_target_with_rt_and_links(src_c, out_path, opt, target, rt_obj, &NativeLinkOptions::default())
+}
+
+pub fn compile_c_target_with_rt_and_links(
+    src_c: &Path,
+    out_path: &Path,
+    opt: OptLevel,
+    target: Option<&str>,
+    rt_obj: Option<&Path>,
+    link_opts: &NativeLinkOptions,
 ) -> Result<PathBuf, String> {
     if let Some(t) = target {
         validate_target_triple(t)?;
@@ -865,10 +907,28 @@ pub fn compile_c_target_with_rt(
             if let Some(obj) = rt_obj {
                 cmd.arg(obj);
             }
+            for inc in &link_opts.include_dirs {
+                cmd.arg("-I").arg(inc);
+            }
+            for csrc in &link_opts.c_sources {
+                cmd.arg(csrc);
+            }
             cmd.arg("-o").arg(&final_out);
 
             for f in post_link_flags {
                 cmd.arg(f);
+            }
+
+            for dir in &link_opts.search_dirs {
+                cmd.arg("-L").arg(dir);
+            }
+            for lib in &link_opts.libs {
+                cmd.arg(format!("-l{}", lib));
+            }
+            if cfg!(target_os = "macos") && target.is_none() {
+                for fw in &link_opts.frameworks {
+                    cmd.arg("-framework").arg(fw);
+                }
             }
 
             append_link_flags(&mut cmd);
@@ -953,10 +1013,22 @@ pub fn compile_c_target_with_rt(
             if let Some(rt) = rt_obj {
                 cmd.arg(rt);
             }
+            for inc in &link_opts.include_dirs {
+                cmd.arg(format!("/I{}", inc));
+            }
+            for csrc in &link_opts.c_sources {
+                cmd.arg(csrc);
+            }
             cmd.arg("/link")
                 .arg("ws2_32.lib")
                 .arg("bcrypt.lib")
                 .arg("crypt32.lib");
+            for dir in &link_opts.search_dirs {
+                cmd.arg(format!("/LIBPATH:{}", dir));
+            }
+            for lib in &link_opts.libs {
+                cmd.arg(format!("{}.lib", lib));
+            }
             append_link_flags(&mut cmd);
             tmp_obj = Some(obj);
         }

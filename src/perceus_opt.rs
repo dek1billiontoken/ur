@@ -682,7 +682,7 @@ impl<'a> EscapeCtx<'a> {
                     self.mark_var_escaped(v);
                 }
             }
-            ExprKind::Unary { expr: inner, .. } => {
+            ExprKind::Unary { expr: inner, .. } | ExprKind::Cast { expr: inner, .. } => {
                 self.visit_expr(inner, false);
             }
             ExprKind::Spawn(inner) => {
@@ -1690,6 +1690,11 @@ mod tests {
     fn make_fn(name: &str, params: Vec<(&str, Type)>, ret_ty: Type, body: Vec<Stmt>) -> FnDecl {
         FnDecl {
             is_pub: false,
+            is_c_abi: false,
+            is_variadic: false,
+            link: None,
+            link_name: None,
+            export_name: None,
             is_extern: false,
             is_no_heap: false,
             is_async: false,
@@ -1716,6 +1721,8 @@ mod tests {
 
     fn make_module(structs: Vec<StructDecl>, functions: Vec<FnDecl>) -> Module {
         Module {
+            opaque_types: vec![],
+            links: vec![],
             name: "test".to_string(),
             imports: Vec::new(),
             structs,
@@ -1903,6 +1910,7 @@ mod tests {
     fn test_struct_field_storage_and_closure_capture_escape() {
         let box_struct = StructDecl {
             is_pub: false,
+            is_repr_c: false,
             is_linear: false,
             name: "BoxStr".to_string(),
             type_params: Vec::new(),
@@ -2012,6 +2020,7 @@ mod tests {
     fn test_reuse_on_self_assign_struct() {
         let node = StructDecl {
             is_pub: false,
+            is_repr_c: false,
             is_linear: false,
             name: "Node".to_string(),
             type_params: Vec::new(),
@@ -2184,6 +2193,7 @@ mod tests {
         // Mark `e` as owned by providing a List struct with an RC field so `is_managed_ty` is true.
         let list_s = StructDecl {
             is_pub: false,
+            is_repr_c: false,
             is_linear: false,
             name: "List".to_string(),
             type_params: Vec::new(),

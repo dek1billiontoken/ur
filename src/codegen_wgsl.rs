@@ -804,6 +804,11 @@ mod tests {
     fn make_fn(name: &str, params: Vec<Param>, ret_ty: Type, uses: Vec<&str>, body: Vec<Stmt>) -> FnDecl {
         FnDecl {
             is_pub: true,
+            is_c_abi: false,
+            is_variadic: false,
+            link: None,
+            link_name: None,
+            export_name: None,
             is_extern: false,
             is_no_heap: false,
             is_async: false,
@@ -1119,9 +1124,12 @@ mod tests {
         let m = Module {
             name: "shoal_gpu".to_string(),
             imports: vec![],
+            opaque_types: vec![],
+            links: vec![],
             structs: vec![StructDecl {
                 is_pub: true,
-                is_linear: false,
+                is_repr_c: false,
+            is_linear: false,
                 name: "LinearModel".to_string(),
                 type_params: vec![],
                 type_param_bounds: vec![],

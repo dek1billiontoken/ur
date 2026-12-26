@@ -150,6 +150,7 @@ fn uses_ffi(uses: &[String]) -> bool {
 
 fn type_fallback_reason(ty: &Type) -> Option<&'static str> {
     match ty {
+        Type::PtrT(_) | Type::MutPtrT(_) | Type::CStr | Type::CInt | Type::CUInt | Type::CLong | Type::CULong | Type::CShort | Type::CUShort | Type::CChar | Type::CUChar | Type::CSize | Type::CSSize | Type::CFloat | Type::CDouble | Type::CVoid => Some("C FFI type"),
         Type::Secret(_) => Some("secret[T]"),
         Type::Canary(_) => Some("canary[T]"),
         Type::Untrusted(inner)
@@ -243,7 +244,8 @@ fn expr_fallback_reason(expr: &Expr) -> Option<String> {
             FStrPart::Literal(_) => None,
             FStrPart::Expr(e) => expr_fallback_reason(e),
         }),
-        ExprKind::Unary { expr, .. }
+        ExprKind::Cast { expr, .. }
+        | ExprKind::Unary { expr, .. }
         | ExprKind::FieldAccess { object: expr, .. }
         | ExprKind::OptSome(expr)
         | ExprKind::ResOk(expr)
@@ -653,6 +655,7 @@ fn bin_op_symbol(op: BinOp) -> &'static str {
 
 fn emit_expr(expr: &Expr) -> Result<String, YdirError> {
     match &expr.kind {
+        ExprKind::Cast { expr, target_ty } => Ok(format!("{{\"kind\":\"cast\",\"target\":\"{}\",\"expr\":{}}}", json_escape(&target_ty.display()), emit_expr(expr)?)),
         ExprKind::Int(n) => Ok(format!("{{\"kind\":\"int\",\"value\":{}}}", n)),
         ExprKind::Spawn(inner) => Ok(format!("{{\"kind\":\"spawn\",\"expr\":{}}}", emit_expr(inner)?)),
         ExprKind::Await(inner) => Ok(format!("{{\"kind\":\"await\",\"expr\":{}}}", emit_expr(inner)?)),
