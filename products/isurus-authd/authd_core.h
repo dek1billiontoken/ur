@@ -1522,7 +1522,10 @@ static inline int authd_demo_seed(authd_state_t *s) {
         0x13,0x24,0x35,0x46,0x57,0x68,0x79,0x8A,
         0x9B,0xAC,0xBD,0xCE,0xDF,0xE0,0xF1,0x02
     };
-    static const uint8_t totp_sec[20] = "12345678901234567890";
+    static const uint8_t totp_sec[20] = {
+        '1','2','3','4','5','6','7','8','9','0',
+        '1','2','3','4','5','6','7','8','9','0'
+    };
     size_t rule_idx = 0u;
     int rc;
 

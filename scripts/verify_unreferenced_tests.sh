@@ -53,7 +53,7 @@ COVERED=0
 for file in "${DISCOVERED[@]}"; do
   if [[ "$file" == *.rs ]]; then
     COVERED=$((COVERED + 1)) # cargo test discovers Rust tests automatically.
-  elif rg -l -F -- "$(basename "$file")" .github/workflows scripts --glob '!scripts/verify_unreferenced_tests.sh' >/dev/null 2>&1; then
+  elif grep -rlF -- "$(basename "$file")" .github/workflows scripts 2>/dev/null | grep -vFq "scripts/verify_unreferenced_tests.sh"; then
     COVERED=$((COVERED + 1))
   else
     SELECTED+=("$file")
@@ -68,7 +68,7 @@ run_test() {
   local file="$1"
   local name="$(basename "$file")"
   local bin="$OUT/${name%.*}"
-  local -a flags=(-std=c99 -Wall -Wextra -Werror -pthread -Iruntime -Iruntime/vendor -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
+  local -a flags=(-std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pthread -I. -Iruntime -Iruntime/vendor -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
   local -a extra_sources=()
   local -a extra_libs=()
 
@@ -125,6 +125,9 @@ run_test() {
       ;;
     *.mjs)
       ISURUS_BIN="$ISURUS_BIN" "$NODE" "$file"
+      ;;
+    *.sh)
+      ISURUS_BIN="$ISURUS_BIN" bash "$file"
       ;;
     *)
       echo "No execution rule for $file" >&2

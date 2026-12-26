@@ -344,7 +344,8 @@ int main(void) {
     SSL_CTX_free(cctx);
     char rm_cmd[256];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", dir);
-    (void)system(rm_cmd);
+    int rm_rc = system(rm_cmd);
+    (void)rm_rc;
     printf("ALL 5 LIVE TLS 1.3 SERVER TESTS PASSED\n");
     return 0;
 }

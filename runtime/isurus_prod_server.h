@@ -233,7 +233,8 @@ static inline void *isurus_psrv_req_worker(void *arg) {
     }
     pthread_mutex_unlock(&srv->lock);
     char b = 'w';
-    (void)write(srv->wake_pipe[1], &b, 1);
+    int wake_rc = (int)write(srv->wake_pipe[1], &b, 1);
+    (void)wake_rc;
     return NULL;
 }
 
@@ -419,7 +420,8 @@ static inline void isurus_psrv_initiate_drain(isurus_psrv_t *srv, uint64_t drain
     srv->drain_deadline_ms = srv->drain_start_ms + drain_timeout_ms;
     srv->state = ISURUS_PSRV_DRAINING;
     char b = 'd';
-    (void)write(srv->wake_pipe[1], &b, 1);
+    int wake_rc = (int)write(srv->wake_pipe[1], &b, 1);
+    (void)wake_rc;
 }
 
 static inline void isurus_psrv_wait_and_destroy(isurus_psrv_t *srv) {
