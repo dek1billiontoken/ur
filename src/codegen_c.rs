@@ -6095,6 +6095,30 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 self.begin_temp_drops();
                 let expr_c = self.emit_expr(expr, f, indent, &mut prelude);
                 self.out.push_str(&prelude);
+                // `v.remove(i)` as a statement still owns what it took out.
+                let removed_ty = match &expr.kind {
+                    ExprKind::MethodCall { receiver, method, .. }
+                        if method == "remove"
+                            && matches!(self.type_info.expr_types.get(&receiver.span), Some(Type::Vec(_)))
+                            && !self
+                                .type_info
+                                .resolved_methods
+                                .contains_key(&(f.name.clone(), expr.span)) =>
+                    {
+                        self.type_info.expr_types.get(&expr.span).cloned()
+                    }
+                    _ => None,
+                };
+                if let Some(ty) = removed_ty {
+                    if self.is_managed_ty(&ty) {
+                        let ct = self.c_type(&ty);
+                        self.out.push_str(&format!("{pad}{ct}_dec({expr_c});\n"));
+                    } else {
+                        self.out.push_str(&format!("{pad}(void){expr_c};\n"));
+                    }
+                    self.end_temp_drops(indent);
+                    return;
+                }
                 let is_discarded_owned_str = self
                     .type_info
                     .expr_types
@@ -9289,7 +9313,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
         }
     }
 
-    /// Indexing a vector that an `if` expression or a slice made must release it,
+    /// Indexing a vector that an `if`, a slice or `remove` produced must release it,
     /// at the end of the statement: the element read from it is borrowed until
     /// its consumer has taken a reference of its own.
     fn release_indexed_temporary(
@@ -9302,7 +9326,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
     ) -> String {
         let made_here = match &object.kind {
             ExprKind::If { .. } => true,
-            ExprKind::MethodCall { method, .. } => method == SLICE_METHOD,
+            ExprKind::MethodCall { method, .. } => method == SLICE_METHOD || method == "remove",
             _ => false,
         };
         if !matches!(ty, Type::Vec(_)) || !made_here {

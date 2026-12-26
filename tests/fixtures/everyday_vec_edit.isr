@@ -99,6 +99,7 @@ pub fn main()
     }
     print_i64(n5.len())
     indexing()
+    discarding()
     let mut n4 = [str_concat("q", ""), "w"]
     for x in n4 {
         n4.remove(0)
@@ -184,4 +185,39 @@ fn indexing()
     while str_len(v[0..1][0]) > i { i += 1 }
     if v[0..1][0] == "m0" { print("eq") }
     print_i64(i)
+}
+
+struct R {
+    n: str,
+}
+enum E { A(str), B }
+
+fn take(mut_in: vec[vec[str]]) -> i64 {
+    let mut v = mut_in
+    v.remove(0)
+    return v.len()
+}
+
+fn discarding()
+    uses [IO]
+{
+    let s = str_concat("x", "y")
+    let mut vv = [[s], [s], [s], [s], [s]]
+    vv.remove(0)
+    print_i64(vv.remove(0).len())
+    print(vv.remove(0)[0])
+    print_i64(take(vv))
+    for t in vv.remove(0) { print(t) }
+    let mut ps = [R { n: s }, R { n: str_concat("a", "b") }, R { n: s }]
+    ps.remove(0)
+    print(ps.remove(0).n)
+    let mut es = [E.A(str_concat("e", "f")), E.B, E.A(s)]
+    es.remove(0)
+    print_i64(es.len())
+    let mut os = [Some(str_concat("o", "p")), None]
+    os.remove(0)
+    let mut fs = [|a: i64| a + str_len(s)]
+    let f = fs.remove(0)
+    print_i64(f(1))
+    print((if str_len(s) > 0 { [s] } else { [s] })[0])
 }
