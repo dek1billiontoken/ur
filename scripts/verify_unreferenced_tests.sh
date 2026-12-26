@@ -77,20 +77,28 @@ run_test() {
       if [[ "$name" == test_jwt_ed25519.c ]]; then
         extra_sources+=(runtime/vendor/monocypher.c)
       fi
-      # TLS suites exercise both the portable stub and OpenSSL implementation.
+      local -a variants=(default)
       case "$name" in
-        test_tls_server.c)
-          flags+=(-DISURUS_TLS_ENABLE_OPENSSL)
-          extra_libs+=(-lssl -lcrypto)
-          ;;
-        test_tls_transport.c|test_conn_pool_and_https_c99.c|tls_server_live_test.c)
-          flags+=(-DISURUS_TLS_OPENSSL)
-          extra_libs+=(-lssl -lcrypto)
+        test_tls_server.c|test_tls_transport.c|tls_server_live_test.c)
+          variants=(default openssl)
           ;;
       esac
-      "$CC" "${flags[@]}" "$file" "${extra_sources[@]}" "${extra_libs[@]}" -lm -o "$bin" || return $?
-      ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1:halt_on_error=1}" \
-      UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}" "$bin"
+      for variant in "${variants[@]}"; do
+        local -a variant_flags=("${flags[@]}") variant_libs=("${extra_libs[@]}")
+        local variant_bin="$bin-$variant"
+        if [[ "$variant" == openssl ]]; then
+          case "$name" in
+            test_tls_server.c) variant_flags+=(-DISURUS_TLS_ENABLE_OPENSSL) ;;
+            test_tls_transport.c|tls_server_live_test.c)
+              variant_flags+=(-DISURUS_TLS_OPENSSL)
+              ;;
+          esac
+          variant_libs+=(-lssl -lcrypto)
+        fi
+        "$CC" "${variant_flags[@]}" "$file" "${extra_sources[@]}" "${variant_libs[@]}" -lm -o "$variant_bin" || return $?
+        ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1:halt_on_error=1}" \
+        UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}" "$variant_bin" || return $?
+      done
       ;;
     *.isr)
       case "$name" in
