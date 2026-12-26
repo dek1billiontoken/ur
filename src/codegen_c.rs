@@ -6469,6 +6469,12 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     "f64_to_f32" => "isurus_f64_to_f32".to_string(),
                     "f32_to_str" => "isurus_f32_to_str".to_string(),
                     "f32_abs" => "isurus_f32_abs".to_string(),
+                    "httpd_listen" | "httpd_port" | "httpd_stop"
+                        if !self.module.functions.iter().any(|fun| fun.name == *callee) =>
+                    {
+                        self.emit_httpd_glue(callee);
+                        format!("isurus_stdlib_{callee}")
+                    }
                     other => {
                         if self.fn_locals.contains(other) || f.params.iter().any(|p| p.name == other && matches!(p.ty, Type::Fn(_, _, _))) {
                             other.to_string()
@@ -9605,6 +9611,12 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         "str_concat" => "isurus_str_concat".to_string(),
                         "str_len" => "isurus_str_len".to_string(),
                         "str_format_i64" => "isurus_str_format_i64".to_string(),
+                        "httpd_listen" | "httpd_port" | "httpd_stop"
+                            if !self.module.functions.iter().any(|fun| fun.name == *callee) =>
+                        {
+                            self.emit_httpd_glue(callee);
+                            format!("isurus_stdlib_{callee}")
+                        }
                         other => {
                             if self.fn_locals.contains(other)
                                 || f.params.iter().any(|p| p.name == other && matches!(p.ty, Type::Fn(_, _, _)))

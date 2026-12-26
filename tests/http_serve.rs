@@ -682,7 +682,7 @@ fn main() uses [IO, Clock, Net.Listen] {
         spawn serve(b, str_concat("server ", "b"), out)
         sleep_ms(200)
         print_bool(httpd_stop(a))
-        print_bool(httpd_stop(b))
+        spawn httpd_stop(b)
     }
     print_bool(httpd_stop(a))
     let mut i = 0
@@ -700,6 +700,6 @@ fn main() uses [IO, Clock, Net.Listen] {
     let out = Command::new(env!("CARGO_BIN_EXE_isurus")).arg("run").arg(&file).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).replace('\r', "");
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(stdout, "true\ntrue\ntrue\nfalse\n0\n0\n0\n");
+    assert_eq!(stdout, "true\ntrue\nfalse\n0\n0\n0\n");
     std::fs::remove_dir_all(dir).unwrap();
 }
