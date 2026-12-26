@@ -2175,6 +2175,22 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
             uses: vec![],
         },
     );
+    // Concurrent HTTP server. `httpd_serve` takes a handler whose capabilities
+    // vary, so it has no fixed signature here: see `check_httpd_serve`.
+    for (name, params, ret) in [
+        ("httpd_listen", vec![Type::Str, Type::I64], Type::Res(Box::new(Type::I64), Box::new(Type::Str))),
+        ("httpd_port", vec![Type::I64], Type::I64),
+        ("httpd_stop", vec![Type::I64], Type::Bool),
+    ] {
+        fns.insert(
+            name.to_string(),
+            FnSig {
+                params,
+                ret,
+                uses: vec!["Net.Listen".to_string()],
+            },
+        );
+    }
     fns.insert(
         "http_serve_once".to_string(),
         FnSig {
@@ -5511,6 +5527,178 @@ impl<'a> FnChecker<'a> {
         ty
     }
 
+    /// Requires `name` to be a struct with exactly these fields, because the C
+    /// glue of `httpd_serve` reads and writes them.
+    fn has_shape(&self, name: &str, fields: &[(&str, Type)]) -> bool {
+        self.structs.get(name).is_some_and(|sd| {
+            !sd.is_linear
+                && sd.fields.len() == fields.len()
+                && sd.fields.iter().zip(fields).all(|(f, (n, t))| f.name == *n && f.ty == *t)
+        })
+    }
+
+    fn require_cap(&mut self, span: Span, req: &str, what: &str) {
+        if self.allowed_caps.iter().any(|a| cap_satisfies(a, req)) {
+            return;
+        }
+        let (base, _) = split_cap(req);
+        if self.allowed_caps.iter().any(|a| split_cap(a).0 == base) {
+            self.err_patch(
+                span,
+                "E221_CAPABILITY_SCOPE_EXCEEDED",
+                format!("{what} requires '{req}' which exceeds caller's '{base}' scope"),
+                format!("widen caller uses [...] to include '{req}'"),
+            );
+        } else {
+            self.err_patch(
+                span,
+                "E204_MISSING_CAPABILITY",
+                format!("{what} requires capability '{req}'"),
+                format!("add '{req}' to caller signature: uses [{req}]"),
+            );
+        }
+    }
+
+    /// `httpd_serve(server, config, handler)`. The handler runs on several
+    /// threads at once, so it must be a function or a closure written here,
+    /// whose captures can be checked, and the caller must hold its capabilities.
+    fn check_httpd_serve(&mut self, span: Span, args: &[Expr]) -> Type {
+        let result = Type::Res(Box::new(Type::I64), Box::new(Type::Str));
+        self.require_cap(span, "Net.Listen", "call to 'httpd_serve'");
+        if args.len() != 3 {
+            self.err(span, "E205_ARITY_MISMATCH", "httpd_serve(server, config, handler) expects 3 arguments");
+            for a in args {
+                let _ = self.check_expr(a, None);
+            }
+            return result;
+        }
+        let untrusted = Type::Untrusted(Box::new(Type::Str));
+        let named = |n: &str| Type::Named(n.to_string());
+        let vec_of = |n: &str| Type::Vec(Box::new(Type::Named(n.to_string())));
+        let int_fields = [
+            "workers",
+            "max_connections",
+            "max_header_bytes",
+            "max_body_bytes",
+            "request_timeout_ms",
+            "idle_timeout_ms",
+            "write_timeout_ms",
+            "drain_timeout_ms",
+            "max_requests_per_connection",
+        ]
+        .map(|n| (n, Type::I64));
+        let shapes_ok = self.has_shape("ServerConfig", &int_fields)
+            && self.has_shape("RequestHeader", &[("name", untrusted.clone()), ("value", untrusted.clone())])
+            && self.has_shape(
+                "Request",
+                &[
+                    ("method", untrusted.clone()),
+                    ("path", untrusted.clone()),
+                    ("query", untrusted.clone()),
+                    ("headers", vec_of("RequestHeader")),
+                    ("body", untrusted.clone()),
+                ],
+            )
+            && self.has_shape("Header", &[("name", Type::Str), ("value", Type::Str)])
+            && self.has_shape("Response", &[("status", Type::I64), ("headers", vec_of("Header")), ("body", Type::Str)]);
+        if !shapes_ok {
+            self.err_patch(
+                span,
+                "E201_UNKNOWN_SYMBOL",
+                "httpd_serve needs the Request, Response and ServerConfig types of module http_server",
+                "add 'import http_server'",
+            );
+            for a in args {
+                let _ = self.check_expr(a, None);
+            }
+            return result;
+        }
+        for (arg, want) in args.iter().zip([Type::I64, named("ServerConfig")]) {
+            if let Some(got) = self.check_expr(arg, Some(&want)) {
+                if got != want {
+                    self.err(arg.span, "E202_TYPE_MISMATCH", format!("expected {}, got {}", want.display(), got.display()));
+                }
+            }
+        }
+        let handler = &args[2];
+        let direct = match &handler.kind {
+            ExprKind::Closure { .. } => true,
+            ExprKind::Ident(name) => self.lookup_var(name).is_none() && self.fns.contains_key(name),
+            _ => false,
+        };
+        let hint = Type::Fn(vec![named("Request")], Box::new(named("Response")), Vec::new());
+        let got = self.check_expr(handler, Some(&hint));
+        if !direct {
+            self.err_patch(
+                handler.span,
+                "E215_NON_SEND_SPAWN_ARG",
+                "httpd_serve needs a named function or a closure written in the call, so its captured values can be checked",
+                "pass the function by name, or write '|req: Request| -> Response { ... }' here",
+            );
+        }
+        match got {
+            Some(Type::Fn(params, ret, uses)) if params == [named("Request")] && *ret == named("Response") => {
+                for req in &uses {
+                    self.require_cap(handler.span, req, "the handler passed to 'httpd_serve'");
+                }
+            }
+            Some(other) => self.err(
+                handler.span,
+                "E202_TYPE_MISMATCH",
+                format!("handler must be fn(Request) -> Response, got {}", other.display()),
+            ),
+            None => {}
+        }
+        let captures = self.type_info.closure_captures.get(&handler.span).cloned().unwrap_or_default();
+        for cap in captures {
+            // The workers share a captured value, like an element of a shared vec.
+            // A function value may itself hold anything, so it cannot be vetted.
+            let mut scan = SendScan::new(self.structs, self.enums);
+            let why = match scan.visit(&cap.ty, true, &[]) {
+                Err(why) => Some(why),
+                Ok(()) if self.holds_fn(&cap.ty, &mut HashSet::new()) => Some("a function value"),
+                Ok(()) => matches!(&cap.ty, Type::Named(n) if self.structs.get(n).is_some_and(|sd| sd.is_linear))
+                    .then_some("a linear value"),
+            };
+            if let Some(why) = why {
+                self.err_patch(
+                    handler.span,
+                    "E215_NON_SEND_SPAWN_ARG",
+                    format!(
+                        "handler captures '{}' of type '{}', which cannot be shared between worker threads: it holds {}",
+                        cap.name,
+                        cap.ty.display(),
+                        why
+                    ),
+                    "capture numbers, str, vec, map, chan[T] or structs of them, or build the value inside the handler",
+                );
+            }
+        }
+        result
+    }
+
+    fn holds_fn(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Fn(..) | Type::DynTrait(_) => true,
+            Type::Tensor(i, _) | Type::Vec(i) | Type::Iter(i) | Type::Chan(i) | Type::Task(i) | Type::Opt(i)
+            | Type::Secret(i) | Type::Untrusted(i) | Type::Canary(i) | Type::Uncertain(i) => self.holds_fn(i, seen),
+            Type::Res(a, b) | Type::Map(a, b) => self.holds_fn(a, seen) || self.holds_fn(b, seen),
+            Type::GenericInst(_, args) => args.iter().any(|a| self.holds_fn(a, seen)),
+            Type::Named(name) => {
+                if !seen.insert(name.clone()) {
+                    false
+                } else if let Some(sd) = self.structs.get(name) {
+                    sd.fields.iter().any(|f| self.holds_fn(&f.ty, seen))
+                } else if let Some(ed) = self.enums.get(name) {
+                    ed.variants.iter().any(|v| v.payload.as_ref().is_some_and(|t| self.holds_fn(t, seen)))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// E215: a spawn argument must be safe to use from two threads.
     fn check_spawn_arg(&mut self, callee: &str, i: usize, span: Span, ty: &Type) {
         let mut scan = SendScan::new(self.structs, self.enums);
@@ -5955,6 +6143,9 @@ impl<'a> FnChecker<'a> {
                         }
                         return Some(*ret_ty);
                     }
+                }
+                if callee == "httpd_serve" && !self.fns.contains_key(callee) {
+                    return Some(self.check_httpd_serve(expr.span, args));
                 }
                 if callee == "chan_new" && !self.fns.contains_key(callee) {
                     if args.len() != 1 {

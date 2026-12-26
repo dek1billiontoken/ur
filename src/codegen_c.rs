@@ -94,6 +94,7 @@ pub fn emit_with_hook_options(
         emits_pqc_bridge_mlkem: false,
         emits_pqc_bridge_xwing: false,
         emits_http_server_live: false,
+        emits_httpd: false,
         emits_structured_async: false,
         emits_c10k_net: false,
         emits_ffi_runtime: false,
@@ -147,6 +148,70 @@ pub fn emit_with_hook_options(
 /// call only some of them. Expressions are also emitted fully parenthesized.
 /// Clang, unlike GCC, reports both, which breaks strict `-Wall -Wextra -Werror`
 /// builds.
+/// Converts between the server's C request/reply and the `Request`/`Response`
+/// structs of `packages/http_server`. The checker has verified their shape.
+const HTTPD_SERVE_GLUE: &str = r#"static inline isurus_untrusted_str isurus_httpd_take(char** p) {
+    isurus_untrusted_str u;
+    u.value = isurus_str_own(*p);
+    *p = NULL;
+    return u;
+}
+
+static void isurus_httpd_handle(void* user, isurus_hsv_request* in, isurus_hsv_reply* out) {
+    @FN@* h = (@FN@*)user;
+    isurus_vec_RequestHeader headers = isurus_vec_RequestHeader_new();
+    for (int i = 0; i < in->header_count; i++) {
+        isurus_struct_RequestHeader field;
+        field.name = isurus_httpd_take(&in->headers[i].name);
+        field.value = isurus_httpd_take(&in->headers[i].value);
+        headers = isurus_vec_RequestHeader_push(headers, field);
+        isurus_struct_RequestHeader_dec(field);
+    }
+    isurus_struct_Request req;
+    req.method = isurus_httpd_take(&in->method);
+    req.path = isurus_httpd_take(&in->path);
+    req.query = isurus_httpd_take(&in->query);
+    req.headers = headers;
+    req.body = isurus_httpd_take(&in->body);
+    isurus_struct_Response resp = h->fn(h->env, req);
+    isurus_hsv_reply_status(out, resp.status);
+    for (int64_t i = 0; i < isurus_vec_Header_len(resp.headers); i++) {
+        isurus_struct_Header field = isurus_vec_Header_at(resp.headers, i);
+        isurus_hsv_reply_header(out, field.name, field.value);
+    }
+    isurus_hsv_reply_body(out, resp.body);
+    isurus_struct_Response_dec(resp);
+    isurus_struct_Request_dec(req);
+}
+
+static void isurus_httpd_release(void* user) {
+    @FN@_dec(*(@FN@*)user);
+    free(user);
+}
+
+static inline isurus_res_i64_str isurus_stdlib_httpd_serve(int64_t srv, isurus_struct_ServerConfig c, @FN@ handler) {
+    isurus_hsv_config cfg;
+    const char* err = NULL;
+    @FN@* user = (@FN@*)malloc(sizeof(*user));
+    if (!user) isurus_oom();
+    cfg.workers = c.workers;
+    cfg.max_connections = c.max_connections;
+    cfg.max_header_bytes = c.max_header_bytes;
+    cfg.max_body_bytes = c.max_body_bytes;
+    cfg.request_timeout_ms = c.request_timeout_ms;
+    cfg.idle_timeout_ms = c.idle_timeout_ms;
+    cfg.write_timeout_ms = c.write_timeout_ms;
+    cfg.drain_timeout_ms = c.drain_timeout_ms;
+    cfg.max_requests_per_connection = c.max_requests_per_connection;
+    /* The handler is a function name (no environment) or a closure written in
+     * the call, which codegen never drops: its reference passes to the server. */
+    *user = handler;
+    int64_t n = isurus_hsv_serve(srv, &cfg, isurus_httpd_handle, user, isurus_httpd_release, &err);
+    return n >= 0 ? isurus_res_i64_str_ok(n) : isurus_res_i64_str_err(err);
+}
+
+"#;
+
 const CLANG_WARNINGS_PUSH: &str = "\
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -560,6 +625,7 @@ struct CGen<'a> {
     emits_pqc_bridge_mlkem: bool,
     emits_pqc_bridge_xwing: bool,
     emits_http_server_live: bool,
+    emits_httpd: bool,
     emits_structured_async: bool,
     emits_c10k_net: bool,
     emits_ffi_runtime: bool,
@@ -1292,6 +1358,28 @@ impl<'a> CGen<'a> {
                 && !self.fn_locals.contains(callee.as_str()));
         let ty = self.type_info.expr_types.get(&expr.span)?;
         (owned && *ty != Type::Str && self.is_managed_ty(ty)).then(|| self.c_type(ty))
+    }
+
+    /// C glue for the `httpd_*` built-ins of the concurrent HTTP server. Each
+    /// piece is emitted only when used, after the program's types.
+    fn emit_httpd_glue(&mut self, callee: &str) {
+        self.emits_http_server_live = true;
+        self.emits_httpd = true;
+        if !self.fn_wrappers.insert(format!("__{callee}")) {
+            return;
+        }
+        let code = match callee {
+            "httpd_listen" => "static inline isurus_res_i64_str isurus_stdlib_httpd_listen(isurus_str host, int64_t port) {\n    int64_t h = isurus_hsv_listen(host, port);\n    return h >= 0 ? isurus_res_i64_str_ok(h) : isurus_res_i64_str_err(\"httpd_listen failed\");\n}\n\n".to_string(),
+            "httpd_port" => "static inline int64_t isurus_stdlib_httpd_port(int64_t srv) { return isurus_hsv_port(srv); }\n\n".to_string(),
+            "httpd_stop" => "static inline bool isurus_stdlib_httpd_stop(int64_t srv) { return isurus_hsv_stop(srv); }\n\n".to_string(),
+            _ => {
+                let request = Type::Named("Request".to_string());
+                let response = Type::Named("Response".to_string());
+                let fn_ct = self.c_type(&Type::Fn(vec![request], Box::new(response), Vec::new()));
+                HTTPD_SERVE_GLUE.replace("@FN@", &fn_ct)
+            }
+        };
+        self.trampolines.push_str(&code);
     }
 
     fn pqc_builtin(&mut self, name: &str, f: &FnDecl) -> Option<pqc::Builtin> {
@@ -4844,6 +4932,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                  static inline bool isurus_stdlib_http_server_close(int64_t srv) { return isurus_http_srv_close(srv) != 0; }\n"
             );
         }
+        if self.emits_httpd {
+            pqc_sources.push_str(include_str!("../runtime/isurus_http_serve.h"));
+        }
         if self.emits_structured_async {
             pqc_sources.push_str(include_str!("../runtime/isurus_structured_async_bridge.h"));
             pqc_sources.push_str(
@@ -8118,6 +8209,12 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     "http_live_post_json" => {
                         self.emits_live_net = true;
                         "isurus_stdlib_http_live_post_json".to_string()
+                    }
+                    "httpd_listen" | "httpd_port" | "httpd_stop" | "httpd_serve"
+                        if !self.module.functions.iter().any(|fun| fun.name == *callee) =>
+                    {
+                        self.emit_httpd_glue(callee);
+                        format!("isurus_stdlib_{callee}")
                     }
                     "http_server_bind" => {
                         self.emits_http_server_live = true;
