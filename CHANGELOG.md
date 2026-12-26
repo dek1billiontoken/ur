@@ -6,6 +6,7 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 ## [Unreleased]
 
 ### Added
+- Recursive data types. A `struct` or `enum` may refer to itself, directly or through other types, when every such cycle passes through `vec[...]` or `map[K, ...]` values, generic types included (`tests/recursive_types.rs`). Releasing a deep value does not use the call stack. `==`, `debug` and `to_json` on recursive types stop with `ISURUS DEPTH FAILURE` (exit `108`) past 1000 levels (64 for JSON). `push`, `pop`, `set` and `remove` on a recursive value need a `let mut` variable that owns it (`E203_IMMUTABLE_ASSIGN`). The WebAssembly, WGSL and Cranelift backends do not support these types, and `isurus prove` reports `UNSUPPORTED`. `E228_CYCLIC_TYPE` now says which cycles are rejected and why.
 - `vec[T]` element mutation: `v[i] = x` (including `grid[r][c] = x`, `s.items[i] = x` and `v[i].field = x`), `v.swap(i, j)` and a stable `v.sort()` for integers, floats and `str` (`tests/vec_mutation.rs`).
 - Compound assignment `+=`, `-=`, `*=`, `/=`, `%=` on variables, fields and elements, evaluating each index once.
 - Top-level `const` and `pub const` (integers, floats, `bool`, `str`), evaluated at compile time. New diagnostic `E270_CONST_EVAL`.
@@ -14,6 +15,9 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 - On a terminal, diagnostics show the source line with an ASCII marker under the problem, and `isurus test` ends with a pass/fail bar. Piped output and `--ai` are unchanged. `ISURUS_DISPLAY=rich|plain` overrides the choice and `NO_COLOR` turns colour off.
 
 ### Fixed
+- `v[i].push(x)`, `pop`, `set` and `remove` through an index on a `let mut` variable no longer change copies of the vector, and `v[i].field.push(x)` now compiles.
+- Use-after-free when the result of `v.first()` or `v.last()` outlived the vector.
+- `v.push(x)` and `m.set(k, x)` take their reference on `x` before copying a shared buffer.
 - Out-of-bounds read: a bounds check was dropped after `i < v.len()` even when `v` had since shrunk (for example `v.pop()` inside another expression or a loop body) or an inner binding shadowed `v`.
 - Closure parameters that the body does not use no longer make the generated C warn.
 - Use-after-free when the body of a `for x in v` or `for (k, v) in m` loop reassigned or changed the collection. The loop now holds its own reference and visits the elements the collection had when it started.

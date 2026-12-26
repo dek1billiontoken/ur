@@ -103,7 +103,13 @@ Existing integer literals in the `i64` range still default to `i64` without an u
 - **Bitwise operations**: `&`, `|`, `^`, and unary `~` work on `i64`, `u8`, `u32`, and `u64`; the binary operands must match. `<<`, `>>`, `rotl(value, count)`, and `rotr(value, count)` accept an integer count and return the value's type. Left shifts discard high bits; unsigned right shifts fill with zero, while signed right shifts extend the sign bit. Rotations preserve all bits. A literal count outside `0..width-1` is rejected; an out-of-range runtime count traps with exit `102`.
   - From higher to lower precedence: unary, multiplicative, additive, shift, relational, equality, `&`, `^`, `|`, `&&`, `||`.
 - **Fixed-size bytes**: `bytes[N]`, where `N` is a decimal integer literal from `1` to `1048576`, stores `N` bytes inline and copies by value. `bytes_zero()` needs an expected `bytes[N]` type and initializes every byte to zero. `.len()` returns `i64`; `.get(i)` and `[i]` return `u8`; `.set(i, value)` requires a mutable variable and a `u8` value. Indices are zero-based `i64` values, with bounds failures exiting `102`. `==` and `!=` compare contents of arrays of the same length.
-- **Runtime exit codes**: `101` contract, `102` bounds, `103` OOM, `104` concurrency, `105` assertion, `106` arithmetic.
+- **Recursive types**: a `struct` or `enum` may refer to itself, directly or mutually, when every such cycle passes through a `vec[...]` or a `map[K, ...]` value, for example `struct Node { val: i64, kids: vec[Node] }` or `enum Json { Null, Arr(vec[Json]), Obj(map[str, Json]) }`. `opt`, `res`, fields and enum payloads may appear on the cycle but do not break it. Cycles through `chan`, `Task`, a function type or a map key are rejected (`E228_CYCLIC_TYPE`).
+  - Values keep value semantics: storing a value inside itself stores a copy, so reference counts never form a cycle.
+  - `push`, `pop`, `set` and `remove` on a recursive value require a `let mut` variable that owns it (`E203_IMMUTABLE_ASSIGN` otherwise).
+  - Releasing a value uses a work list, not recursion, so depth is limited only by memory.
+  - `==` and `debug` stop past 1000 nested values; `to_json` and `from_json` stop past 64 nested objects and arrays. `==`, `debug` and `to_json` exit with `108` and `ISURUS DEPTH FAILURE`; `from_json` returns `Err`.
+  - Only the C99 backend supports them. `isurus prove` reports `UNSUPPORTED` for functions that take them.
+- **Runtime exit codes**: `101` contract, `102` bounds, `103` OOM, `104` concurrency, `105` assertion, `106` arithmetic, `108` value too deep.
 
 ## v1.5 Secrets and Memory Hygiene
 
@@ -353,7 +359,7 @@ Implemented `E2xx_*` diagnostic codes present in `src/` that were not yet named 
 | `E208_INVALID_TRY_OP` | `src/checker.rs` | `?` operator used on `opt[T]` or `res[T, E]` inside a function with an incompatible return type |
 | `E210_POLICY_DENIED_CAPABILITY` | `src/policy.rs` | Function declares or invokes a capability forbidden by `--allow`/`--deny` or manifest policy (short form `E210` is referenced above) |
 | `E212_IMPORT_NOT_FOUND` | `src/loader.rs`, `src/lockfile.rs` | Imported module `<mod>.isr` or declared dependency path cannot be found |
-| `E228_CYCLIC_TYPE` | `src/checker.rs` | Cyclic type reference prevents deterministic Perceus RC reclamation |
+| `E228_CYCLIC_TYPE` | `src/checker.rs` | A type refers to itself with no `vec`/`map` in between (no finite size), or through `chan`, `Task`, a function type or a map key |
 | `E229_MISSING_TRAIT_IMPL` | `src/checker.rs` | `impl` block omits a required method declared by the trait |
 | `E230_TRAIT_SIG_MISMATCH` | `src/checker.rs` | Trait `impl` method signature (params, return type, or `uses`) does not match the trait declaration |
 | `E231_DUPLICATE_TRAIT_IMPL` | `src/checker.rs` | Duplicate `impl` of the same trait for the same target type |

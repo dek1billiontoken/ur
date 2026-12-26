@@ -11,6 +11,7 @@ title: Language and stdlib
 - Primitives: `i64`, `u8` (`byte`), `u32`, `u64`, `f64`, `bool`, `str`, `()`
 - Generic functions: `fn id[T](x: T) -> T` lowered via zero-cost compile-time monomorphization
 - Composite data: `struct` with field access, tagged `enum` lowered to C99 tagged unions
+- Recursive types: a `struct` or `enum` can contain itself through a `vec` or a `map` (see below)
 - Exhaustive `match`: statement and expression forms (`E207_NON_EXHAUSTIVE_MATCH`)
 - Error propagation: `opt[T]` (`Some`/`None`), `res[T, E]` (`Ok`/`Err`), and postfix `?` (`E208_INVALID_TRY_OP`)
 - Contracts: runtime `pre <cond>` and `post (r) => <cond>` verified at execution and via `isurus fuzz`
@@ -71,6 +72,21 @@ The loader resolves `<mod>.isr` in topological order, exposes only `pub` declara
 - `vec[T]`: `vec[T]()`, `[1, 2, 3]`, `push`, `pop`, `get`, `len`, `swap(i, j)`, `sort()`, `sort_by(|a: T, b: T| ...)`, `insert(i, x)`, `remove(i)`, slices `v[a..b]` (an independent copy), bounds-checked `v[i]` and `v[i] = x`, `for x in v`
 - `map[K, V]`: `map[K, V]()` with `i64`, `bool`, or `str` keys, plus `set`, `get`, `has`, `remove`, `len`
 - Memory behavior in `runtime/isurus_rt.h`: in-place mutation when `rc == 1`, copy-on-write when `rc > 1`, telemetry via `rc_live()` and `rc_reuses()`.
+
+### Recursive types
+
+A `struct` or `enum` may refer to itself, directly or through other types, as long as every such loop goes through a `vec[...]` or a `map[K, ...]` value:
+
+```
+struct Node { val: i64, kids: vec[Node] }
+enum Json { Null, Num(f64), Text(str), Arr(vec[Json]), Obj(map[str, Json]) }
+```
+
+- `next: opt[Node]` is rejected (`E228_CYCLIC_TYPE`): the type would have no finite size. Use `vec[Node]`. Loops through `chan`, `Task`, function types and map keys are rejected too.
+- Values are copied when written, so `n.kids.push(n)` adds a copy of `n` as it was. Nothing can contain itself.
+- To `push`, `pop`, `set` or `remove` inside such a value, hold it in a `let mut` variable. A parameter, loop variable or `match` binding is read-only.
+- Releasing a very deep value is safe on any stack size. `==` and `debug` stop past 1000 levels and `to_json` past 64, with exit code `108`.
+- The WebAssembly, WGSL and Cranelift backends do not support recursive types.
 
 ## Structured concurrency
 
