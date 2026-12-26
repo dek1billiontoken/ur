@@ -12,7 +12,7 @@ description: คู่มือไวยากรณ์ ชนิดข้อม
 - ชนิดข้อมูลพื้นฐาน (Primitives): `i64`, `u8` (`byte`), `u32`, `u64`, `f64`, `bool`, `str`, `()`
 - ฟังก์ชัน Generic: `fn id[T](x: T) -> T` แปลงเป็นโค้ดเฉพาะชนิดตั้งแต่ตอนคอมไพล์แบบ zero-cost (monomorphization)
 - ข้อมูลเชิงประกอบ: `struct` พร้อมการเข้าถึงฟิลด์ และ tagged `enum` ที่แปลงเป็น C99 tagged union
-- ชนิดข้อมูลแบบเรียกซ้ำ: `struct` หรือ `enum` มีตัวเองอยู่ข้างในได้ผ่าน `vec` หรือ `map` (ดูหัวข้อด้านล่าง)
+- ชนิดข้อมูลแบบเรียกซ้ำ: `struct` หรือ `enum` อ้างถึงตัวเองได้ เช่น ต้นไม้และลิงก์ลิสต์ (ดูหัวข้อด้านล่าง)
 - `match` แบบครบทุกกรณี (Exhaustive): รองรับทั้งแบบ statement และ expression (`E207_NON_EXHAUSTIVE_MATCH`)
 - การจัดการ Error: `opt[T]` (`Some`/`None`), `res[T, E]` (`Ok`/`Err`) และตัวดำเนินการ `?` (`E208_INVALID_TRY_OP`)
 - สัญญาเงื่อนไข (Contracts): `pre <cond>` และ `post (r) => <cond>` ตรวจสอบทั้งตอนรันและผ่าน `isurus fuzz`
@@ -41,16 +41,38 @@ import v06_math
 
 ### ชนิดข้อมูลแบบเรียกซ้ำ (Recursive types)
 
-`struct` หรือ `enum` อ้างถึงตัวเองได้ ทั้งโดยตรงและผ่านชนิดอื่น ถ้าทุกวงอ้างอิงผ่านค่าของ `vec[...]` หรือ `map[K, ...]`:
+`struct` หรือ `enum` อ้างถึงตัวเองได้ ทั้งโดยตรงและผ่านชนิดอื่น ตัวอย่างต้นไม้ค้นหาแบบทวิภาค (binary search tree):
+
+```
+struct Tree { v: i64, left: opt[Tree], right: opt[Tree] }
+
+fn insert(t: opt[Tree], v: i64) -> Tree {
+    match t {
+        None => { return Tree { v: v, left: None, right: None } }
+        Some(n) => {
+            let mut m = n
+            if v < m.v {
+                m.left = Some(insert(m.left, v))
+            } else {
+                m.right = Some(insert(m.right, v))
+            }
+            return m
+        }
+    }
+}
+```
+
+ใช้กับ `vec`, `map` และ enum ได้เช่นกัน:
 
 ```
 struct Node { val: i64, kids: vec[Node] }
-enum Json { Null, Num(f64), Text(str), Arr(vec[Json]), Obj(map[str, Json]) }
+enum Expr { Num(i64), Neg(Expr) }
 ```
 
-- `next: opt[Node]` ไม่ผ่านการตรวจ (`E228_CYCLIC_TYPE`) เพราะชนิดนั้นมีขนาดไม่จำกัด ให้ใช้ `vec[Node]` แทน วงอ้างอิงที่ผ่าน `chan`, `Task`, ชนิดฟังก์ชัน หรือคีย์ของ map ก็ไม่ผ่านเช่นกัน
+- ชนิดต้องมีค่าขนาดจำกัดอย่างน้อยหนึ่งค่า `struct A { next: A }` และ `enum E { X(E) }` ไม่ผ่านการตรวจ (`E228_CYCLIC_TYPE`) ให้เขียนเป็น `next: opt[A]` หรือเพิ่ม variant ที่เป็นจุดสิ้นสุด วงอ้างอิงที่ผ่าน `chan`, `Task`, ชนิดฟังก์ชัน หรือคีย์ของ map ก็ไม่ผ่านเช่นกัน
 - ค่าจะถูกคัดลอกเมื่อมีการเขียน ดังนั้น `n.kids.push(n)` คือการเพิ่มสำเนาของ `n` ณ ตอนนั้น ไม่มีค่าใดบรรจุตัวเองได้
 - จะ `push`, `pop`, `set` หรือ `remove` ภายในค่าเหล่านี้ได้ ต้องเก็บค่าไว้ในตัวแปร `let mut` ส่วนพารามิเตอร์ ตัวแปรของลูป และตัวแปรที่ผูกจาก `match` อ่านได้อย่างเดียว
+- การกำหนดต้นไม้หรือลิสต์ให้ตัวแปรใหม่จะใช้ข้อมูลร่วมกันโดยไม่คัดลอกทั้งโครงสร้าง และการแก้สำเนาหนึ่งไม่กระทบสำเนาอื่น
 - การคืนหน่วยความจำของค่าที่ซ้อนลึกมากไม่ใช้ stack จึงไม่ล้น ส่วน `==` และ `debug` จะหยุดเมื่อลึกเกิน 1000 ชั้น และ `to_json` เมื่อลึกเกิน 64 ชั้น ด้วย exit code `108`
 - backend แบบ WebAssembly, WGSL และ Cranelift ยังไม่รองรับชนิดข้อมูลแบบเรียกซ้ำ
 

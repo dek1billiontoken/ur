@@ -11,7 +11,7 @@ title: Language and stdlib
 - Primitives: `i64`, `u8` (`byte`), `u32`, `u64`, `f64`, `bool`, `str`, `()`
 - Generic functions: `fn id[T](x: T) -> T` lowered via zero-cost compile-time monomorphization
 - Composite data: `struct` with field access, tagged `enum` lowered to C99 tagged unions
-- Recursive types: a `struct` or `enum` can contain itself through a `vec` or a `map` (see below)
+- Recursive types: a `struct` or `enum` can refer to itself, as in trees and linked lists (see below)
 - Exhaustive `match`: statement and expression forms (`E207_NON_EXHAUSTIVE_MATCH`)
 - Error propagation: `opt[T]` (`Some`/`None`), `res[T, E]` (`Ok`/`Err`), and postfix `?` (`E208_INVALID_TRY_OP`)
 - Contracts: runtime `pre <cond>` and `post (r) => <cond>` verified at execution and via `isurus fuzz`
@@ -75,16 +75,38 @@ The loader resolves `<mod>.isr` in topological order, exposes only `pub` declara
 
 ### Recursive types
 
-A `struct` or `enum` may refer to itself, directly or through other types, as long as every such loop goes through a `vec[...]` or a `map[K, ...]` value:
+A `struct` or `enum` may refer to itself, directly or through other types. A binary search tree:
+
+```
+struct Tree { v: i64, left: opt[Tree], right: opt[Tree] }
+
+fn insert(t: opt[Tree], v: i64) -> Tree {
+    match t {
+        None => { return Tree { v: v, left: None, right: None } }
+        Some(n) => {
+            let mut m = n
+            if v < m.v {
+                m.left = Some(insert(m.left, v))
+            } else {
+                m.right = Some(insert(m.right, v))
+            }
+            return m
+        }
+    }
+}
+```
+
+`vec`, `map` and enums work the same way:
 
 ```
 struct Node { val: i64, kids: vec[Node] }
-enum Json { Null, Num(f64), Text(str), Arr(vec[Json]), Obj(map[str, Json]) }
+enum Expr { Num(i64), Neg(Expr) }
 ```
 
-- `next: opt[Node]` is rejected (`E228_CYCLIC_TYPE`): the type would have no finite size. Use `vec[Node]`. Loops through `chan`, `Task`, function types and map keys are rejected too.
+- A type must have a finite value. `struct A { next: A }` and `enum E { X(E) }` are rejected (`E228_CYCLIC_TYPE`); write `next: opt[A]`, or add a variant that stops. Loops through `chan`, `Task`, function types and map keys are rejected too.
 - Values are copied when written, so `n.kids.push(n)` adds a copy of `n` as it was. Nothing can contain itself.
 - To `push`, `pop`, `set` or `remove` inside such a value, hold it in a `let mut` variable. A parameter, loop variable or `match` binding is read-only.
+- A tree or list is shared, not copied, when you assign it, and changing one copy never changes another.
 - Releasing a very deep value is safe on any stack size. `==` and `debug` stop past 1000 levels and `to_json` past 64, with exit code `108`.
 - The WebAssembly, WGSL and Cranelift backends do not support recursive types.
 
