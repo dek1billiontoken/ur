@@ -215,3 +215,28 @@ fn incremental_build_cache_hit_invalidation_and_no_cache() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+/// A changed compiler flag must not reuse a binary built without it.
+#[test]
+fn build_cache_depends_on_compiler_flags() {
+    let root = fresh_temp_dir("ccflags");
+    fs::write(root.join("a.isr"), "mod a\nfn main() uses [IO] {\n    print(\"ok\")\n}\n").unwrap();
+    let build = |flags: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_isurus"));
+        cmd.current_dir(&root).args(["build", "a.isr", "-o", "a_bin"]);
+        cmd.env_remove("ISURUS_CC_FLAGS").env_remove("ISURUS_NO_CACHE");
+        if let Some(f) = flags {
+            cmd.env("ISURUS_CC_FLAGS", f);
+        }
+        let out = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{err}");
+        err.contains("cached build")
+    };
+    assert!(!build(None));
+    assert!(build(None), "the same build is reused");
+    assert!(!build(Some("-DISURUS_CACHE_PROBE=1")), "new flags rebuild");
+    assert!(build(Some("-DISURUS_CACHE_PROBE=1")), "the same flags are reused");
+    assert!(build(None), "going back finds the first build");
+    let _ = fs::remove_dir_all(&root);
+}
