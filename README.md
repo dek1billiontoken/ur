@@ -214,6 +214,18 @@ Give your agent the [Isurus skill](.agents/skills/isurus/SKILL.md), or connect t
 
 Run `isurus --help` for all commands and options.
 
+On a terminal, errors also show the source line:
+
+```text
+[E203_IMMUTABLE_ASSIGN] main.isr:7:6: cannot assign to an element of immutable variable 'v'
+   |
+ 7 |     v[0] = 9
+   |      ^
+  hint: declare with 'let mut v = ...'
+```
+
+Piped output leaves the excerpt out. Set `ISURUS_DISPLAY=rich` or `plain` to choose yourself, and `NO_COLOR=1` to turn colour off.
+
 ## Libraries
 
 The [`packages/`](packages/) folder has more than 70 libraries. Most need no capabilities: they parse, check or build values, and your program does the I/O.
