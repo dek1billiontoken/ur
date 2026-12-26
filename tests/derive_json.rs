@@ -716,3 +716,62 @@ fn checker_rejects_generic_and_secret_enum_derive() {
     );
 }
 
+
+/// `str` cannot hold U+0000, so `"a\u0000b"` used to decode as `"a"` and could
+/// pass a check meant for the whole value. Keys had the same problem.
+#[test]
+fn escaped_nul_and_invalid_utf8_are_rejected() {
+    let case = TempCase::new("nul_utf8");
+    let src = r#"mod nul_utf8
+#[derive(Json)]
+struct Item {
+    name: str,
+}
+
+fn show(raw: str) uses [IO] {
+    match Item_from_json(raw) {
+        Ok(i) => print(str_concat("ok ", i.name)),
+        Err(e) => print(e),
+    }
+    match json_get_str(raw, "name") {
+        Some(s) => print(str_concat("get ", s)),
+        None => print("none"),
+    }
+}
+
+pub fn main() uses [IO] {
+    show("{\"name\":\"a\\u0000b\"}")
+    show("{\"name\\u0000x\":\"evil\"}")
+    show("{\"name\":\"lit \\\\u0000\"}")
+    show("{\"name\":\"é😀\"}")
+    show(env_get("BAD_JSON").unwrap_or("unset"))
+}
+"#
+    .replace("uses [IO] {\n    show(", "uses [IO, Env] {\n    show(");
+    let file = case.write_file("nul_utf8.isr", &src);
+    let out = case.run_isurus("run", &file);
+    assert!(out.status.success(), "stderr: {}", stderr_norm(&out));
+    assert!(
+        stdout_norm(&out).starts_with(
+            "invalid type for field: name\nnone\nmissing field: name\nnone\nok lit \\u0000\nget lit \\u0000\nok é😀\nget é😀\n"
+        ),
+        "{}",
+        stdout_norm(&out)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bad: [&[u8]; 6] = [b"\xff", b"\xc0\xaf", b"\xe0\x80\x80", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xe2\x82"];
+        for bytes in bad {
+            let raw = [b"{\"name\":\"".as_slice(), bytes, b"\"}"].concat();
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_isurus"))
+                .arg("run")
+                .arg(&file)
+                .env("BAD_JSON", std::ffi::OsStr::from_bytes(&raw))
+                .output()
+                .unwrap();
+            assert!(stdout_norm(&out).ends_with("invalid json\nnone\n"), "{bytes:x?}: {}", stdout_norm(&out));
+        }
+    }
+}

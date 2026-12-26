@@ -16,6 +16,8 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 - `pg_query` now refuses a host that is not in `[policy].allow_hosts`.
 
 ### Fixed
+- JSON text with an escaped U+0000 (`"a\u0000b"`) is no longer cut short at that point. A derived `_from_json` returns an error for such a value, `json_get_str` returns `None`, and such a key matches nothing.
+- `json_is_valid` and derived `_from_json` now reject invalid UTF-8, as RFC 8259 requires.
 - The build cache now takes `CC` and the `ISURUS_*` build variables into account. Before, a build with `ISURUS_CC_FLAGS` set, for example for TLS or a sanitizer, could return an older binary built without those flags.
 - `let t = spawn x` for a variable, field or element now takes its own reference to the value.
 - The result of a `spawn f(x)` statement is now released.

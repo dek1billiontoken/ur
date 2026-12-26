@@ -7681,6 +7681,27 @@ static inline int isurus_jx_hexval(char ch) {
     return -1;
 }
 
+/* Length of the well-formed UTF-8 sequence at `s` (RFC 3629), or 0. `s` ends with NUL. */
+static inline size_t isurus_jx_utf8_len(const unsigned char* s) {
+    unsigned char a = s[0];
+    unsigned char lo = 0x80u, hi = 0xBFu;
+    size_t n, i;
+    if (a < 0x80u) return 1u;
+    if (a >= 0xC2u && a <= 0xDFu) n = 2u;
+    else if (a >= 0xE0u && a <= 0xEFu) n = 3u;
+    else if (a >= 0xF0u && a <= 0xF4u) n = 4u;
+    else return 0u;
+    if (a == 0xE0u) lo = 0xA0u;      /* overlong */
+    else if (a == 0xEDu) hi = 0x9Fu; /* surrogates */
+    else if (a == 0xF0u) lo = 0x90u; /* overlong */
+    else if (a == 0xF4u) hi = 0x8Fu; /* above U+10FFFF */
+    if (s[1] < lo || s[1] > hi) return 0u;
+    for (i = 2u; i < n; i++) {
+        if (s[i] < 0x80u || s[i] > 0xBFu) return 0u;
+    }
+    return n;
+}
+
 static inline int isurus_jx_string(isurus_jx_cur* c) {
     if (*c->p != '"') { c->err = 1; return 0; }
     c->p++;
@@ -7703,8 +7724,12 @@ static inline int isurus_jx_string(isurus_jx_cur* c) {
                 c->err = 1;
                 return 0;
             }
-        } else {
+        } else if (ch < 0x80u) {
             c->p++;
+        } else {
+            size_t n = isurus_jx_utf8_len((const unsigned char*)c->p);
+            if (n == 0u) { c->err = 1; return 0; }
+            c->p += n;
         }
     }
 }
@@ -7832,7 +7857,21 @@ static inline size_t isurus_jx_put_utf8(char* out, uint32_t cp) {
     return 4u;
 }
 
-/* Decode a validated JSON string token [start, end) (both quotes included) into UTF-8. */
+/* True when the validated string token [start, end) holds an escaped U+0000, which `str` cannot carry. */
+static inline bool isurus_jx_has_nul(const char* start, const char* end) {
+    const char* p = start;
+    while (p < end) {
+        if (*p != '\\') { p++; continue; }
+        if (end - p >= 6 && memcmp(p, "\\u0000", 6u) == 0) return true;
+        p += 2;
+    }
+    return false;
+}
+
+/*
+ * Decode a validated JSON string token [start, end) (both quotes included) into UTF-8.
+ * U+0000 becomes U+FFFD, so that a key or value is never cut short.
+ */
 static inline char* isurus_jx_decode_string(const char* start, const char* end) {
     size_t cap = (size_t)(end - start) + 1u;
     char* out = (char*)malloc(cap);
@@ -7872,7 +7911,7 @@ static inline char* isurus_jx_decode_string(const char* start, const char* end) 
                             p += 6;
                         }
                     }
-                    if (cp >= 0xD800u && cp <= 0xDFFFu) cp = 0xFFFDu;
+                    if (cp == 0u || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu;
                     j += isurus_jx_put_utf8(out + j, cp);
                     break;
                 }
@@ -8066,7 +8105,7 @@ static inline char* isurus_raw_json_get_str(const char* json, const char* key) {
     const char *vs = NULL, *ve = NULL;
     if (!isurus_raw_json_is_valid(json)) return NULL;
     if (!isurus_jx_obj_find(json, key, &vs, &ve)) return NULL;
-    if (*vs != '"' || ve <= vs + 1 || *(ve - 1) != '"') return NULL;
+    if (*vs != '"' || ve <= vs + 1 || *(ve - 1) != '"' || isurus_jx_has_nul(vs, ve)) return NULL;
     return (char*)isurus_arena_track(isurus_jx_decode_string(vs, ve));
 }
 

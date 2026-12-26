@@ -2002,7 +2002,7 @@ impl<'a> CGen<'a> {
             }
             Type::Str => {
                 self.out.push_str(&format!(
-                    "    if ({ve} < {vs} + 2 || *{vs} != '\"' || *({ve} - 1) != '\"') {{ err_msg = \"invalid type for field: {label}\"; goto fail; }}\n"
+                    "    if ({ve} < {vs} + 2 || *{vs} != '\"' || *({ve} - 1) != '\"' || isurus_jx_has_nul({vs}, {ve})) {{ err_msg = \"invalid type for field: {label}\"; goto fail; }}\n"
                 ));
                 self.out.push_str(&format!(
                     "    {target} = isurus_str_own(isurus_jx_decode_string({vs}, {ve}));\n"

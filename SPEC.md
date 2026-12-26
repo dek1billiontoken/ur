@@ -245,9 +245,9 @@ Existing integer literals in the `i64` range still default to `i64` without an u
 ## v2.6 Practical Standard Library: Strict JSON, CLI Flags & UTC Time
 
 - **Pure JSON (RFC 8259) Access & Encoding** (no capability):
-  - `json_is_valid(json: str) -> bool` strictly validates a complete JSON document (objects, arrays, strings, numbers, `true`/`false`/`null`; rejects trailing data, leading zeros, trailing commas, raw control characters; nesting depth limit 64).
+  - `json_is_valid(json: str) -> bool` strictly validates a complete JSON document (objects, arrays, strings, numbers, `true`/`false`/`null`; rejects trailing data, leading zeros, trailing commas, raw control characters, invalid UTF-8; nesting depth limit 64).
   - `json_has_key(json: str, key: str) -> bool` checks top-level object membership.
-  - `json_get_str(json: str, key: str) -> opt[str]` returns a top-level string member fully decoded (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX` with UTF-16 surrogate pairs; unpaired surrogates map to U+FFFD).
+  - `json_get_str(json: str, key: str) -> opt[str]` returns a top-level string member fully decoded (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX` with UTF-16 surrogate pairs; unpaired surrogates map to U+FFFD). A value with an escaped U+0000 gives `None`, because `str` cannot hold it.
   - `json_get_i64(json: str, key: str) -> opt[i64]` returns a top-level integer token only (rejects fractions/exponents, leading zeros, and out-of-range values; supports full `i64` range).
   - `json_get_bool(json: str, key: str) -> opt[bool]` returns a top-level boolean member.
   - `json_array_len(json: str) -> opt[i64]` and `json_array_at(json: str, idx: i64) -> opt[str]` inspect a root JSON array; `json_array_at` returns the raw JSON text of element `idx` (`None` for negative/out-of-range indices).
@@ -346,7 +346,7 @@ Existing integer literals in the `i64` range still default to `i64` without an u
   - Top-level `<T>_from_json` first validates syntax via `isurus_raw_json_is_valid(raw)` (returns `Err("invalid json")` on malformed JSON or input exceeding `ISURUS_MAX_JSON_DEPTH`).
   - Structs check for a root `'{'` (`Err("expected json object")`); enums accept a JSON string for unit variants or a single-key JSON object for payload variants (`Err("unknown enum variant")`, `Err("expected single-key object for enum")`, `Err("expected enum variant object")`, `Err("expected enum json string or object")`).
   - Recursive nested decoding tracks `depth` against `ISURUS_MAX_JSON_DEPTH` (default `64` in `runtime/isurus_rt.h`), returning `Err("json nesting depth exceeded")` when `depth >= ISURUS_MAX_JSON_DEPTH`.
-  - Missing required struct fields return `Err("missing field: <field>")`; field/payload type mismatches return `Err("invalid type for field: <field>")`. Unknown/extra JSON object fields on structs are silently ignored. On failure, already-decoded managed (RC) fields are released before returning `Err`.
+  - Missing required struct fields return `Err("missing field: <field>")`; field/payload type mismatches, and a `str` with an escaped U+0000, return `Err("invalid type for field: <field>")`. Unknown/extra JSON object fields on structs are silently ignored. On failure, already-decoded managed (RC) fields are released before returning `Err`.
 - **Rejected Targets & Types** (`src/checker.rs`):
   - `linear struct`: Rejected with `E202_TYPE_MISMATCH` (`#[derive(Json)] is not supported on linear struct '<S>'`).
   - `secret[T]` fields/variants: Forbidden and rejected with `E202_TYPE_MISMATCH` (`secret[T] cannot be auto-serialized`).
