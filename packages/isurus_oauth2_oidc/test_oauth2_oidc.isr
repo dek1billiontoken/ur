@@ -1,0 +1,359 @@
+mod oauth2_oidc_test
+
+import lib
+
+fn main()
+    uses []
+{
+    let mut passed: i64 = 0
+
+    // 1. URL percent-encoding & decoding (RFC 3986)
+    let raw_uri = "https://app.example.com/cb?a=1&b=hello world~_.-"
+    let enc_uri = url_encode(raw_uri)
+    assert_str_eq(enc_uri, "https%3A%2F%2Fapp.example.com%2Fcb%3Fa%3D1%26b%3Dhello%20world~_.-")
+    match url_decode(enc_uri, false) {
+        Ok(dec) => assert_str_eq(dec, raw_uri),
+        Err(_e) => assert(false),
+    }
+    match url_decode("hello+world%21", true) {
+        Ok(dec) => assert_str_eq(dec, "hello world!"),
+        Err(_e) => assert(false),
+    }
+    passed = passed + 1
+
+    // 2. Pure .isr Base64URL (RFC 4648 §5, unpadded) encode/decode round-trip & strict padding rejection
+    match b64url_encode_str("f") { Ok(s) => assert_str_eq(s, "Zg"), Err(_e) => assert(false) }
+    match b64url_encode_str("fo") { Ok(s) => assert_str_eq(s, "Zm8"), Err(_e) => assert(false) }
+    match b64url_encode_str("foo") { Ok(s) => assert_str_eq(s, "Zm9v"), Err(_e) => assert(false) }
+    match b64url_encode_str("foobar") { Ok(s) => assert_str_eq(s, "Zm9vYmFy"), Err(_e) => assert(false) }
+    match b64url_decode_str("Zm8") { Ok(s) => assert_str_eq(s, "fo"), Err(_e) => assert(false) }
+    match b64url_decode_str("Zm8=") {
+        Ok(_s) => assert(false),
+        Err(_e) => assert(true),
+    }
+    match b64url_decode_str("a") {
+        Ok(_s) => assert(false),
+        Err(_e) => assert(true),
+    }
+    passed = passed + 1
+
+    // 3. Pure .isr SHA-256 (FIPS 180-4) test vectors
+    match sha256_hex("") {
+        Ok(h) => assert_str_eq(h, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        Err(_e) => assert(false),
+    }
+    match sha256_hex("abc") {
+        Ok(h) => assert_str_eq(h, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        Err(_e) => assert(false),
+    }
+    passed = passed + 1
+
+    // 4. RFC 7636 Appendix B PKCE S256 test vector
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let expected_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert(is_valid_pkce_verifier(verifier))
+    match pkce_code_challenge_s256(verifier) {
+        Ok(ch) => assert_str_eq(ch, expected_challenge),
+        Err(_e) => assert(false),
+    }
+    assert(pkce_verify_s256(verifier, expected_challenge))
+    assert(!pkce_verify_s256(verifier, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cN"))
+    passed = passed + 1
+
+    // 5. PKCE verifier length & charset validation (43..=128 unreserved chars)
+    assert(!is_valid_pkce_verifier("too_short_verifier_1234567890"))
+    assert(!is_valid_pkce_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjX+"))
+    match pkce_code_challenge_s256("short") {
+        Ok(_c) => assert(false),
+        Err(_e) => assert(true),
+    }
+    passed = passed + 1
+
+    // 6. RFC 6749 Authorization Request URL builder (with PKCE S256, state, nonce, scopes, extra params)
+    let mut scopes: vec[str] = []
+    scopes.push("openid")
+    scopes.push("profile")
+    scopes.push("email")
+    let mut extra: vec[KeyValue] = []
+    extra.push(KeyValue { key: "prompt", value: "consent" })
+    extra.push(KeyValue { key: "login_hint", value: "alice@example.com" })
+
+    let auth_params = AuthRequestParams {
+        authorization_endpoint: "https://idp.example.com/oauth2/authorize",
+        client_id: "isurus-web-app",
+        redirect_uri: "https://app.example.com/oauth/callback",
+        scopes: scopes,
+        state: "st-9f8e7d6c",
+        nonce: "nc-1a2b3c4d",
+        code_challenge: expected_challenge,
+        code_challenge_method: "S256",
+        extra_params: extra,
+    }
+    match build_authorization_url(auth_params) {
+        Ok(u) => {
+            assert(str_starts_with(u, "https://idp.example.com/oauth2/authorize?"))
+            assert(str_contains(u, "response_type=code"))
+            assert(str_contains(u, "client_id=isurus-web-app"))
+            assert(str_contains(u, "redirect_uri=https%3A%2F%2Fapp.example.com%2Foauth%2Fcallback"))
+            assert(str_contains(u, "scope=openid%20profile%20email"))
+            assert(str_contains(u, "state=st-9f8e7d6c"))
+            assert(str_contains(u, "nonce=nc-1a2b3c4d"))
+            assert(str_contains(u, "code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"))
+            assert(str_contains(u, "code_challenge_method=S256"))
+            assert(str_contains(u, "prompt=consent"))
+            assert(str_contains(u, "login_hint=alice%40example.com"))
+        }
+        Err(_e) => assert(false),
+    }
+    // Reject plain PKCE downgrade
+    let mut empty_extra: vec[KeyValue] = []
+    let mut empty_scopes: vec[str] = []
+    let bad_auth_params = AuthRequestParams {
+        authorization_endpoint: "https://idp.example.com/auth",
+        client_id: "cid",
+        redirect_uri: "https://app.example.com/cb",
+        scopes: empty_scopes,
+        state: "st",
+        nonce: "",
+        code_challenge: expected_challenge,
+        code_challenge_method: "plain",
+        extra_params: empty_extra,
+    }
+    match build_authorization_url(bad_auth_params) {
+        Ok(_u) => assert(false),
+        Err(_e) => assert(true),
+    }
+    passed = passed + 1
+
+    // 7. Authorization Code + PKCE token exchange body builder
+    match build_auth_code_token_body(
+        "isurus-web-app",
+        "sec+ret/1",
+        "auth_code_xyz",
+        "https://app.example.com/oauth/callback",
+        verifier,
+    ) {
+        Ok(body) => {
+            assert(str_contains(body, "grant_type=authorization_code"))
+            assert(str_contains(body, "code=auth_code_xyz"))
+            assert(str_contains(body, "client_secret=sec%2Bret%2F1"))
+            assert(str_contains(body, "code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"))
+        }
+        Err(_e) => assert(false),
+    }
+    passed = passed + 1
+
+    // 8. Client Credentials & Refresh Token grant body builders
+    match build_client_credentials_body("svc-client", "svc-secret", "api:read api:write") {
+        Ok(body) => {
+            assert(str_contains(body, "grant_type=client_credentials"))
+            assert(str_contains(body, "client_id=svc-client"))
+            assert(str_contains(body, "client_secret=svc-secret"))
+            assert(str_contains(body, "scope=api%3Aread%20api%3Awrite"))
+        }
+        Err(_e) => assert(false),
+    }
+    match build_refresh_token_body("svc-client", "", "rt_abc123", "openid") {
+        Ok(body) => {
+            assert(str_contains(body, "grant_type=refresh_token"))
+            assert(str_contains(body, "refresh_token=rt_abc123"))
+            assert(str_contains(body, "scope=openid"))
+        }
+        Err(_e) => assert(false),
+    }
+    passed = passed + 1
+
+    // 9. Device Authorization & Device Code polling body builders (RFC 8628)
+    match build_device_auth_body("cli-tool", "openid offline_access") {
+        Ok(body) => {
+            assert_str_eq(body, "client_id=cli-tool&scope=openid%20offline_access")
+        }
+        Err(_e) => assert(false),
+    }
+    match build_device_token_poll_body("cli-tool", "dev_code_99") {
+        Ok(body) => {
+            assert(str_contains(body, "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"))
+            assert(str_contains(body, "device_code=dev_code_99"))
+            assert(str_contains(body, "client_id=cli-tool"))
+        }
+        Err(_e) => assert(false),
+    }
+    passed = passed + 1
+
+    // 10. Token Revocation body builder (RFC 7009)
+    match build_revocation_body("rt_abc123", "refresh_token", "isurus-web-app", "topsecret") {
+        Ok(body) => {
+            assert(str_contains(body, "token=rt_abc123"))
+            assert(str_contains(body, "token_type_hint=refresh_token"))
+            assert(str_contains(body, "client_id=isurus-web-app"))
+            assert(str_contains(body, "client_secret=topsecret"))
+        }
+        Err(_e) => assert(false),
+    }
+    match build_revocation_body("rt_abc123", "invalid_hint", "cid", "sec") {
+        Ok(_b) => assert(false),
+        Err(_e) => assert(true),
+    }
+    passed = passed + 1
+
+    // 11. Constant-time state & nonce CSRF/replay checks (fail-closed on empty)
+    assert(verify_state("st-9f8e7d6c", "st-9f8e7d6c"))
+    assert(!verify_state("st-9f8e7d6c", "st-9f8e7d6d"))
+    assert(!verify_state("", ""))
+    assert(verify_nonce("nc-1a2b3c4d", "nc-1a2b3c4d"))
+    assert(!verify_nonce("nc-1a2b3c4d", "nc-different"))
+    assert(!verify_nonce("", "nc-1a2b3c4d"))
+    passed = passed + 1
+
+    // 12. OIDC Discovery extractor (/.well-known/openid-configuration)
+    let disc_json = "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/.well-known/jwks.json\",\"userinfo_endpoint\":\"https://idp.example.com/userinfo\"}"
+    match parse_oidc_discovery(disc_json) {
+        Ok(d) => {
+            assert_str_eq(d.issuer, "https://idp.example.com")
+            assert_str_eq(d.authorization_endpoint, "https://idp.example.com/auth")
+            assert_str_eq(d.token_endpoint, "https://idp.example.com/token")
+            assert_str_eq(d.jwks_uri, "https://idp.example.com/.well-known/jwks.json")
+            assert_str_eq(d.userinfo_endpoint, "https://idp.example.com/userinfo")
+        }
+        Err(_e) => assert(false),
+    }
+    // Reject non-HTTPS issuer
+    let bad_disc = "{\"issuer\":\"http://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/jwks\"}"
+    match parse_oidc_discovery(bad_disc) {
+        Ok(_d) => assert(false),
+        Err(_e) => assert(true),
+    }
+    passed = passed + 1
+
+    // 13. Build a valid RS256 ID Token & verify strict parser + claims validator
+    let hdr_json = "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"key-2026-a\"}"
+    let pay_json = "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-42\",\"aud\":\"isurus-web-app\",\"exp\":2000,\"nbf\":1000,\"iat\":1000,\"nonce\":\"nc-1a2b3c4d\"}"
+    let mut h_b64 = ""
+    let mut p_b64 = ""
+    match b64url_encode_str(hdr_json) { Ok(s) => { h_b64 = s } Err(_e) => assert(false) }
+    match b64url_encode_str(pay_json) { Ok(s) => { p_b64 = s } Err(_e) => assert(false) }
+    let valid_jwt_str = str_concat(str_concat(h_b64, "."), str_concat(p_b64, ".c2lnbmF0dXJl"))
+
+    let mut allowed_algs: vec[str] = []
+    allowed_algs.push("RS256")
+    allowed_algs.push("EdDSA")
+
+    let policy = IdTokenPolicy {
+        expected_iss: "https://idp.example.com",
+        expected_aud: "isurus-web-app",
+        expected_nonce: "nc-1a2b3c4d",
+        allowed_algs: allowed_algs,
+        expected_key_alg: "RS256",
+        clock_skew_secs: 30,
+        max_ttl_secs: 3600,
+        require_nonce: true,
+    }
+
+    match parse_jwt(valid_jwt_str) {
+        Ok(jwt) => {
+            assert_str_eq(jwt.header.alg, "RS256")
+            assert_str_eq(jwt.header.kid, "key-2026-a")
+            assert_str_eq(jwt.claims.sub, "user-42")
+            assert_eq(jwt.claims.exp, 2000)
+            match validate_id_token(jwt, policy, 1500) {
+                Ok(ok) => assert(ok),
+                Err(_e) => assert(false),
+            }
+            // Clock skew tolerance at exp + 30 passes
+            match validate_id_token(jwt, policy, 2030) {
+                Ok(ok) => assert(ok),
+                Err(_e) => assert(false),
+            }
+            // 14. Expired token rejection at exp + 31
+            match validate_id_token(jwt, policy, 2031) {
+                Ok(_ok) => assert(false),
+                Err(e) => assert_str_eq(e, "token_expired"),
+            }
+        }
+        Err(_e) => assert(false),
+    }
+    passed = passed + 2
+
+    // 15. Explicit alg: "none" rejection (lowercase and mixed case)
+    let mut none_h_b64 = ""
+    match b64url_encode_str("{\"alg\":\"none\",\"typ\":\"JWT\"}") { Ok(s) => { none_h_b64 = s } Err(_e) => assert(false) }
+    let none_jwt_str = str_concat(str_concat(none_h_b64, "."), str_concat(p_b64, ".sig"))
+    match parse_jwt(none_jwt_str) {
+        Ok(jwt) => {
+            match validate_id_token(jwt, policy, 1500) {
+                Ok(_ok) => assert(false),
+                Err(e) => assert_str_eq(e, "alg_none_rejected"),
+            }
+        }
+        Err(_e) => assert(false),
+    }
+    match validate_jwt_alg("NoNe", allowed_algs, "RS256") {
+        Ok(_a) => assert(false),
+        Err(e) => assert_str_eq(e, "alg_none_rejected"),
+    }
+    passed = passed + 1
+
+    // 16. Symmetric/asymmetric algorithm confusion rejection (HS256 token vs RS256 key)
+    let mut hs_allowed: vec[str] = []
+    hs_allowed.push("HS256")
+    hs_allowed.push("RS256")
+    match validate_jwt_alg("HS256", hs_allowed, "RS256") {
+        Ok(_a) => assert(false),
+        Err(e) => assert_str_eq(e, "alg_confusion_family_mismatch"),
+    }
+    passed = passed + 1
+
+    // 17. JWKS kid lookup & algorithm-family confusion check
+    let jwks_json = "{\"keys\":[{\"kid\":\"key-2026-a\",\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"n\":\"modulus_a\",\"e\":\"AQAB\"},{\"kid\":\"key-2026-b\",\"kty\":\"OKP\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"crv\":\"Ed25519\",\"x\":\"pub_b\"}]}"
+    match parse_jwks_keys(jwks_json) {
+        Ok(keys) => {
+            assert_eq(keys.len(), 2)
+            match select_jwk_by_kid(keys, "key-2026-b") {
+                Ok(k) => {
+                    assert_str_eq(k.kty, "OKP")
+                    assert_str_eq(k.alg, "EdDSA")
+                }
+                Err(_e) => assert(false),
+            }
+            let hdr_rs256 = JwtHeader { alg: "RS256", typ: "JWT", kid: "key-2026-a" }
+            match select_jwk_for_jwt(keys, hdr_rs256) {
+                Ok(k) => assert_str_eq(k.kid, "key-2026-a"),
+                Err(_e) => assert(false),
+            }
+            // Confusion: HS256 header targeting RSA JWK must fail
+            let hdr_hs256 = JwtHeader { alg: "HS256", typ: "JWT", kid: "key-2026-a" }
+            match select_jwk_for_jwt(keys, hdr_hs256) {
+                Ok(_k) => assert(false),
+                Err(_e) => assert(true),
+            }
+
+            // 18. JWKS key rotation state helper
+            let rot0 = JwksRotationState {
+                active_kid: "key-2026-a",
+                previous_kid: "",
+                keys: keys,
+                last_rotated_at: 1000,
+                grace_period_secs: 300,
+            }
+            assert(is_kid_accepted_during_rotation(rot0, "key-2026-a", 1000))
+            assert(!is_kid_accepted_during_rotation(rot0, "key-2026-b", 1000))
+            match rotate_jwks_active_kid(rot0, "key-2026-b", 2000) {
+                Ok(rot1) => {
+                    assert_str_eq(rot1.active_kid, "key-2026-b")
+                    assert_str_eq(rot1.previous_kid, "key-2026-a")
+                    // Old key accepted during grace window [2000, 2300]
+                    assert(is_kid_accepted_during_rotation(rot1, "key-2026-a", 2300))
+                    // Old key rejected after grace window expires
+                    assert(!is_kid_accepted_during_rotation(rot1, "key-2026-a", 2301))
+                    // New active key always accepted
+                    assert(is_kid_accepted_during_rotation(rot1, "key-2026-b", 9999))
+                }
+                Err(_e) => assert(false),
+            }
+        }
+        Err(_e) => assert(false),
+    }
+    passed = passed + 2
+
+    assert_eq(passed, 18)
+}

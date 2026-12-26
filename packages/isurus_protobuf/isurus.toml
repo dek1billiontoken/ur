@@ -1,0 +1,8 @@
+[package]
+name = "isurus_protobuf"
+version = "0.1.0"
+entry = "lib.isr"
+
+[policy]
+allow = []
+deny = ["Proc", "Net.Http", "Net.Https", "Net.Listen", "FS.Read", "FS.Write", "FFI", "Env"]

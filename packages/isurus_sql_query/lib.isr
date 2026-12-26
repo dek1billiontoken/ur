@@ -1,0 +1,1160 @@
+mod isurus_sql_query
+
+// Production-grade Pure Isurus (`.isr`) Typed SQLite & Postgres Query Builder
+// Zero-capability (`uses []`), injection-resistant by construction.
+
+// ---------------------------------------------------------------------------
+// Core Dialect & Value Types
+// ---------------------------------------------------------------------------
+
+pub enum SqlDialect {
+    Sqlite,
+    Postgres,
+}
+
+pub enum SqlValue {
+    Int(i64),
+    Float(f64),
+    Text(str),
+    Bool(bool),
+    Null,
+}
+
+pub struct CompiledQuery {
+    sql: str,
+    params: vec[SqlValue],
+    param_count: i64,
+    dialect: SqlDialect,
+}
+
+pub fn dialect_name(d: SqlDialect) -> str
+    uses []
+{
+    match d {
+        SqlDialect.Sqlite => return "sqlite",
+        SqlDialect.Postgres => return "postgres",
+    }
+}
+
+pub fn dialect_eq(a: SqlDialect, b: SqlDialect) -> bool
+    uses []
+{
+    return str_eq(dialect_name(a), dialect_name(b))
+}
+
+pub fn dialect_placeholder(d: SqlDialect, idx: i64) -> str
+    uses []
+{
+    match d {
+        SqlDialect.Sqlite => return str_concat("?", i64_to_str(idx)),
+        SqlDialect.Postgres => return str_concat("$", i64_to_str(idx)),
+    }
+}
+
+pub fn sql_value_type_name(v: SqlValue) -> str
+    uses []
+{
+    match v {
+        SqlValue.Int(_n) => return "int",
+        SqlValue.Float(_f) => return "float",
+        SqlValue.Text(_s) => return "text",
+        SqlValue.Bool(_b) => return "bool",
+        SqlValue.Null => return "null",
+    }
+}
+
+pub fn escape_debug_text(s: str) -> str
+    uses []
+{
+    let n = str_len(s)
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+        let ch = str_slice(s, i, i + 1)
+        if str_eq(ch, "'") {
+            out = str_concat(out, "''")
+        } else if str_eq(ch, "\n") {
+            out = str_concat(out, "\\n")
+        } else if str_eq(ch, "\r") {
+            out = str_concat(out, "\\r")
+        } else if str_eq(ch, "\t") {
+            out = str_concat(out, "\\t")
+        } else if str_eq(ch, "\\") {
+            out = str_concat(out, "\\\\")
+        } else {
+            out = str_concat(out, ch)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+pub fn sql_value_to_param_str(v: SqlValue) -> str
+    uses []
+{
+    match v {
+        SqlValue.Int(n) => return i64_to_str(n),
+        SqlValue.Float(f) => return f64_to_str(f),
+        SqlValue.Text(s) => return s,
+        SqlValue.Bool(b) => {
+            if b {
+                return "true"
+            }
+            return "false"
+        }
+        SqlValue.Null => return "NULL",
+    }
+}
+
+pub fn sql_value_debug(v: SqlValue) -> str
+    uses []
+{
+    match v {
+        SqlValue.Int(n) => return str_concat("Int(", str_concat(i64_to_str(n), ")")),
+        SqlValue.Float(f) => return str_concat("Float(", str_concat(f64_to_str(f), ")")),
+        SqlValue.Text(s) => return str_concat("Text('", str_concat(escape_debug_text(s), "')")),
+        SqlValue.Bool(b) => {
+            if b {
+                return "Bool(true)"
+            }
+            return "Bool(false)"
+        }
+        SqlValue.Null => return "Null",
+    }
+}
+
+pub fn compiled_query_debug(q: CompiledQuery) -> str
+    uses []
+{
+    let mut out = str_concat("[", str_concat(dialect_name(q.dialect), "] "))
+    out = str_concat(out, q.sql)
+    out = str_concat(out, " | params=[")
+    let mut i = 0
+    while i < q.params.len() {
+        if i > 0 {
+            out = str_concat(out, ", ")
+        }
+        out = str_concat(out, sql_value_debug(q.params[i]))
+        i = i + 1
+    }
+    out = str_concat(out, "]")
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Strict SQL Identifier Validation & Quoting (SQL-Injection Guard)
+// ---------------------------------------------------------------------------
+
+pub fn has_sql_injection_token(s: str) -> bool
+    uses []
+{
+    return str_contains(s, ";")
+        || str_contains(s, "--")
+        || str_contains(s, "/*")
+        || str_contains(s, "*/")
+        || str_contains(s, "'")
+        || str_contains(s, "\"")
+        || str_contains(s, "`")
+        || str_contains(s, "\\")
+        || str_contains(s, " ")
+        || str_contains(s, "\t")
+        || str_contains(s, "\r")
+        || str_contains(s, "\n")
+        || str_contains(s, "(")
+        || str_contains(s, ")")
+        || str_contains(s, "=")
+        || str_contains(s, ",")
+}
+
+fn is_ascii_alpha(ch: str) -> bool
+    uses []
+{
+    return str_contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", ch)
+}
+
+fn is_ascii_digit(ch: str) -> bool
+    uses []
+{
+    return str_contains("0123456789", ch)
+}
+
+fn is_ident_start(ch: str) -> bool
+    uses []
+{
+    return is_ascii_alpha(ch) || str_eq(ch, "_")
+}
+
+fn is_ident_char(ch: str) -> bool
+    uses []
+{
+    return is_ident_start(ch) || is_ascii_digit(ch)
+}
+
+pub fn is_valid_ident_segment(s: str) -> bool
+    uses []
+{
+    let n = str_len(s)
+    if n <= 0 || n > 63 {
+        return false
+    }
+    if has_sql_injection_token(s) {
+        return false
+    }
+    let first = str_slice(s, 0, 1)
+    if !is_ident_start(first) {
+        return false
+    }
+    let mut i = 1
+    while i < n {
+        let ch = str_slice(s, i, i + 1)
+        if !is_ident_char(ch) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Allows only `[A-Za-z_][A-Za-z0-9_]*` or qualified `table.col` (exactly one dot).
+pub fn is_valid_ident(ident: str) -> bool
+    uses []
+{
+    if has_sql_injection_token(ident) {
+        return false
+    }
+    let n = str_len(ident)
+    if n <= 0 {
+        return false
+    }
+    let mut dot_pos: i64 = -1
+    let mut dot_count: i64 = 0
+    let mut i = 0
+    while i < n {
+        let ch = str_slice(ident, i, i + 1)
+        if str_eq(ch, ".") {
+            dot_count = dot_count + 1
+            dot_pos = i
+        }
+        i = i + 1
+    }
+    if dot_count == 0 {
+        return is_valid_ident_segment(ident)
+    }
+    if dot_count > 1 {
+        return false
+    }
+    let left = str_slice(ident, 0, dot_pos)
+    let right = str_slice(ident, dot_pos + 1, n)
+    return is_valid_ident_segment(left) && is_valid_ident_segment(right)
+}
+
+pub fn quote_ident(ident: str) -> res[str, str]
+    uses []
+{
+    if !is_valid_ident(ident) {
+        return Err(str_concat("invalid SQL identifier: ", ident))
+    }
+    let n = str_len(ident)
+    let mut dot_pos: i64 = -1
+    let mut i = 0
+    while i < n {
+        if str_eq(str_slice(ident, i, i + 1), ".") {
+            dot_pos = i
+        }
+        i = i + 1
+    }
+    if dot_pos < 0 {
+        return Ok(str_concat("\"", str_concat(ident, "\"")))
+    }
+    let left = str_slice(ident, 0, dot_pos)
+    let right = str_slice(ident, dot_pos + 1, n)
+    let qleft = str_concat("\"", str_concat(left, "\""))
+    let qright = str_concat("\"", str_concat(right, "\""))
+    return Ok(str_concat(qleft, str_concat(".", qright)))
+}
+
+fn quote_ident_list(cols: vec[str]) -> res[str, str]
+    uses []
+{
+    let mut out = ""
+    let mut i = 0
+    while i < cols.len() {
+        match quote_ident(cols[i]) {
+            Ok(qcol) => {
+                if i > 0 {
+                    out = str_concat(out, ", ")
+                }
+                out = str_concat(out, qcol)
+            }
+            Err(e) => return Err(e),
+        }
+        i = i + 1
+    }
+    return Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Joins, Where Predicates, Order By
+// ---------------------------------------------------------------------------
+
+pub enum JoinType {
+    Inner,
+    Left,
+}
+
+pub struct JoinClause {
+    join_type: JoinType,
+    table: str,
+    left_col: str,
+    right_col: str,
+}
+
+pub enum WhereOp {
+    Eq,
+    Neq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Like,
+    IsNull,
+    IsNotNull,
+    In,
+}
+
+pub struct WhereClause {
+    column: str,
+    op: WhereOp,
+    value: SqlValue,
+    values: vec[SqlValue],
+}
+
+pub struct OrderByClause {
+    column: str,
+    desc: bool,
+}
+
+pub fn where_eq(column: str, value: SqlValue) -> WhereClause
+    uses []
+{
+    return WhereClause { column: column, op: WhereOp.Eq, value: value, values: vec[SqlValue]() }
+}
+
+pub fn where_neq(column: str, value: SqlValue) -> WhereClause
+    uses []
+{
+    return WhereClause { column: column, op: WhereOp.Neq, value: value, values: vec[SqlValue]() }
+}
+
+pub fn where_gt(column: str, value: SqlValue) -> WhereClause
+    uses []
+{
+    return WhereClause { column: column, op: WhereOp.Gt, value: value, values: vec[SqlValue]() }
+}
+
+pub fn where_gte(column: str, value: SqlValue) -> WhereClause
+    uses []
+{
+    return WhereClause { column: column, op: WhereOp.Gte, value: value, values: vec[SqlValue]() }
+}
+
+pub fn where_lt(column: str, value: SqlValue) -> WhereClause
+    uses []
+{
+    return WhereClause { column: column, op: WhereOp.Lt, value: value, values: vec[SqlValue]() }
+}
+
+pub fn where_lte(column: str, value: SqlValue) -> WhereClause
+    uses []
+{
+    return WhereClause { column: column, op: WhereOp.Lte, value: value, values: vec[SqlValue]() }
+}
+
+pub fn where_like(column: str, pattern: str) -> WhereClause
+    uses []
+{
+    return WhereClause { column: column, op: WhereOp.Like, value: SqlValue.Text(pattern), values: vec[SqlValue]() }
+}
+
+pub fn where_is_null(column: str) -> WhereClause
+    uses []
+{
+    return WhereClause { column: column, op: WhereOp.IsNull, value: SqlValue.Null, values: vec[SqlValue]() }
+}
+
+pub fn where_is_not_null(column: str) -> WhereClause
+    uses []
+{
+    return WhereClause { column: column, op: WhereOp.IsNotNull, value: SqlValue.Null, values: vec[SqlValue]() }
+}
+
+pub fn where_in(column: str, values: vec[SqlValue]) -> WhereClause
+    uses []
+{
+    return WhereClause { column: column, op: WhereOp.In, value: SqlValue.Null, values: values }
+}
+
+fn compile_where_clauses(
+    clauses: vec[WhereClause],
+    dialect: SqlDialect,
+    params_in: vec[SqlValue],
+) -> res[WhereCompileResult, str]
+    uses []
+{
+    let mut params = params_in
+    let mut sql = ""
+    let mut i = 0
+    while i < clauses.len() {
+        let wc = clauses[i]
+        let mut qcol = ""
+        match quote_ident(wc.column) {
+            Ok(q) => { qcol = q }
+            Err(e) => return Err(e),
+        }
+        if i > 0 {
+            sql = str_concat(sql, " AND ")
+        }
+        match wc.op {
+            WhereOp.Eq => {
+                params.push(wc.value)
+                let ph = dialect_placeholder(dialect, params.len())
+                sql = str_concat(sql, str_concat(qcol, str_concat(" = ", ph)))
+            }
+            WhereOp.Neq => {
+                params.push(wc.value)
+                let ph = dialect_placeholder(dialect, params.len())
+                sql = str_concat(sql, str_concat(qcol, str_concat(" != ", ph)))
+            }
+            WhereOp.Gt => {
+                params.push(wc.value)
+                let ph = dialect_placeholder(dialect, params.len())
+                sql = str_concat(sql, str_concat(qcol, str_concat(" > ", ph)))
+            }
+            WhereOp.Gte => {
+                params.push(wc.value)
+                let ph = dialect_placeholder(dialect, params.len())
+                sql = str_concat(sql, str_concat(qcol, str_concat(" >= ", ph)))
+            }
+            WhereOp.Lt => {
+                params.push(wc.value)
+                let ph = dialect_placeholder(dialect, params.len())
+                sql = str_concat(sql, str_concat(qcol, str_concat(" < ", ph)))
+            }
+            WhereOp.Lte => {
+                params.push(wc.value)
+                let ph = dialect_placeholder(dialect, params.len())
+                sql = str_concat(sql, str_concat(qcol, str_concat(" <= ", ph)))
+            }
+            WhereOp.Like => {
+                params.push(wc.value)
+                let ph = dialect_placeholder(dialect, params.len())
+                sql = str_concat(sql, str_concat(qcol, str_concat(" LIKE ", ph)))
+            }
+            WhereOp.IsNull => {
+                sql = str_concat(sql, str_concat(qcol, " IS NULL"))
+            }
+            WhereOp.IsNotNull => {
+                sql = str_concat(sql, str_concat(qcol, " IS NOT NULL"))
+            }
+            WhereOp.In => {
+                if wc.values.len() == 0 {
+                    return Err("IN clause requires at least one value")
+                }
+                let mut in_sql = "("
+                let mut j = 0
+                while j < wc.values.len() {
+                    if j > 0 {
+                        in_sql = str_concat(in_sql, ", ")
+                    }
+                    params.push(wc.values[j])
+                    in_sql = str_concat(in_sql, dialect_placeholder(dialect, params.len()))
+                    j = j + 1
+                }
+                in_sql = str_concat(in_sql, ")")
+                sql = str_concat(sql, str_concat(qcol, str_concat(" IN ", in_sql)))
+            }
+        }
+        i = i + 1
+    }
+    return Ok(WhereCompileResult { sql: sql, params: params })
+}
+
+struct WhereCompileResult {
+    sql: str,
+    params: vec[SqlValue],
+}
+
+// ---------------------------------------------------------------------------
+// SELECT Builder
+// ---------------------------------------------------------------------------
+
+pub struct SelectBuilder {
+    table: str,
+    distinct: bool,
+    columns: vec[str],
+    joins: vec[JoinClause],
+    wheres: vec[WhereClause],
+    group_by: vec[str],
+    order_by: vec[OrderByClause],
+    has_limit: bool,
+    limit: i64,
+    has_offset: bool,
+    offset: i64,
+}
+
+pub fn select_new(table: str) -> SelectBuilder
+    uses []
+{
+    return SelectBuilder {
+        table: table,
+        distinct: false,
+        columns: vec[str](),
+        joins: vec[JoinClause](),
+        wheres: vec[WhereClause](),
+        group_by: vec[str](),
+        order_by: vec[OrderByClause](),
+        has_limit: false,
+        limit: 0,
+        has_offset: false,
+        offset: 0,
+    }
+}
+
+pub fn select_distinct(b_in: SelectBuilder) -> SelectBuilder
+    uses []
+{
+    let mut b = b_in
+    b.distinct = true
+    return b
+}
+
+pub fn select_col(b_in: SelectBuilder, col: str) -> SelectBuilder
+    uses []
+{
+    let mut b = b_in
+    b.columns.push(col)
+    return b
+}
+
+pub fn select_cols(b_in: SelectBuilder, cols: vec[str]) -> SelectBuilder
+    uses []
+{
+    let mut b = b_in
+    let mut i = 0
+    while i < cols.len() {
+        b.columns.push(cols[i])
+        i = i + 1
+    }
+    return b
+}
+
+pub fn select_inner_join(b_in: SelectBuilder, table: str, left_col: str, right_col: str) -> SelectBuilder
+    uses []
+{
+    let mut b = b_in
+    b.joins.push(JoinClause { join_type: JoinType.Inner, table: table, left_col: left_col, right_col: right_col })
+    return b
+}
+
+pub fn select_left_join(b_in: SelectBuilder, table: str, left_col: str, right_col: str) -> SelectBuilder
+    uses []
+{
+    let mut b = b_in
+    b.joins.push(JoinClause { join_type: JoinType.Left, table: table, left_col: left_col, right_col: right_col })
+    return b
+}
+
+pub fn select_where(b_in: SelectBuilder, clause: WhereClause) -> SelectBuilder
+    uses []
+{
+    let mut b = b_in
+    b.wheres.push(clause)
+    return b
+}
+
+pub fn select_group_by(b_in: SelectBuilder, col: str) -> SelectBuilder
+    uses []
+{
+    let mut b = b_in
+    b.group_by.push(col)
+    return b
+}
+
+pub fn select_order_by(b_in: SelectBuilder, col: str, desc: bool) -> SelectBuilder
+    uses []
+{
+    let mut b = b_in
+    b.order_by.push(OrderByClause { column: col, desc: desc })
+    return b
+}
+
+pub fn select_limit(b_in: SelectBuilder, limit: i64) -> SelectBuilder
+    uses []
+{
+    let mut b = b_in
+    b.has_limit = true
+    b.limit = limit
+    return b
+}
+
+pub fn select_offset(b_in: SelectBuilder, offset: i64) -> SelectBuilder
+    uses []
+{
+    let mut b = b_in
+    b.has_offset = true
+    b.offset = offset
+    return b
+}
+
+pub fn select_compile(b: SelectBuilder, dialect: SqlDialect) -> res[CompiledQuery, str]
+    uses []
+{
+    let mut qtable = ""
+    match quote_ident(b.table) {
+        Ok(q) => { qtable = q }
+        Err(e) => return Err(e),
+    }
+
+    let mut sql = "SELECT "
+    if b.distinct {
+        sql = str_concat(sql, "DISTINCT ")
+    }
+    if b.columns.len() == 0 {
+        sql = str_concat(sql, "*")
+    } else {
+        match quote_ident_list(b.columns) {
+            Ok(col_sql) => { sql = str_concat(sql, col_sql) }
+            Err(e) => return Err(e),
+        }
+    }
+    sql = str_concat(sql, str_concat(" FROM ", qtable))
+
+    let mut j = 0
+    while j < b.joins.len() {
+        let jc = b.joins[j]
+        let mut jt = ""
+        match quote_ident(jc.table) {
+            Ok(q) => { jt = q }
+            Err(e) => return Err(e),
+        }
+        let mut jl = ""
+        match quote_ident(jc.left_col) {
+            Ok(q) => { jl = q }
+            Err(e) => return Err(e),
+        }
+        let mut jr = ""
+        match quote_ident(jc.right_col) {
+            Ok(q) => { jr = q }
+            Err(e) => return Err(e),
+        }
+        match jc.join_type {
+            JoinType.Inner => { sql = str_concat(sql, " INNER JOIN ") }
+            JoinType.Left => { sql = str_concat(sql, " LEFT JOIN ") }
+        }
+        sql = str_concat(sql, str_concat(jt, str_concat(" ON ", str_concat(jl, str_concat(" = ", jr)))))
+        j = j + 1
+    }
+
+    let mut params: vec[SqlValue] = vec[SqlValue]()
+    if b.wheres.len() > 0 {
+        match compile_where_clauses(b.wheres, dialect, params) {
+            Ok(wr) => {
+                sql = str_concat(sql, str_concat(" WHERE ", wr.sql))
+                params = wr.params
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if b.group_by.len() > 0 {
+        match quote_ident_list(b.group_by) {
+            Ok(gb_sql) => { sql = str_concat(sql, str_concat(" GROUP BY ", gb_sql)) }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if b.order_by.len() > 0 {
+        sql = str_concat(sql, " ORDER BY ")
+        let mut k = 0
+        while k < b.order_by.len() {
+            let ob = b.order_by[k]
+            let mut qob = ""
+            match quote_ident(ob.column) {
+                Ok(q) => { qob = q }
+                Err(e) => return Err(e),
+            }
+            if k > 0 {
+                sql = str_concat(sql, ", ")
+            }
+            sql = str_concat(sql, qob)
+            if ob.desc {
+                sql = str_concat(sql, " DESC")
+            } else {
+                sql = str_concat(sql, " ASC")
+            }
+            k = k + 1
+        }
+    }
+
+    if b.has_limit {
+        if b.limit < 0 {
+            return Err("LIMIT must be non-negative")
+        }
+        params.push(SqlValue.Int(b.limit))
+        sql = str_concat(sql, str_concat(" LIMIT ", dialect_placeholder(dialect, params.len())))
+    }
+
+    if b.has_offset {
+        if b.offset < 0 {
+            return Err("OFFSET must be non-negative")
+        }
+        params.push(SqlValue.Int(b.offset))
+        sql = str_concat(sql, str_concat(" OFFSET ", dialect_placeholder(dialect, params.len())))
+    }
+
+    return Ok(CompiledQuery {
+        sql: sql,
+        param_count: params.len(),
+        params: params,
+        dialect: dialect,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// INSERT / UPSERT Builder
+// ---------------------------------------------------------------------------
+
+pub struct InsertBuilder {
+    table: str,
+    columns: vec[str],
+    values: vec[SqlValue],
+    has_conflict: bool,
+    conflict_cols: vec[str],
+    update_cols: vec[str],
+    returning: vec[str],
+}
+
+pub fn insert_new(table: str) -> InsertBuilder
+    uses []
+{
+    return InsertBuilder {
+        table: table,
+        columns: vec[str](),
+        values: vec[SqlValue](),
+        has_conflict: false,
+        conflict_cols: vec[str](),
+        update_cols: vec[str](),
+        returning: vec[str](),
+    }
+}
+
+pub fn insert_value(b_in: InsertBuilder, col: str, val: SqlValue) -> InsertBuilder
+    uses []
+{
+    let mut b = b_in
+    b.columns.push(col)
+    b.values.push(val)
+    return b
+}
+
+pub fn insert_on_conflict_update(
+    b_in: InsertBuilder,
+    conflict_cols: vec[str],
+    update_cols: vec[str],
+) -> InsertBuilder
+    uses []
+{
+    let mut b = b_in
+    b.has_conflict = true
+    b.conflict_cols = conflict_cols
+    b.update_cols = update_cols
+    return b
+}
+
+pub fn insert_returning(b_in: InsertBuilder, cols: vec[str]) -> InsertBuilder
+    uses []
+{
+    let mut b = b_in
+    b.returning = cols
+    return b
+}
+
+pub fn insert_compile(b: InsertBuilder, dialect: SqlDialect) -> res[CompiledQuery, str]
+    uses []
+{
+    let mut qtable = ""
+    match quote_ident(b.table) {
+        Ok(q) => { qtable = q }
+        Err(e) => return Err(e),
+    }
+    if b.columns.len() == 0 {
+        return Err("INSERT requires at least one column")
+    }
+    if b.columns.len() != b.values.len() {
+        return Err("INSERT columns and values length mismatch")
+    }
+
+    let mut cols_sql = ""
+    match quote_ident_list(b.columns) {
+        Ok(q) => { cols_sql = q }
+        Err(e) => return Err(e),
+    }
+
+    let mut params: vec[SqlValue] = vec[SqlValue]()
+    let mut vals_sql = ""
+    let mut i = 0
+    while i < b.values.len() {
+        if i > 0 {
+            vals_sql = str_concat(vals_sql, ", ")
+        }
+        params.push(b.values[i])
+        vals_sql = str_concat(vals_sql, dialect_placeholder(dialect, params.len()))
+        i = i + 1
+    }
+
+    let mut sql = str_concat("INSERT INTO ", qtable)
+    sql = str_concat(sql, str_concat(" (", str_concat(cols_sql, str_concat(") VALUES (", str_concat(vals_sql, ")")))))
+
+    if b.has_conflict {
+        if b.conflict_cols.len() == 0 {
+            return Err("ON CONFLICT requires at least one target column")
+        }
+        let mut target_sql = ""
+        match quote_ident_list(b.conflict_cols) {
+            Ok(q) => { target_sql = q }
+            Err(e) => return Err(e),
+        }
+        sql = str_concat(sql, str_concat(" ON CONFLICT (", str_concat(target_sql, ")")))
+        if b.update_cols.len() == 0 {
+            sql = str_concat(sql, " DO NOTHING")
+        } else {
+            sql = str_concat(sql, " DO UPDATE SET ")
+            let mut k = 0
+            while k < b.update_cols.len() {
+                let mut qu = ""
+                match quote_ident(b.update_cols[k]) {
+                    Ok(q) => { qu = q }
+                    Err(e) => return Err(e),
+                }
+                if k > 0 {
+                    sql = str_concat(sql, ", ")
+                }
+                sql = str_concat(sql, str_concat(qu, str_concat(" = EXCLUDED.", qu)))
+                k = k + 1
+            }
+        }
+    }
+
+    if b.returning.len() > 0 {
+        match quote_ident_list(b.returning) {
+            Ok(ret_sql) => { sql = str_concat(sql, str_concat(" RETURNING ", ret_sql)) }
+            Err(e) => return Err(e),
+        }
+    }
+
+    return Ok(CompiledQuery {
+        sql: sql,
+        param_count: params.len(),
+        params: params,
+        dialect: dialect,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// UPDATE Builder
+// ---------------------------------------------------------------------------
+
+pub struct UpdateBuilder {
+    table: str,
+    set_cols: vec[str],
+    set_vals: vec[SqlValue],
+    wheres: vec[WhereClause],
+    returning: vec[str],
+}
+
+pub fn update_new(table: str) -> UpdateBuilder
+    uses []
+{
+    return UpdateBuilder {
+        table: table,
+        set_cols: vec[str](),
+        set_vals: vec[SqlValue](),
+        wheres: vec[WhereClause](),
+        returning: vec[str](),
+    }
+}
+
+pub fn update_set(b_in: UpdateBuilder, col: str, val: SqlValue) -> UpdateBuilder
+    uses []
+{
+    let mut b = b_in
+    b.set_cols.push(col)
+    b.set_vals.push(val)
+    return b
+}
+
+pub fn update_where(b_in: UpdateBuilder, clause: WhereClause) -> UpdateBuilder
+    uses []
+{
+    let mut b = b_in
+    b.wheres.push(clause)
+    return b
+}
+
+pub fn update_returning(b_in: UpdateBuilder, cols: vec[str]) -> UpdateBuilder
+    uses []
+{
+    let mut b = b_in
+    b.returning = cols
+    return b
+}
+
+pub fn update_compile(b: UpdateBuilder, dialect: SqlDialect) -> res[CompiledQuery, str]
+    uses []
+{
+    let mut qtable = ""
+    match quote_ident(b.table) {
+        Ok(q) => { qtable = q }
+        Err(e) => return Err(e),
+    }
+    if b.set_cols.len() == 0 {
+        return Err("UPDATE requires at least one SET column")
+    }
+    if b.set_cols.len() != b.set_vals.len() {
+        return Err("UPDATE set columns and values length mismatch")
+    }
+    if b.wheres.len() == 0 {
+        return Err("UPDATE requires a non-empty WHERE clause")
+    }
+
+    let mut params: vec[SqlValue] = vec[SqlValue]()
+    let mut set_sql = ""
+    let mut i = 0
+    while i < b.set_cols.len() {
+        let mut qcol = ""
+        match quote_ident(b.set_cols[i]) {
+            Ok(q) => { qcol = q }
+            Err(e) => return Err(e),
+        }
+        if i > 0 {
+            set_sql = str_concat(set_sql, ", ")
+        }
+        params.push(b.set_vals[i])
+        set_sql = str_concat(set_sql, str_concat(qcol, str_concat(" = ", dialect_placeholder(dialect, params.len()))))
+        i = i + 1
+    }
+
+    let mut sql = str_concat("UPDATE ", str_concat(qtable, str_concat(" SET ", set_sql)))
+    match compile_where_clauses(b.wheres, dialect, params) {
+        Ok(wr) => {
+            sql = str_concat(sql, str_concat(" WHERE ", wr.sql))
+            params = wr.params
+        }
+        Err(e) => return Err(e),
+    }
+
+    if b.returning.len() > 0 {
+        match quote_ident_list(b.returning) {
+            Ok(ret_sql) => { sql = str_concat(sql, str_concat(" RETURNING ", ret_sql)) }
+            Err(e) => return Err(e),
+        }
+    }
+
+    return Ok(CompiledQuery {
+        sql: sql,
+        param_count: params.len(),
+        params: params,
+        dialect: dialect,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// DELETE Builder
+// ---------------------------------------------------------------------------
+
+pub struct DeleteBuilder {
+    table: str,
+    wheres: vec[WhereClause],
+    returning: vec[str],
+}
+
+pub fn delete_new(table: str) -> DeleteBuilder
+    uses []
+{
+    return DeleteBuilder {
+        table: table,
+        wheres: vec[WhereClause](),
+        returning: vec[str](),
+    }
+}
+
+pub fn delete_where(b_in: DeleteBuilder, clause: WhereClause) -> DeleteBuilder
+    uses []
+{
+    let mut b = b_in
+    b.wheres.push(clause)
+    return b
+}
+
+pub fn delete_returning(b_in: DeleteBuilder, cols: vec[str]) -> DeleteBuilder
+    uses []
+{
+    let mut b = b_in
+    b.returning = cols
+    return b
+}
+
+pub fn delete_compile(b: DeleteBuilder, dialect: SqlDialect) -> res[CompiledQuery, str]
+    uses []
+{
+    let mut qtable = ""
+    match quote_ident(b.table) {
+        Ok(q) => { qtable = q }
+        Err(e) => return Err(e),
+    }
+    if b.wheres.len() == 0 {
+        return Err("DELETE requires a non-empty WHERE clause")
+    }
+
+    let params0: vec[SqlValue] = vec[SqlValue]()
+    let mut sql = str_concat("DELETE FROM ", qtable)
+    let mut params: vec[SqlValue] = params0
+    match compile_where_clauses(b.wheres, dialect, params0) {
+        Ok(wr) => {
+            sql = str_concat(sql, str_concat(" WHERE ", wr.sql))
+            params = wr.params
+        }
+        Err(e) => return Err(e),
+    }
+
+    if b.returning.len() > 0 {
+        match quote_ident_list(b.returning) {
+            Ok(ret_sql) => { sql = str_concat(sql, str_concat(" RETURNING ", ret_sql)) }
+            Err(e) => return Err(e),
+        }
+    }
+
+    return Ok(CompiledQuery {
+        sql: sql,
+        param_count: params.len(),
+        params: params,
+        dialect: dialect,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// CTE (WITH name AS (...)) Wrapper with Safe Placeholder Re-indexing
+// ---------------------------------------------------------------------------
+
+fn digit_value(ch: str) -> i64
+    uses []
+{
+    if str_eq(ch, "0") { return 0 }
+    if str_eq(ch, "1") { return 1 }
+    if str_eq(ch, "2") { return 2 }
+    if str_eq(ch, "3") { return 3 }
+    if str_eq(ch, "4") { return 4 }
+    if str_eq(ch, "5") { return 5 }
+    if str_eq(ch, "6") { return 6 }
+    if str_eq(ch, "7") { return 7 }
+    if str_eq(ch, "8") { return 8 }
+    if str_eq(ch, "9") { return 9 }
+    return -1
+}
+
+fn shift_placeholders(sql: str, dialect: SqlDialect, offset: i64) -> str
+    uses []
+{
+    if offset == 0 {
+        return sql
+    }
+    let mut marker = "$"
+    match dialect {
+        SqlDialect.Sqlite => { marker = "?" }
+        SqlDialect.Postgres => { marker = "$" }
+    }
+    let n = str_len(sql)
+    let mut out = ""
+    let mut in_double_quote = false
+    let mut i = 0
+    while i < n {
+        let ch = str_slice(sql, i, i + 1)
+        if str_eq(ch, "\"") {
+            in_double_quote = !in_double_quote
+            out = str_concat(out, ch)
+            i = i + 1
+        } else if !in_double_quote && str_eq(ch, marker) && i + 1 < n {
+            let next_ch = str_slice(sql, i + 1, i + 2)
+            let d0 = digit_value(next_ch)
+            if d0 >= 0 {
+                let mut val: i64 = 0
+                let mut j = i + 1
+                while j < n {
+                    let dj = digit_value(str_slice(sql, j, j + 1))
+                    if dj < 0 {
+                        break
+                    }
+                    val = val * 10 + dj
+                    j = j + 1
+                }
+                out = str_concat(out, dialect_placeholder(dialect, val + offset))
+                i = j
+            } else {
+                out = str_concat(out, ch)
+                i = i + 1
+            }
+        } else {
+            out = str_concat(out, ch)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+pub fn with_cte(
+    cte_name: str,
+    cte_query: CompiledQuery,
+    main_query: CompiledQuery,
+) -> res[CompiledQuery, str]
+    uses []
+{
+    if !dialect_eq(cte_query.dialect, main_query.dialect) {
+        return Err("CTE and main query must use the same SQL dialect")
+    }
+    let mut qname = ""
+    match quote_ident(cte_name) {
+        Ok(q) => { qname = q }
+        Err(e) => return Err(e),
+    }
+
+    let shifted_main = shift_placeholders(main_query.sql, cte_query.dialect, cte_query.param_count)
+    let mut params: vec[SqlValue] = vec[SqlValue]()
+    let mut i = 0
+    while i < cte_query.params.len() {
+        params.push(cte_query.params[i])
+        i = i + 1
+    }
+    let mut j = 0
+    while j < main_query.params.len() {
+        params.push(main_query.params[j])
+        j = j + 1
+    }
+
+    let sql = str_concat(
+        "WITH ",
+        str_concat(
+            qname,
+            str_concat(
+                " AS (",
+                str_concat(cte_query.sql, str_concat(") ", shifted_main)),
+            ),
+        ),
+    )
+
+    return Ok(CompiledQuery {
+        sql: sql,
+        param_count: params.len(),
+        params: params,
+        dialect: cte_query.dialect,
+    })
+}

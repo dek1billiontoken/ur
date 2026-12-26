@@ -1,0 +1,506 @@
+mod protobuf_test
+
+import lib
+
+fn check_ok(cond: bool, name: str) -> i64
+    uses [IO]
+{
+    if cond {
+        print(str_concat("PASS: ", name))
+        return 1
+    }
+    print(str_concat("FAIL: ", name))
+    assert(false)
+    return 0
+}
+
+pub fn test_varint_150_vector() -> bool {
+    let w0 = writer_new()
+    match write_int64(w0, 1, 150) {
+        Ok(w1) => {
+            if !str_eq(writer_to_hex(w1), "089601") {
+                return false
+            }
+            let r0 = reader_new(writer_bytes(w1))
+            match read_tag(r0) {
+                Ok(rt) => {
+                    if rt.tag.field_num != 1 || rt.tag.wire_type != WIRE_VARINT() {
+                        return false
+                    }
+                    match read_varint(rt.reader) {
+                        Ok(rv) => {
+                            return rv.value == 150 && reader_is_eof(rv.reader)
+                        }
+                        Err(_e) => { return false }
+                    }
+                }
+                Err(_e) => { return false }
+            }
+        }
+        Err(_e) => { return false }
+    }
+}
+
+pub fn test_varint_boundary_vectors() -> bool {
+    let mut w = writer_new()
+    match write_uint64(w, 1, 0) {
+        Ok(w1) => { w = w1 }
+        Err(_e) => { return false }
+    }
+    if !str_eq(writer_to_hex(w), "0800") {
+        return false
+    }
+    let mut w2 = writer_new()
+    match write_uint64(w2, 1, 300) {
+        Ok(wn) => { w2 = wn }
+        Err(_e) => { return false }
+    }
+    return str_eq(writer_to_hex(w2), "08ac02")
+}
+
+pub fn test_string_testing_vector() -> bool {
+    // Official Protobuf encoding guide Test2: field 2, string "testing" -> 120774657374696e67
+    let w0 = writer_new()
+    match write_string(w0, 2, "testing") {
+        Ok(w1) => {
+            if !str_eq(writer_to_hex(w1), "120774657374696e67") {
+                return false
+            }
+            let r0 = reader_new(writer_bytes(w1))
+            match read_tag(r0) {
+                Ok(rt) => {
+                    if rt.tag.field_num != 2 || rt.tag.wire_type != WIRE_LEN() {
+                        return false
+                    }
+                    match read_string(rt.reader) {
+                        Ok(rs) => {
+                            return str_eq(rs.value, "testing") && reader_is_eof(rs.reader)
+                        }
+                        Err(_e) => { return false }
+                    }
+                }
+                Err(_e) => { return false }
+            }
+        }
+        Err(_e) => { return false }
+    }
+}
+
+pub fn test_nested_submessage_vector() -> bool {
+    // Official Protobuf encoding guide Test3: field 3, submessage { field 1 = 150 } -> 1a03089601
+    let mut sub = writer_new()
+    match write_int64(sub, 1, 150) {
+        Ok(s1) => { sub = s1 }
+        Err(_e) => { return false }
+    }
+    let outer0 = writer_new()
+    match write_submessage(outer0, 3, sub) {
+        Ok(outer) => {
+            if !str_eq(writer_to_hex(outer), "1a03089601") {
+                return false
+            }
+            let r0 = reader_new(writer_bytes(outer))
+            match read_tag(r0) {
+                Ok(rt) => {
+                    if rt.tag.field_num != 3 || rt.tag.wire_type != WIRE_LEN() {
+                        return false
+                    }
+                    match read_len_bytes(rt.reader) {
+                        Ok(rb) => {
+                            if !str_eq(bytes_to_hex(rb.value), "089601") {
+                                return false
+                            }
+                            let sub_r = reader_new(rb.value)
+                            match read_tag(sub_r) {
+                                Ok(srt) => {
+                                    match read_varint(srt.reader) {
+                                        Ok(srv) => {
+                                            return srt.tag.field_num == 1 && srv.value == 150 && reader_is_eof(rb.reader)
+                                        }
+                                        Err(_e) => { return false }
+                                    }
+                                }
+                                Err(_e) => { return false }
+                            }
+                        }
+                        Err(_e) => { return false }
+                    }
+                }
+                Err(_e) => { return false }
+            }
+        }
+        Err(_e) => { return false }
+    }
+}
+
+pub fn test_zigzag_vectors() -> bool {
+    if zigzag_encode(0) != 0 { return false }
+    if zigzag_encode(-1) != 1 { return false }
+    if zigzag_encode(1) != 2 { return false }
+    if zigzag_encode(-2) != 3 { return false }
+    if zigzag_encode(2147483647) != 4294967294 { return false }
+    if zigzag_encode(-2147483648) != 4294967295 { return false }
+
+    if zigzag_decode(0) != 0 { return false }
+    if zigzag_decode(1) != -1 { return false }
+    if zigzag_decode(2) != 1 { return false }
+    if zigzag_decode(3) != -2 { return false }
+    if zigzag_decode(4294967294) != 2147483647 { return false }
+    if zigzag_decode(4294967295) != -2147483648 { return false }
+    return true
+}
+
+pub fn test_sint64_round_trip() -> bool {
+    let w0 = writer_new()
+    match write_sint64(w0, 4, -2) {
+        Ok(w1) => {
+            // tag = (4<<3)|0 = 32 = 0x20, zigzag(-2) = 3 = 0x03
+            if !str_eq(writer_to_hex(w1), "2003") {
+                return false
+            }
+            let r0 = reader_new(writer_bytes(w1))
+            match read_tag(r0) {
+                Ok(rt) => {
+                    match read_sint64(rt.reader) {
+                        Ok(rs) => {
+                            return rt.tag.field_num == 4 && rs.value == -2 && reader_is_eof(rs.reader)
+                        }
+                        Err(_e) => { return false }
+                    }
+                }
+                Err(_e) => { return false }
+            }
+        }
+        Err(_e) => { return false }
+    }
+}
+
+pub fn test_bool_round_trip() -> bool {
+    let w0 = writer_new()
+    match write_bool(w0, 5, true) {
+        Ok(w1) => {
+            let r0 = reader_new(writer_bytes(w1))
+            match read_tag(r0) {
+                Ok(rt) => {
+                    match read_bool(rt.reader) {
+                        Ok(rb) => {
+                            if !rb.value || !reader_is_eof(rb.reader) {
+                                return false
+                            }
+                            let wf = writer_new()
+                            match write_bool(wf, 5, false) {
+                                Ok(wf1) => {
+                                    // tag (5<<3)|0 = 40 = 0x28, false = 0x00
+                                    return str_eq(writer_to_hex(wf1), "2800")
+                                }
+                                Err(_e) => { return false }
+                            }
+                        }
+                        Err(_e) => { return false }
+                    }
+                }
+                Err(_e) => { return false }
+            }
+        }
+        Err(_e) => { return false }
+    }
+}
+
+pub fn test_fixed32_round_trip() -> bool {
+    // 0x12345678 = 305419896 -> LE bytes 78 56 34 12
+    // tag (1<<3)|5 = 13 = 0x0d
+    let w0 = writer_new()
+    match write_fixed32(w0, 1, 305419896) {
+        Ok(w1) => {
+            if !str_eq(writer_to_hex(w1), "0d78563412") {
+                return false
+            }
+            let r0 = reader_new(writer_bytes(w1))
+            match read_tag(r0) {
+                Ok(rt) => {
+                    if rt.tag.wire_type != WIRE_FIXED32() {
+                        return false
+                    }
+                    match read_fixed32(rt.reader) {
+                        Ok(rv) => {
+                            return rv.value == 305419896 && reader_is_eof(rv.reader)
+                        }
+                        Err(_e) => { return false }
+                    }
+                }
+                Err(_e) => { return false }
+            }
+        }
+        Err(_e) => { return false }
+    }
+}
+
+pub fn test_fixed64_round_trip() -> bool {
+    // 0x0102030405060708 = 72623859790382856 -> LE bytes 0807060504030201
+    // tag (2<<3)|1 = 17 = 0x11
+    let w0 = writer_new()
+    match write_fixed64(w0, 2, 72623859790382856) {
+        Ok(w1) => {
+            if !str_eq(writer_to_hex(w1), "110807060504030201") {
+                return false
+            }
+            let r0 = reader_new(writer_bytes(w1))
+            match read_tag(r0) {
+                Ok(rt) => {
+                    if rt.tag.wire_type != WIRE_FIXED64() {
+                        return false
+                    }
+                    match read_fixed64(rt.reader) {
+                        Ok(rv) => {
+                            return rv.value == 72623859790382856 && reader_is_eof(rv.reader)
+                        }
+                        Err(_e) => { return false }
+                    }
+                }
+                Err(_e) => { return false }
+            }
+        }
+        Err(_e) => { return false }
+    }
+}
+
+pub fn test_bytes_round_trip() -> bool {
+    let payload: vec[i64] = [0, 127, 128, 255]
+    let w0 = writer_new()
+    match write_bytes(w0, 6, payload) {
+        Ok(w1) => {
+            // tag (6<<3)|2 = 50 = 0x32, len 4 = 0x04
+            if !str_eq(writer_to_hex(w1), "3204007f80ff") {
+                return false
+            }
+            let r0 = reader_new(writer_bytes(w1))
+            match read_tag(r0) {
+                Ok(rt) => {
+                    match read_len_bytes(rt.reader) {
+                        Ok(rb) => {
+                            return str_eq(bytes_to_hex(rb.value), "007f80ff") && reader_is_eof(rb.reader)
+                        }
+                        Err(_e) => { return false }
+                    }
+                }
+                Err(_e) => { return false }
+            }
+        }
+        Err(_e) => { return false }
+    }
+}
+
+pub fn test_packed_repeated_varints_vector() -> bool {
+    // Official Protobuf encoding guide Test4: field 4, packed [3, 270, 86942] -> 2206038e029ea705
+    let vals: vec[i64] = [3, 270, 86942]
+    let w0 = writer_new()
+    match write_packed_varints(w0, 4, vals) {
+        Ok(w1) => {
+            if !str_eq(writer_to_hex(w1), "2206038e029ea705") {
+                return false
+            }
+            let r0 = reader_new(writer_bytes(w1))
+            match read_tag(r0) {
+                Ok(rt) => {
+                    match read_packed_varints(rt.reader) {
+                        Ok(rp) => {
+                            if rp.values.len() != 3 { return false }
+                            return rp.values[0] == 3 && rp.values[1] == 270 && rp.values[2] == 86942 && reader_is_eof(rp.reader)
+                        }
+                        Err(_e) => { return false }
+                    }
+                }
+                Err(_e) => { return false }
+            }
+        }
+        Err(_e) => { return false }
+    }
+}
+
+pub fn test_skip_unknown_fields() -> bool {
+    let mut w = writer_new()
+    // Unknown field 10 (varint)
+    match write_int64(w, 10, 999999) { Ok(wn) => { w = wn } Err(_e) => { return false } }
+    // Unknown field 11 (fixed64)
+    match write_fixed64(w, 11, 123456789) { Ok(wn) => { w = wn } Err(_e) => { return false } }
+    // Unknown field 12 (len)
+    match write_string(w, 12, "skip_me") { Ok(wn) => { w = wn } Err(_e) => { return false } }
+    // Unknown field 13 (fixed32)
+    match write_fixed32(w, 13, 42) { Ok(wn) => { w = wn } Err(_e) => { return false } }
+    // Known field 1 (string)
+    match write_string(w, 1, "found") { Ok(wn) => { w = wn } Err(_e) => { return false } }
+
+    let mut r = reader_new(writer_bytes(w))
+    let mut found = ""
+    while !reader_is_eof(r) {
+        match read_tag(r) {
+            Ok(rt) => {
+                if rt.tag.field_num == 1 {
+                    match read_string(rt.reader) {
+                        Ok(rs) => {
+                            found = rs.value
+                            r = rs.reader
+                        }
+                        Err(_e) => { return false }
+                    }
+                } else {
+                    match skip_field(rt.reader, rt.tag.wire_type) {
+                        Ok(rn) => { r = rn }
+                        Err(_e) => { return false }
+                    }
+                }
+            }
+            Err(_e) => { return false }
+        }
+    }
+    return str_eq(found, "found")
+}
+
+pub fn test_tag_validation_rejections() -> bool {
+    let mut rejected_zero = false
+    match encode_tag(0, WIRE_VARINT()) {
+        Ok(_v) => {}
+        Err(_e) => { rejected_zero = true }
+    }
+    let mut rejected_neg = false
+    match encode_tag(-5, WIRE_VARINT()) {
+        Ok(_v) => {}
+        Err(_e) => { rejected_neg = true }
+    }
+    let mut rejected_reserved_lo = false
+    match encode_tag(19000, WIRE_VARINT()) {
+        Ok(_v) => {}
+        Err(_e) => { rejected_reserved_lo = true }
+    }
+    let mut rejected_reserved_hi = false
+    match encode_tag(19999, WIRE_LEN()) {
+        Ok(_v) => {}
+        Err(_e) => { rejected_reserved_hi = true }
+    }
+    let mut rejected_wire = false
+    match encode_tag(1, 3) {
+        Ok(_v) => {}
+        Err(_e) => { rejected_wire = true }
+    }
+    return rejected_zero && rejected_neg && rejected_reserved_lo && rejected_reserved_hi && rejected_wire
+}
+
+pub fn test_malformed_and_truncated_inputs() -> bool {
+    // Truncated varint (continuation bit set, EOF)
+    let trunc_v: vec[i64] = [128]
+    let mut err_trunc_v = false
+    match read_varint(reader_new(trunc_v)) {
+        Ok(_v) => {}
+        Err(_e) => { err_trunc_v = true }
+    }
+
+    // Overlong varint (>10 bytes with continuation bit set)
+    let overlong_v: vec[i64] = [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1]
+    let mut err_overlong_v = false
+    match read_varint(reader_new(overlong_v)) {
+        Ok(_v) => {}
+        Err(_e) => { err_overlong_v = true }
+    }
+
+    // 10th byte overflow (> 1)
+    let overflow10_v: vec[i64] = [128, 128, 128, 128, 128, 128, 128, 128, 128, 2]
+    let mut err_overflow10 = false
+    match read_varint(reader_new(overflow10_v)) {
+        Ok(_v) => {}
+        Err(_e) => { err_overflow10 = true }
+    }
+
+    // Truncated fixed32 (only 3 bytes)
+    let trunc_f32: vec[i64] = [1, 2, 3]
+    let mut err_f32 = false
+    match read_fixed32(reader_new(trunc_f32)) {
+        Ok(_v) => {}
+        Err(_e) => { err_f32 = true }
+    }
+
+    // Truncated fixed64 (only 7 bytes)
+    let trunc_f64: vec[i64] = [1, 2, 3, 4, 5, 6, 7]
+    let mut err_f64 = false
+    match read_fixed64(reader_new(trunc_f64)) {
+        Ok(_v) => {}
+        Err(_e) => { err_f64 = true }
+    }
+
+    // Truncated length-delimited field (claims len 5, only 2 bytes present)
+    let trunc_len: vec[i64] = [5, 65, 66]
+    let mut err_len = false
+    match read_len_bytes(reader_new(trunc_len)) {
+        Ok(_v) => {}
+        Err(_e) => { err_len = true }
+    }
+
+    return err_trunc_v && err_overlong_v && err_overflow10 && err_f32 && err_f64 && err_len
+}
+
+pub fn test_hex_round_trip_and_errors() -> bool {
+    match hex_to_bytes("089601DEADBEEF") {
+        Ok(b) => {
+            if !str_eq(bytes_to_hex(b), "089601deadbeef") {
+                return false
+            }
+            let mut err_odd = false
+            match hex_to_bytes("abc") {
+                Ok(_v) => {}
+                Err(_e) => { err_odd = true }
+            }
+            let mut err_bad = false
+            match hex_to_bytes("zz") {
+                Ok(_v) => {}
+                Err(_e) => { err_bad = true }
+            }
+            return err_odd && err_bad
+        }
+        Err(_e) => { return false }
+    }
+}
+
+pub fn test_proto_schema_descriptor() -> bool {
+    let mut msg = message_desc_new("TestMessage")
+    match field_desc_new(1, "a", "int32", false) {
+        Ok(f1) => { msg = message_desc_add_field(msg, f1) }
+        Err(_e) => { return false }
+    }
+    match field_desc_new(2, "b", "string", false) {
+        Ok(f2) => { msg = message_desc_add_field(msg, f2) }
+        Err(_e) => { return false }
+    }
+    match field_desc_new(4, "d", "int32", true) {
+        Ok(f4) => { msg = message_desc_add_field(msg, f4) }
+        Err(_e) => { return false }
+    }
+    let rendered = render_proto_schema(msg)
+    return str_contains(rendered, "syntax = \"proto3\";") &&
+        str_contains(rendered, "message TestMessage {") &&
+        str_contains(rendered, "int32 a = 1;") &&
+        str_contains(rendered, "string b = 2;") &&
+        str_contains(rendered, "repeated int32 d = 4;")
+}
+
+fn main() -> i64
+    uses [IO]
+{
+    let mut passed: i64 = 0
+    passed = passed + check_ok(test_varint_150_vector(), "varint 150 -> 089601")
+    passed = passed + check_ok(test_varint_boundary_vectors(), "varint boundaries (0, 300)")
+    passed = passed + check_ok(test_string_testing_vector(), "string 'testing' -> 120774657374696e67")
+    passed = passed + check_ok(test_nested_submessage_vector(), "nested submessage -> 1a03089601")
+    passed = passed + check_ok(test_zigzag_vectors(), "zigzag encode/decode vectors")
+    passed = passed + check_ok(test_sint64_round_trip(), "sint64 field round-trip")
+    passed = passed + check_ok(test_bool_round_trip(), "bool field round-trip")
+    passed = passed + check_ok(test_fixed32_round_trip(), "fixed32 LE wire vector & round-trip")
+    passed = passed + check_ok(test_fixed64_round_trip(), "fixed64 LE wire vector & round-trip")
+    passed = passed + check_ok(test_bytes_round_trip(), "bytes field round-trip")
+    passed = passed + check_ok(test_packed_repeated_varints_vector(), "packed repeated varints -> 2206038e029ea705")
+    passed = passed + check_ok(test_skip_unknown_fields(), "skip_field unknown field preservation")
+    passed = passed + check_ok(test_tag_validation_rejections(), "tag validation (<=0, 19000..19999, wire)")
+    passed = passed + check_ok(test_malformed_and_truncated_inputs(), "malformed/truncated/overlong varint errors")
+    passed = passed + check_ok(test_hex_round_trip_and_errors(), "hex round-trip & invalid hex errors")
+    passed = passed + check_ok(test_proto_schema_descriptor(), "proto3 schema descriptor renderer")
+    print(str_format_i64("TOTAL PASSED: ", passed, "/16"))
+    return 0
+}

@@ -1,0 +1,7 @@
+[package]
+name = "isurus_grpc"
+version = "0.1.0"
+entry = "lib.isr"
+
+[policy]
+allow = []

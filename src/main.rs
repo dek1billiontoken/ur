@@ -5,6 +5,7 @@ mod bindgen;
 mod cache;
 mod cap_diff;
 mod cc;
+mod cross;
 mod pqc;
 mod checker;
 mod codegen_c;
@@ -58,7 +59,9 @@ fn print_usage() {
     eprintln!("  isurus registry verify [--registry <url-or-dir>] [--require-signature] [--check-sources]");
     eprintln!("  isurus mcp");
     eprintln!("  isurus lsp");
-    eprintln!("  isurus doctor [--ai] [--manifest <isurus.toml>] [--no-manifest]");
+    eprintln!("  isurus doctor [--ai | --json] [--manifest <isurus.toml>] [--no-manifest]");
+    eprintln!("  isurus targets [--json]                                  List supported cross-compile targets");
+    eprintln!("  isurus toolchain <status|list|install|clean> [--dry-run] [--json]");
     eprintln!("  isurus lock [--ai] [--manifest <isurus.toml>] [--no-manifest] [--check]");
     eprintln!("  isurus fetch [--ai] [--manifest <isurus.toml>] [--no-manifest]");
     eprintln!("  isurus add <name> (--path <path> | --git <url> [--tag <t> | --branch <b> | --rev <r>] | --version <ver> [--registry <url-or-dir>]) [--manifest <isurus.toml>] [--dry-run]");
@@ -404,6 +407,7 @@ struct ParsedArgs {
     out_opt: Option<String>,
     target_opt: Option<String>,
     targets_opt: Option<String>,
+    auto_toolchain: bool,
     iters_opt: Option<usize>,
     seed_opt: Option<u64>,
     seeds_opt: Option<usize>,
@@ -435,8 +439,9 @@ fn parse_target_matrix(raw: &str) -> Result<Vec<String>, String> {
                 raw
             ));
         }
-        cc::validate_target_triple(t)?;
-        targets.push(t.to_string());
+        let resolved = cross::resolve_target_alias(t)?;
+        cc::validate_target_triple(&resolved.triple)?;
+        targets.push(resolved.triple);
     }
     targets.sort();
     targets.dedup();
@@ -493,6 +498,7 @@ fn parse_common_args(args: &[String]) -> ParsedArgs {
     let mut out_opt: Option<String> = None;
     let mut target_opt: Option<String> = None;
     let mut targets_opt: Option<String> = None;
+    let mut auto_toolchain = false;
     let mut iters_opt: Option<usize> = None;
     let mut seed_opt: Option<u64> = None;
     let mut seeds_opt: Option<usize> = None;
@@ -508,11 +514,12 @@ fn parse_common_args(args: &[String]) -> ParsedArgs {
             break;
         }
         match args[i].as_str() {
-            "--ai" => ai_mode = true,
+            "--ai" | "--json" => ai_mode = true,
             "--release" => release = true,
             "--hardened" => hardened = true,
             "--debug" | "-g" => debug = true,
             "--no-cache" => no_cache = true,
+            "--auto-toolchain" => auto_toolchain = true,
             "--locked" => locked = true,
             "--workspace" => workspace = true,
             "--no-manifest" => no_manifest = true,
@@ -689,6 +696,7 @@ fn parse_common_args(args: &[String]) -> ParsedArgs {
         out_opt,
         target_opt,
         targets_opt,
+        auto_toolchain,
         iters_opt,
         seed_opt,
         seeds_opt,
@@ -1598,6 +1606,57 @@ fn cmd_yank(args: &[String]) -> i32 {
 }
 
 fn cmd_registry(args: &[String]) -> i32 {
+    if args.first().map(|s| s.as_str()) == Some("sign-body") {
+        let mut body_path: Option<String> = None;
+        let mut key_path: Option<String> = None;
+        let mut out_path: Option<String> = None;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--body" if i + 1 < args.len() => { body_path = Some(args[i + 1].clone()); i += 1; }
+                "--key" if i + 1 < args.len() => { key_path = Some(args[i + 1].clone()); i += 1; }
+                "--out" if i + 1 < args.len() => { out_path = Some(args[i + 1].clone()); i += 1; }
+                other => { eprintln!("unknown argument '{}' for isurus registry sign-body", other); return 2; }
+            }
+            i += 1;
+        }
+        let Some(bp) = body_path else { eprintln!("missing --body <path>"); return 2; };
+        let body = match fs::read_to_string(&bp) {
+            Ok(s) => s.replace("\r\n", "\n"),
+            Err(e) => { eprintln!("failed to read {}: {}", bp, e); return 1; }
+        };
+        let key_file = match key_path {
+            Some(p) => PathBuf::from(p),
+            None => match publish::default_key_path() {
+                Ok(p) => p,
+                Err(e) => { eprintln!("failed to resolve default key path: {}", e); return 1; }
+            },
+        };
+        let key = match publish::load_key(&key_file) {
+            Ok(k) => k,
+            Err(e) => { eprintln!("failed to load signing key {}: {}", key_file.display(), e); return 1; }
+        };
+        let sig = match mldsa_host::sign(&key.secret_key, body.as_bytes()) {
+            Ok(s) => s,
+            Err(e) => { eprintln!("ML-DSA-65 sign failed: {}", e); return 1; }
+        };
+        match mldsa_host::verify(&key.public_key, body.as_bytes(), &sig) {
+            Ok(true) => {}
+            Ok(false) => { eprintln!("internal error: ML-DSA-65 self-verify failed"); return 1; }
+            Err(e) => { eprintln!("ML-DSA-65 verify failed: {}", e); return 1; }
+        }
+        let signed = format!("{}{}", body, publish::render_signature(&key.public_key, &sig));
+        if let Some(op) = out_path {
+            if let Err(e) = fs::write(&op, signed.as_bytes()) {
+                eprintln!("failed to write {}: {}", op, e);
+                return 1;
+            }
+            println!("signed (ML-DSA-65): {}", op);
+        } else {
+            print!("{}", signed);
+        }
+        return 0;
+    }
     if args.first().map(|s| s.as_str()) != Some("verify") {
         eprintln!("usage: isurus registry verify [--registry <url-or-dir>] [--require-signature] [--check-sources]");
         return 2;
@@ -1669,6 +1728,100 @@ struct DoctorCheck {
     detail: String,
 }
 
+
+fn ensure_cross_target_ready(triple: &str, auto_toolchain: bool) -> Result<(cross::ResolvedTarget, cross::ToolchainPlan), String> {
+    let resolved = cross::resolve_target_alias(triple)?;
+    let mut plan = cross::select_cross_backend(&resolved);
+    if !plan.backend.is_available() && auto_toolchain {
+        let msg = cross::install_managed_zig(false)?;
+        eprintln!("isurus: {}", msg);
+        plan = cross::select_cross_backend(&resolved);
+    }
+    if let cross::ToolchainBackend::Missing(hint) = &plan.backend {
+        return Err(format!(
+            "cannot cross-compile for '{}' ({}): {} (or pass --auto-toolchain)",
+            triple, resolved.triple, hint
+        ));
+    }
+    Ok((resolved, plan))
+}
+
+fn cmd_targets(args: &[String]) -> i32 {
+    let mut json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => json = true,
+            "list" => {}
+            "--help" | "-h" => {
+                println!("Usage: isurus targets [--json]");
+                println!("       isurus target list [--json]");
+                return 0;
+            }
+            other => {
+                eprintln!("unknown argument '{}' for isurus targets", other);
+                return 2;
+            }
+        }
+    }
+    println!("{}", cross::format_targets_table(json));
+    0
+}
+
+fn cmd_toolchain(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let mut json = false;
+    let mut dry_run = false;
+    let mut target_tool: Option<&str> = None;
+    for a in args.iter().skip(1) {
+        match a.as_str() {
+            "--json" => json = true,
+            "--dry-run" => dry_run = true,
+            other => target_tool = Some(other),
+        }
+    }
+    match sub {
+        "status" | "list" => {
+            println!("{}", cross::format_toolchain_status(json));
+            0
+        }
+        "install" => {
+            let tool = target_tool.unwrap_or("zig");
+            if !tool.eq_ignore_ascii_case("zig") {
+                eprintln!("unsupported toolchain '{}'; supported managed toolchain: zig", tool);
+                return 2;
+            }
+            match cross::install_managed_zig(dry_run) {
+                Ok(msg) => {
+                    println!("{}", msg);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    1
+                }
+            }
+        }
+        "clean" => match cross::clean_managed_toolchain() {
+            Ok(msg) => {
+                println!("{}", msg);
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                1
+            }
+        },
+        "--help" | "-h" => {
+            println!("Usage: isurus toolchain <status|list|install [zig]|clean> [--dry-run] [--json]");
+            0
+        }
+        other => {
+            eprintln!("unknown toolchain subcommand '{}'; expected status, list, install, or clean", other);
+            2
+        }
+    }
+}
+
 fn cmd_doctor(args: &[String]) -> i32 {
     let mut ai_mode = false;
     let mut manifest_opt: Option<String> = None;
@@ -1676,7 +1829,7 @@ fn cmd_doctor(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--ai" => ai_mode = true,
+            "--ai" | "--json" => ai_mode = true,
             "--no-manifest" => no_manifest = true,
             "--manifest" if i + 1 < args.len() => {
                 manifest_opt = Some(args[i + 1].clone());
@@ -1891,6 +2044,19 @@ fn cmd_doctor(args: &[String]) -> i32 {
         });
     }
 
+    let tc = cross::ManagedToolchain::inspect();
+    let cross_detail = if tc.installed {
+        format!("managed zig {} ({})", tc.zig_version, tc.zig_path.display())
+    } else if tc.env_override.is_some() {
+        format!("ISURUS_ZIG_BIN ({})", tc.env_override.as_ref().unwrap().display())
+    } else {
+        "native-only (run `isurus toolchain install zig` for single-command cross-compilation)".to_string()
+    };
+    checks.push(DoctorCheck {
+        name: "cross_toolchain",
+        status: if tc.installed || tc.env_override.is_some() { "ok" } else { "warn" },
+        detail: cross_detail,
+    });
     let ok = cc_ok && manifest_ok && lock_ok;
     if ai_mode {
         let items: Vec<String> = checks
@@ -2937,6 +3103,12 @@ fn main() {
         }
         "doctor" => {
             exit(cmd_doctor(&args[2..]));
+        }
+        "targets" | "target" => {
+            exit(cmd_targets(&args[2..]));
+        }
+        "toolchain" => {
+            exit(cmd_toolchain(&args[2..]));
         }
         "--help" | "-h" => {
             print_usage();
@@ -4197,7 +4369,15 @@ fn main() {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from("dist"));
                 let mut checksums: Vec<(String, String)> = Vec::with_capacity(targets.len());
+                let mut summary_rows: Vec<(String, String, usize, String, String)> = Vec::with_capacity(targets.len());
                 for triple in &targets {
+                    let (_resolved, plan) = match ensure_cross_target_ready(triple, parsed.auto_toolchain) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("error: {}", e);
+                            exit(1);
+                        }
+                    };
                     let triple_dir = out_dir.join(triple);
                     if let Err(e) = fs::create_dir_all(&triple_dir) {
                         eprintln!(
@@ -4241,12 +4421,24 @@ fn main() {
                         triple,
                         exe_name.to_string_lossy().replace('\\', "/")
                     );
-                    checksums.push((rel_posix, sha256::sha256_hex(&bytes)));
+                    let digest = sha256::sha256_hex(&bytes);
+                    summary_rows.push((
+                        triple.clone(),
+                        plan.backend.kind_name().to_string(),
+                        bytes.len(),
+                        digest.clone(),
+                        final_out.display().to_string(),
+                    ));
+                    checksums.push((rel_posix, digest));
                 }
                 let sums_content = format_sha256sums(&checksums);
                 if let Err(e) = write_sha256sums_atomic(&out_dir, &sums_content) {
                     eprintln!("{}", e);
                     exit(1);
+                }
+                println!("{:<28} {:<14} {:>10}  {:<16}  {}", "TARGET", "BACKEND", "BYTES", "SHA256", "OUTPUT");
+                for (t, backend, size, digest, outp) in &summary_rows {
+                    println!("{:<28} {:<14} {:>10}  {:<16}  {}", t, backend, size, &digest[..16], outp);
                 }
                 exit(0);
             }
@@ -4286,6 +4478,16 @@ fn main() {
                 eprintln!("isurus: emitted WGSL compute shader -> {}", out.display());
                 exit(0);
             }
+            let resolved_target_opt: Option<String> = match parsed.target_opt.as_deref() {
+                Some(raw_t) => match ensure_cross_target_ready(raw_t, parsed.auto_toolchain) {
+                    Ok((resolved, _plan)) => Some(resolved.triple),
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        exit(1);
+                    }
+                },
+                None => None,
+            };
             let out = parsed.out_opt.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(&bin_name));
             let code = compile_to_bin(
                 &path,
@@ -4294,7 +4496,7 @@ fn main() {
                 parsed.release,
                 parsed.hardened,
                 parsed.debug,
-                parsed.target_opt.as_deref(),
+                resolved_target_opt.as_deref(),
                 !parsed.no_cache,
                 manifest_ctx,
                 Some(&load_ctx),
