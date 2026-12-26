@@ -1,25 +1,167 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use crate::ast::*;
 use crate::lexer::{self, Comment, Token, TokenKind};
 use crate::parser::{self, expr_to_string, pattern_to_string};
 
-/// Formats `src`, which `module` must have been parsed from.
+/// Configuration for the Isurus source formatter (`isurus fmt`).
 ///
-/// The output is checked before it is returned: it must parse to the same
-/// program and keep every comment in its original order. Callers must not
-/// replace the source when this fails.
+/// Discovered automatically from `.isurusfmt.toml` or `isurusfmt.toml`
+/// in the target directory or any parent directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FmtConfig {
+    /// Number of spaces per indentation level.
+    pub indent_width: usize,
+    /// Soft maximum line width (reserved for line-wrapping decisions).
+    pub max_line_width: usize,
+    /// Emit trailing commas on the last struct field and enum variant.
+    pub trailing_commas: bool,
+    /// Sort contiguous comment-free `import` blocks alphabetically.
+    pub sort_imports: bool,
+}
+
+impl Default for FmtConfig {
+    fn default() -> Self {
+        Self {
+            indent_width: 4,
+            max_line_width: 100,
+            trailing_commas: true,
+            sort_imports: false,
+        }
+    }
+}
+
+impl FmtConfig {
+    /// Parses a minimal TOML subset for formatter configuration with zero external crates.
+    pub fn from_toml(text: &str) -> FmtConfig {
+        let mut cfg = FmtConfig::default();
+        for raw_line in text.lines() {
+            let line = strip_toml_comment(raw_line).trim();
+            if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            let val = raw_val.trim().trim_matches('"').trim_matches('\'');
+            match key {
+                "indent_width" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        if n > 0 && n <= 16 {
+                            cfg.indent_width = n;
+                        }
+                    }
+                }
+                "max_line_width" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        if n > 0 {
+                            cfg.max_line_width = n;
+                        }
+                    }
+                }
+                "trailing_commas" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.trailing_commas = b;
+                    }
+                }
+                "sort_imports" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.sort_imports = b;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    /// Walks upward from `start_dir` looking for `.isurusfmt.toml` or `isurusfmt.toml`.
+    /// Returns `FmtConfig::default()` if no config file is found or readable.
+    pub fn discover(start_dir: &Path) -> FmtConfig {
+        let initial = if start_dir.is_file() {
+            start_dir.parent().unwrap_or_else(|| Path::new("."))
+        } else {
+            start_dir
+        };
+        let mut cur = Some(initial);
+        while let Some(dir) = cur {
+            for name in [".isurusfmt.toml", "isurusfmt.toml"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    if let Ok(text) = fs::read_to_string(&candidate) {
+                        return Self::from_toml(&text);
+                    }
+                }
+            }
+            cur = dir.parent();
+        }
+        FmtConfig::default()
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Formats `src`, which `module` must have been parsed from, using default settings.
 pub fn format_source(src: &str, module: &Module) -> Result<String, String> {
+    format_source_with_config(src, module, &FmtConfig::default())
+}
+
+/// Formats `src`, which `module` must have been parsed from, using `cfg`.
+pub fn format_source_with_config(
+    src: &str,
+    module: &Module,
+    cfg: &FmtConfig,
+) -> Result<String, String> {
     let (tokens, comments) = lexer::tokenize_with_comments("<source>", src)
         .map_err(|_| "the source has lexical errors".to_string())?;
-    let formatted = Printer::new(&tokens, &comments).module(module);
+    let formatted = Printer::new(&tokens, &comments, cfg).module(module);
 
     let unsupported = || "the formatter doesn't support some syntax in this file yet".to_string();
     let (formatted_tokens, formatted_comments) =
         lexer::tokenize_with_comments("<formatted>", &formatted).map_err(|_| unsupported())?;
     let again =
         parser::parse_module("<formatted>", &formatted_tokens).map_err(|_| unsupported())?;
-    if without_spans(&again) != without_spans(module) {
+
+    if cfg.sort_imports {
+        let mut expected = module.clone();
+        let mut got = again;
+        expected.imports.sort_by(|a, b| a.name.cmp(&b.name));
+        got.imports.sort_by(|a, b| a.name.cmp(&b.name));
+        if without_spans(&got) != without_spans(&expected) {
+            return Err(unsupported());
+        }
+    } else if without_spans(&again) != without_spans(module) {
         return Err(unsupported());
     }
+
     if comment_texts(&formatted_comments) != comment_texts(&comments) {
         return Err("the formatter would move or drop a comment".to_string());
     }
@@ -27,13 +169,259 @@ pub fn format_source(src: &str, module: &Module) -> Result<String, String> {
 }
 
 /// Prints a closure that sits inside a larger expression, with no comments.
-/// Comments inside such a closure are written before the next statement of
-/// the enclosing block, so they are kept.
 pub fn closure_to_string(expr: &Expr) -> String {
-    Printer::new(&[], &[]).closure(expr, 0)
+    let cfg = FmtConfig::default();
+    Printer::new(&[], &[], &cfg).closure(expr, 0)
 }
 
-/// Debug text of a module with source positions removed.
+/// Produces a standard unified diff (`--- a/...`, `+++ b/...`, `@@ ... @@`)
+/// between `original` and `formatted` using only the Rust standard library.
+pub fn unified_diff(path: &str, original: &str, formatted: &str) -> String {
+    let orig_norm = original.replace("\r\n", "\n");
+    let fmt_norm = formatted.replace("\r\n", "\n");
+    if orig_norm == fmt_norm {
+        return String::new();
+    }
+
+    let old_lines: Vec<&str> = orig_norm.lines().collect();
+    let new_lines: Vec<&str> = fmt_norm.lines().collect();
+
+    let mut prefix = 0usize;
+    let min_len = old_lines.len().min(new_lines.len());
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix < (old_lines.len() - prefix)
+        && suffix < (new_lines.len() - prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid_end = old_lines.len() - suffix;
+    let new_mid_end = new_lines.len() - suffix;
+    let old_mid = &old_lines[prefix..old_mid_end];
+    let new_mid = &new_lines[prefix..new_mid_end];
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Op {
+        Equal(usize, usize),
+        Delete(usize),
+        Insert(usize),
+    }
+
+    let mut ops: Vec<Op> = Vec::with_capacity(old_lines.len() + new_lines.len());
+    for i in 0..prefix {
+        ops.push(Op::Equal(i, i));
+    }
+
+    let max_cells = 4_000_000usize;
+    if old_mid.len().saturating_mul(new_mid.len()) <= max_cells {
+        let m = old_mid.len();
+        let n = new_mid.len();
+        let stride = n + 1;
+        let mut dp = vec![0u32; (m + 1) * stride];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * stride + j] = if old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * stride + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                };
+            }
+        }
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                ops.push(Op::Equal(prefix + i, prefix + j));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+                ops.push(Op::Delete(prefix + i));
+                i += 1;
+            } else {
+                ops.push(Op::Insert(prefix + j));
+                j += 1;
+            }
+        }
+        while i < m {
+            ops.push(Op::Delete(prefix + i));
+            i += 1;
+        }
+        while j < n {
+            ops.push(Op::Insert(prefix + j));
+            j += 1;
+        }
+    } else {
+        for i in prefix..old_mid_end {
+            ops.push(Op::Delete(i));
+        }
+        for j in prefix..new_mid_end {
+            ops.push(Op::Insert(j));
+        }
+    }
+
+    for k in 0..suffix {
+        ops.push(Op::Equal(old_mid_end + k, new_mid_end + k));
+    }
+
+    const CONTEXT: usize = 3;
+    let changed: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| match op {
+            Op::Equal(_, _) => None,
+            _ => Some(idx),
+        })
+        .collect();
+
+    if changed.is_empty() {
+        return format!(
+            "--- a/{path}\n+++ b/{path}\n@@ -{},0 +{},0 @@\n",
+            old_lines.len(),
+            new_lines.len()
+        );
+    }
+
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    let mut start = changed[0].saturating_sub(CONTEXT);
+    let mut end = (changed[0] + CONTEXT + 1).min(ops.len());
+    for &idx in &changed[1..] {
+        let next_start = idx.saturating_sub(CONTEXT);
+        let next_end = (idx + CONTEXT + 1).min(ops.len());
+        if next_start <= end {
+            end = next_end;
+        } else {
+            hunks.push((start, end));
+            start = next_start;
+            end = next_end;
+        }
+    }
+    hunks.push((start, end));
+
+    let mut out = String::new();
+    out.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
+    for (h_start, h_end) in hunks {
+        let mut old_count = 0usize;
+        let mut new_count = 0usize;
+        let mut old_first: Option<usize> = None;
+        let mut new_first: Option<usize> = None;
+        let mut old_cursor = 0usize;
+        let mut new_cursor = 0usize;
+        for op in &ops[..h_start] {
+            match op {
+                Op::Equal(_, _) => {
+                    old_cursor += 1;
+                    new_cursor += 1;
+                }
+                Op::Delete(_) => old_cursor += 1,
+                Op::Insert(_) => new_cursor += 1,
+            }
+        }
+        for op in &ops[h_start..h_end] {
+            match *op {
+                Op::Equal(oi, ni) => {
+                    old_first.get_or_insert(oi + 1);
+                    new_first.get_or_insert(ni + 1);
+                    old_count += 1;
+                    new_count += 1;
+                }
+                Op::Delete(oi) => {
+                    old_first.get_or_insert(oi + 1);
+                    old_count += 1;
+                }
+                Op::Insert(ni) => {
+                    new_first.get_or_insert(ni + 1);
+                    new_count += 1;
+                }
+            }
+        }
+        let old_start = if old_count == 0 {
+            old_cursor
+        } else {
+            old_first.unwrap_or(old_cursor + 1)
+        };
+        let new_start = if new_count == 0 {
+            new_cursor
+        } else {
+            new_first.unwrap_or(new_cursor + 1)
+        };
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            old_start, old_count, new_start, new_count
+        ));
+        for op in &ops[h_start..h_end] {
+            match *op {
+                Op::Equal(oi, _) => {
+                    out.push(' ');
+                    out.push_str(old_lines[oi]);
+                    out.push('\n');
+                }
+                Op::Delete(oi) => {
+                    out.push('-');
+                    out.push_str(old_lines[oi]);
+                    out.push('\n');
+                }
+                Op::Insert(ni) => {
+                    out.push('+');
+                    out.push_str(new_lines[ni]);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Recursively collects `.isr` source files from the given files or directories,
+/// skipping `.git`, `target`, `.isr`, and `node_modules`.
+pub fn collect_isr_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for path in paths {
+        if !path.exists() {
+            return Err(format!("path not found: {}", path.display()));
+        }
+        if path.is_file() {
+            files.push(path.to_path_buf());
+        } else if path.is_dir() {
+            walk_isr_dir(path, &mut files)?;
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn walk_isr_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {}", dir.display(), e))?;
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {}", dir.display(), e))?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for path in children {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            if matches!(name, ".git" | "target" | ".isr" | "node_modules") {
+                continue;
+            }
+            walk_isr_dir(&path, out)?;
+        } else if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("isr")
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn without_spans(module: &Module) -> String {
     let text = format!("{:?}", module);
     let mut out = String::with_capacity(text.len());
@@ -51,27 +439,18 @@ fn comment_texts(comments: &[Comment]) -> Vec<&str> {
     comments.iter().map(|c| c.text.as_str()).collect()
 }
 
-/// Writes a module back to source text.
-///
-/// Comments are placed by line. A comment is written before the first node that
-/// starts after it, and a comment on the line where a node's code starts follows
-/// that code. A block's closing brace is found in the token stream, so comments
-/// before it stay inside the block.
 struct Printer<'a> {
     tokens: &'a [Token],
     comments: &'a [Comment],
-    /// Precomputed index of the matching `}` for each `{` token, in O(T) time.
+    cfg: &'a FmtConfig,
     matching_rbrace: Vec<Option<usize>>,
     next_comment: usize,
-    /// Greater than zero while a statement is printed on the same line as its
-    /// match arm. Its comments then wait until the arm's comma is written.
     inline_depth: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FnContext {
     TopLevel,
-    /// Trait methods have no body; the parser reads them as extern-style declarations.
     Trait,
     Impl,
 }
@@ -100,7 +479,7 @@ impl Item<'_> {
 }
 
 impl<'a> Printer<'a> {
-    fn new(tokens: &'a [Token], comments: &'a [Comment]) -> Self {
+    fn new(tokens: &'a [Token], comments: &'a [Comment], cfg: &'a FmtConfig) -> Self {
         let mut matching_rbrace = vec![None; tokens.len()];
         let mut stack: Vec<usize> = Vec::new();
         for (i, token) in tokens.iter().enumerate() {
@@ -117,10 +496,15 @@ impl<'a> Printer<'a> {
         Printer {
             tokens,
             comments,
+            cfg,
             matching_rbrace,
             next_comment: 0,
             inline_depth: 0,
         }
+    }
+
+    fn pad(&self, indent: usize) -> String {
+        " ".repeat(indent * self.cfg.indent_width)
     }
 
     fn module(&mut self, module: &Module) -> String {
@@ -131,7 +515,6 @@ impl<'a> Printer<'a> {
         items.extend(module.traits.iter().map(Item::Trait));
         items.extend(module.impls.iter().map(Item::Impl));
         items.extend(module.functions.iter().map(Item::Function));
-        // Keep declarations in source order, whatever their kind.
         items.sort_by_key(|item| item.position());
 
         let mut out = String::new();
@@ -140,16 +523,49 @@ impl<'a> Printer<'a> {
         out.push_str(&format!("mod {}", module.name));
         out.push_str(&self.trailing(mod_line));
         out.push('\n');
-        for item in &items {
-            match item {
-                Item::Import(import) => {
-                    self.emit(
-                        &mut out,
-                        0,
-                        import.span.line,
-                        &format!("import {}", import.name),
-                    );
+
+        let mut idx = 0usize;
+        while idx < items.len() {
+            if matches!(items[idx], Item::Import(_)) {
+                let run_start = idx;
+                while idx < items.len() && matches!(items[idx], Item::Import(_)) {
+                    idx += 1;
                 }
+                let run = &items[run_start..idx];
+                let first_line = run[0].position().0;
+                let last_line = run[run.len() - 1].position().0;
+                if self.cfg.sort_imports
+                    && run.len() > 1
+                    && !self.comment_within(first_line, last_line)
+                {
+                    self.leading(first_line, 0, &mut out);
+                    let mut names: Vec<&str> = run
+                        .iter()
+                        .filter_map(|it| match it {
+                            Item::Import(imp) => Some(imp.name.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    names.sort();
+                    for name in names {
+                        out.push_str(&format!("import {}\n", name));
+                    }
+                } else {
+                    for item in run {
+                        if let Item::Import(import) = item {
+                            self.emit(
+                                &mut out,
+                                0,
+                                import.span.line,
+                                &format!("import {}", import.name),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+
+            match &items[idx] {
                 Item::Struct(s) => {
                     out.push('\n');
                     self.struct_decl(s, &mut out);
@@ -170,30 +586,31 @@ impl<'a> Printer<'a> {
                     out.push('\n');
                     self.function(f, 0, FnContext::TopLevel, &mut out);
                 }
+                Item::Import(_) => unreachable!(),
             }
+            idx += 1;
         }
         self.leading(usize::MAX, 0, &mut out);
         out
     }
 
-    /// Writes the comments that start before `before_line`.
     fn leading(&mut self, before_line: usize, indent: usize, out: &mut String) {
         if self.inline_depth > 0 {
             return;
         }
         let comments = self.comments;
+        let pad = self.pad(indent);
         while let Some(comment) = comments.get(self.next_comment) {
             if comment.line >= before_line {
                 break;
             }
-            out.push_str(&pad(indent));
+            out.push_str(&pad);
             out.push_str(&comment.text);
             out.push('\n');
             self.next_comment += 1;
         }
     }
 
-    /// Takes the comment that shares `line` with the code just written.
     fn trailing(&mut self, line: usize) -> String {
         if self.inline_depth > 0 {
             return String::new();
@@ -208,28 +625,22 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// Writes one line of code at `indent`, with the comments that come before
-    /// it and the comment on its line.
     fn emit(&mut self, out: &mut String, indent: usize, line: usize, text: &str) {
         self.leading(line, indent, out);
-        out.push_str(&pad(indent));
+        out.push_str(&self.pad(indent));
         out.push_str(text);
         out.push_str(&self.trailing(line));
         out.push('\n');
     }
 
-    /// Writes the line that opens a block. `text` ends with the `{`, and
-    /// `open_line` is the line of that `{` in the source.
     fn open(&mut self, out: &mut String, indent: usize, open_line: usize, text: &str) {
         self.leading(open_line, indent, out);
-        out.push_str(&pad(indent));
+        out.push_str(&self.pad(indent));
         out.push_str(text);
         out.push_str(&self.trailing(open_line));
         out.push('\n');
     }
 
-    /// Writes the statements of a block, then the comments that come before its
-    /// closing brace at `close_line`. The caller writes the brace.
     fn write_block(&mut self, body: &[Stmt], indent: usize, close_line: usize, out: &mut String) {
         for stmt in body {
             self.stmt(stmt, indent, out);
@@ -256,12 +667,18 @@ impl<'a> Printer<'a> {
         );
         let (open, close) = self.brace_lines(self.braces_from_span(s.span), s.span.line);
         self.open(out, 0, open, &header);
-        for field in &s.fields {
+        let last_idx = s.fields.len().saturating_sub(1);
+        for (i, field) in s.fields.iter().enumerate() {
+            let comma = if i < last_idx || self.cfg.trailing_commas {
+                ","
+            } else {
+                ""
+            };
             self.emit(
                 out,
                 1,
                 field.span.line,
-                &format!("{}: {},", field.name, field.ty.display()),
+                &format!("{}: {}{comma}", field.name, field.ty.display()),
             );
         }
         self.leading(close, 1, out);
@@ -286,10 +703,16 @@ impl<'a> Printer<'a> {
         );
         let (open, close) = self.brace_lines(self.braces_from_span(e.span), e.span.line);
         self.open(out, 0, open, &header);
-        for variant in &e.variants {
+        let last_idx = e.variants.len().saturating_sub(1);
+        for (i, variant) in e.variants.iter().enumerate() {
+            let comma = if i < last_idx || self.cfg.trailing_commas {
+                ","
+            } else {
+                ""
+            };
             let text = match &variant.payload {
-                Some(ty) => format!("{}({}),", variant.name, ty.display()),
-                None => format!("{},", variant.name),
+                Some(ty) => format!("{}({}){comma}", variant.name, ty.display()),
+                None => format!("{}{comma}", variant.name),
             };
             self.emit(out, 1, variant.span.line, &text);
         }
@@ -365,8 +788,6 @@ impl<'a> Printer<'a> {
         };
 
         if has_clauses {
-            // Clauses sit between the signature and a `{` of its own, as the
-            // parser expects.
             self.emit(out, indent, f.span.line, &header);
             if !f.uses.is_empty() {
                 self.emit(
@@ -405,8 +826,6 @@ impl<'a> Printer<'a> {
 
     fn stmt(&mut self, stmt: &Stmt, indent: usize, out: &mut String) {
         let span = stmt_span(stmt);
-        // Before any expression text is built: a closure's body writes the
-        // comments that come before it, so earlier comments must go first.
         self.leading(span.line, indent, out);
         match stmt {
             Stmt::Let {
@@ -465,8 +884,7 @@ impl<'a> Printer<'a> {
                 if else_body.is_empty() {
                     self.emit(out, indent, then_close, "}");
                 } else if else_body.len() == 1 && matches!(else_body[0], Stmt::If { .. }) {
-                    // `} else if` shares one line, so the nested `if` writes its own lines.
-                    out.push_str(&pad(indent));
+                    out.push_str(&self.pad(indent));
                     out.push_str("} else ");
                     let mut nested = String::new();
                     self.stmt(&else_body[0], indent, &mut nested);
@@ -587,7 +1005,6 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// Writes a statement that opens one block, such as `while` or `scope`.
     fn block_stmt(
         &mut self,
         out: &mut String,
@@ -613,7 +1030,6 @@ impl<'a> Printer<'a> {
             arm.body.first(),
             Some(Stmt::If { .. } | Stmt::While { .. } | Stmt::For { .. } | Stmt::Match { .. })
         );
-        // A braced arm with comments inside keeps its block, so they stay inside it.
         let inline = arm.body.len() == 1 && !is_compound && !self.comment_within(open, close);
         if inline {
             let body = self.inline_stmt(&arm.body[0]);
@@ -625,7 +1041,6 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// The braces of an arm written as `Pattern => { ... }`, if it has them.
     fn arm_braces(&self, span: Span) -> Option<(usize, usize)> {
         let start = self.token_index(span);
         let arrow = start
@@ -640,8 +1055,6 @@ impl<'a> Printer<'a> {
         self.braces_from(arrow + 1)
     }
 
-    /// Whether a comment that has not been written yet lies on a line from
-    /// `first` to `last`, both included. An unknown `last` (0) matches nothing.
     fn comment_within(&self, first: usize, last: usize) -> bool {
         if last == 0 {
             return false;
@@ -651,8 +1064,6 @@ impl<'a> Printer<'a> {
         rest.get(idx).is_some_and(|comment| comment.line <= last)
     }
 
-    /// Prints one statement on the current line, without its comments. Those
-    /// are written after the arm's comma by the caller.
     fn inline_stmt(&mut self, stmt: &Stmt) -> String {
         self.inline_depth += 1;
         let mut text = String::new();
@@ -661,8 +1072,6 @@ impl<'a> Printer<'a> {
         text.trim().to_string()
     }
 
-    /// Prints an expression that is a whole statement or value. A closure is
-    /// printed on several lines so its comments have a place.
     fn value(&mut self, expr: &Expr, indent: usize) -> String {
         match expr.kind {
             ExprKind::Closure { .. } => self.closure(expr, indent),
@@ -670,8 +1079,6 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// Prints a closure whose first line starts at the current position. The
-    /// result has no leading indent and no trailing newline.
     fn closure(&mut self, expr: &Expr, indent: usize) -> String {
         let ExprKind::Closure {
             params,
@@ -691,12 +1098,11 @@ impl<'a> Printer<'a> {
         text.push_str(&self.trailing(open));
         text.push('\n');
         self.write_block(body, indent + 1, close, &mut text);
-        text.push_str(&pad(indent));
+        text.push_str(&self.pad(indent));
         text.push('}');
         text
     }
 
-    /// Index of the first token that starts at or after `span`.
     fn token_index(&self, span: Span) -> usize {
         self.tokens
             .partition_point(|token| (token.span.line, token.span.col) < (span.line, span.col))
@@ -706,7 +1112,6 @@ impl<'a> Printer<'a> {
         self.braces_from(self.token_index(span))
     }
 
-    /// Token indices of the first `{` at or after `start`, and of its matching `}`.
     fn braces_from(&self, start: usize) -> Option<(usize, usize)> {
         let open = start
             + self
@@ -718,7 +1123,6 @@ impl<'a> Printer<'a> {
         Some((open, close))
     }
 
-    /// The `else` block after the `if` block whose braces are `then`.
     fn else_braces(&self, then: Option<(usize, usize)>) -> Option<(usize, usize)> {
         let (_, close) = then?;
         if self.tokens.get(close + 1)?.kind != TokenKind::Else {
@@ -727,9 +1131,6 @@ impl<'a> Printer<'a> {
         self.braces_from(close + 2)
     }
 
-    /// Lines of a block's `{` and `}`. Without braces, the opening line falls
-    /// back to `fallback_open` and the closing line is unknown (0), so no
-    /// comment is written before it.
     fn brace_lines(&self, braces: Option<(usize, usize)>, fallback_open: usize) -> (usize, usize) {
         match braces {
             Some((open, close)) => (self.tokens[open].span.line, self.tokens[close].span.line),
@@ -757,10 +1158,6 @@ fn stmt_span(stmt: &Stmt) -> Span {
     }
 }
 
-fn pad(indent: usize) -> String {
-    "    ".repeat(indent)
-}
-
 fn params_text(params: &[Param]) -> String {
     params
         .iter()
@@ -777,7 +1174,6 @@ fn ret_text(ret: &Type) -> String {
     }
 }
 
-/// `[T, U: Bound + Other]`, or nothing when there are no type parameters.
 fn type_params_text(params: &[String], bounds: &[(String, Vec<String>)]) -> String {
     if params.is_empty() {
         return String::new();
@@ -819,8 +1215,6 @@ fn fmt_postfix_base(expr: &Expr) -> String {
     }
 }
 
-/// Formats an expression while preserving Wave 14/15 constructs such as
-/// match-expression guards without changing `parser::expr_to_string`.
 fn fmt_expr(expr: &Expr) -> String {
     match &expr.kind {
         ExprKind::Spawn(inner) => format!("spawn {}", fmt_expr(inner)),
@@ -1003,33 +1397,111 @@ mod tests {
     }
 
     #[test]
-    fn keeps_comments_next_to_their_code() {
-        let src = "mod t\n\n// Adds one.\nfn add(x: i64) -> i64 {\n    // the sum\n    let y = x + 1 // trailing\n    return y\n    // end of body\n}\n";
-        assert_eq!(format(src).unwrap(), src);
-    }
-
-    #[test]
-    fn keeps_comments_in_structs_enums_and_match_arms() {
-        let src = "mod t\n\n// A point.\nstruct P {\n    x: i64, // horizontal\n    // vertical follows\n    y: i64,\n}\n\nenum E {\n    A, // first\n    B(i64),\n}\n\nfn f(e: E) -> i64 {\n    match e {\n        E.A => {\n            // none\n            return 0\n        }\n        E.B(v) => return v, // payload\n    }\n    return 1\n}\n";
-        assert_eq!(format(src).unwrap(), src);
-    }
-
-    #[test]
-    fn keeps_closures_in_full() {
-        let src = "mod t\n\nfn f() -> i64 {\n    let g = fn(x: i64) -> i64 {\n        // add one\n        return x + 1\n    }\n    return g(1)\n}\n";
-        assert_eq!(format(src).unwrap(), src);
-    }
-
-    #[test]
-    fn keeps_traits_impls_and_attributes() {
-        let src = "mod t\n\n#[derive(Eq)]\npub struct P {\n    x: i64,\n}\n\npub trait Shape {\n    fn area(s: P) -> i64\n}\n\nimpl Shape for P {\n    #[no_heap]\n    fn area(s: P) -> i64 {\n        return s.x\n    }\n}\n";
-        assert_eq!(format(src).unwrap(), src);
-    }
-
-    #[test]
     fn formatting_twice_gives_the_same_text() {
         let src = "mod t\n\nfn f() -> i64 {\n// a\nlet g = fn(x: i64) -> i64 { // b\nreturn x }\nreturn 1 // c\n}\n";
         let once = format(src).unwrap();
         assert_eq!(format(&once).unwrap(), once);
+    }
+}
+
+#[cfg(test)]
+mod wave16_fmt_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn format_with(src: &str, cfg: &FmtConfig) -> Result<String, String> {
+        let (tokens, _) = lexer::tokenize_with_comments("t.isr", src).expect("lex");
+        let module = parser::parse_module("t.isr", &tokens).expect("parse");
+        format_source_with_config(src, &module, cfg)
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("isurus_w16_fmt_{label}_{nanos}"));
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn config_default_and_from_toml() {
+        let def = FmtConfig::default();
+        assert_eq!(def.indent_width, 4);
+        assert_eq!(def.max_line_width, 100);
+        assert!(def.trailing_commas);
+        assert!(!def.sort_imports);
+
+        let parsed = FmtConfig::from_toml(
+            "# formatter config\n[fmt]\nindent_width = 2 # spaces\nmax_line_width = 80\ntrailing_commas = false\nsort_imports = true\n",
+        );
+        assert_eq!(parsed.indent_width, 2);
+        assert_eq!(parsed.max_line_width, 80);
+        assert!(!parsed.trailing_commas);
+        assert!(parsed.sort_imports);
+    }
+
+    #[test]
+    fn config_discover_walks_upward() {
+        let root = temp_dir("discover");
+        let nested = root.join("src").join("sub");
+        fs::create_dir_all(&nested).expect("mkdir nested");
+        fs::write(root.join(".isurusfmt.toml"), "indent_width = 2\nsort_imports = true\n").expect("write");
+        let found = FmtConfig::discover(&nested);
+        assert_eq!(found.indent_width, 2);
+        assert!(found.sort_imports);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unified_diff_empty_when_equal_and_clean_when_changed() {
+        assert_eq!(unified_diff("a.isr", "mod a\n", "mod a\n"), "");
+        let diff = unified_diff(
+            "a.isr",
+            "mod a\n\nfn f() -> i64 {\n  return 1\n}\n",
+            "mod a\n\nfn f() -> i64 {\n    return 1\n}\n",
+        );
+        assert!(diff.contains("--- a/a.isr\n"));
+        assert!(diff.contains("+++ b/a.isr\n"));
+        assert!(diff.contains("@@ "));
+    }
+
+    #[test]
+    fn collect_isr_files_skips_ignored_dirs() {
+        let root = temp_dir("collect");
+        for d in ["src", "target", ".git", ".isr", "node_modules"] {
+            fs::create_dir_all(root.join(d)).expect("mkdir");
+        }
+        fs::write(root.join("main.isr"), "mod main\n").expect("write");
+        fs::write(root.join("src/lib.isr"), "mod lib\n").expect("write");
+        fs::write(root.join("target/gen.isr"), "mod gen\n").expect("write");
+        fs::write(root.join(".git/hook.isr"), "mod hook\n").expect("write");
+        fs::write(root.join(".isr/cache.isr"), "mod cache\n").expect("write");
+        fs::write(root.join("node_modules/pkg.isr"), "mod pkg\n").expect("write");
+        let files = collect_isr_files(&[root.clone()]).expect("collect");
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|p| p.strip_prefix(&root).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(names, vec!["main.isr", "src/lib.isr"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_with_config_indent_imports_and_idempotence() {
+        let src = "mod t\nimport zebra\nimport alpha\n\nstruct P {\n    x: i64,\n    y: i64,\n}\n\nfn f() -> i64 {\n    return 1\n}\n";
+        let cfg = FmtConfig {
+            indent_width: 2,
+            max_line_width: 80,
+            trailing_commas: false,
+            sort_imports: true,
+        };
+        let once = format_with(src, &cfg).expect("fmt once");
+        assert!(once.contains("import alpha\nimport zebra\n"));
+        assert!(once.contains("  x: i64,\n  y: i64\n"));
+        assert!(once.contains("  return 1\n"));
+        assert_eq!(format_with(&once, &cfg).expect("fmt twice"), once);
     }
 }

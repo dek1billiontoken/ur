@@ -1,0 +1,6 @@
+name = "isurus-wasm-edge"
+main = "worker.mjs"
+compatibility_date = "2026-01-01"
+
+[build]
+command = "isurus build edge_handler.isr --target wasm32-wasi -o edge_handler.wasm"

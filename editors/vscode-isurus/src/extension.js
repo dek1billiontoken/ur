@@ -598,6 +598,7 @@ function activate(context) {
     })
   );
 
+  require('./dap').registerDapAndDx(context);
   restartClient();
 }
 

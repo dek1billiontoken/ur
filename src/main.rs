@@ -1,6 +1,7 @@
 mod ast;
 mod attest;
 mod audit;
+mod bench;
 mod bindgen;
 mod cache;
 mod cap_diff;
@@ -9,8 +10,10 @@ mod cross;
 mod pqc;
 mod checker;
 mod codegen_c;
+mod codegen_wasm;
 mod codegen_wgsl;
 mod codegen_ydir;
+mod dap;
 mod diag;
 mod doc;
 mod fmt;
@@ -53,6 +56,11 @@ fn print_usage() {
     eprintln!("Isurus v{} — AI-native (90/10) systems language", env!("CARGO_PKG_VERSION"));
     eprintln!("Usage:");
     eprintln!("  isurus init [dir]");
+    eprintln!("  isurus fmt [--check] [--diff] [--stdout] [--stdin] [--config <file>] <file.isr|dir>...");
+    eprintln!("  isurus doc <file.isr|dir> [--format html|md|json] [--out <path>|--out-dir <dir>] [--title <name>] [--include-private]");
+    eprintln!("  isurus bench [--filter <pat>] [--warmup <N>] [--samples <N>] [--json] [--save-baseline <f>] [--compare <f>] <file.isr|dir>...");
+    eprintln!("  isurus dap                              Start Debug Adapter Protocol (DAP 1.65) server over stdio");
+    eprintln!("  isurus build <file.isr> --target wasm32-wasi|wasm32-browser [-o out.wasm] [--emit wat]");
     eprintln!("  isurus keygen [--out <file>] [--force]");
     eprintln!("  isurus publish [--manifest <isurus.toml>] [--registry <url-or-dir>] [--key <file>] [--dry-run] [--allow-dirty]");
     eprintln!("  isurus yank <name> <version> [--registry <url-or-dir>] [--key <file>] [--reason <text>] [--dry-run]");
@@ -3073,6 +3081,33 @@ fn cmd_sbom(args: &[String]) -> i32 {
     0
 }
 
+fn collect_isr_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory {}: {}", dir.display(), e))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read directory entry: {}", e))?;
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with('.') {
+                continue;
+            }
+        }
+        paths.push(path);
+    }
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_isr_files_recursive(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("isr") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+// Inside `match cmd.as_str()`:
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -3374,55 +3409,201 @@ fn main() {
             exit(cmd_registry(&args[2..]));
         }
         "fmt" => {
+            use std::io::Read as _;
+
             let mut check_only = false;
+            let mut show_diff = false;
             let mut to_stdout = false;
-            let mut file = None;
-            for arg in &args[2..] {
-                match arg.as_str() {
-                    "--check" => check_only = true,
-                    "--stdout" => to_stdout = true,
-                    other => file = Some(other),
+            let mut from_stdin = false;
+            let mut config_path: Option<PathBuf> = None;
+            let mut inputs: Vec<PathBuf> = Vec::new();
+
+            let mut i = 2;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                match arg {
+                    "--check" => {
+                        check_only = true;
+                        i += 1;
+                    }
+                    "--diff" => {
+                        show_diff = true;
+                        i += 1;
+                    }
+                    "--stdout" => {
+                        to_stdout = true;
+                        i += 1;
+                    }
+                    "--stdin" => {
+                        from_stdin = true;
+                        i += 1;
+                    }
+                    "--config" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("missing path after --config");
+                            exit(1);
+                        }
+                        config_path = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    _ if arg.starts_with("--config=") => {
+                        config_path = Some(PathBuf::from(&arg["--config=".len()..]));
+                        i += 1;
+                    }
+                    _ if arg.starts_with('-') => {
+                        eprintln!("unknown flag for isurus fmt: {}", arg);
+                        exit(1);
+                    }
+                    other => {
+                        inputs.push(PathBuf::from(other));
+                        i += 1;
+                    }
                 }
             }
-            let Some(path) = file else {
-                print_usage();
-                exit(1);
-            };
-            match load_and_parse(path) {
-                Ok((src, module)) => {
-                    let formatted = match fmt::format_source(&src, &module) {
-                        Ok(text) => text,
-                        Err(reason) => {
-                            eprintln!("not formatted: {}: {}", path, reason);
-                            exit(1);
-                        }
-                    };
-                    if check_only {
-                        if src.replace("\r\n", "\n") != formatted {
-                            eprintln!("unformatted: {}", path);
-                            exit(1);
-                        }
-                        println!("formatted: {}", path);
-                    } else if to_stdout {
-                        print!("{}", formatted);
-                    } else if let Err(e) = fs::write(path, &formatted) {
-                        eprintln!("failed to write {}: {}", path, e);
+
+            let explicit_cfg: Option<fmt::FmtConfig> = if let Some(ref cfg_file) = config_path {
+                match fs::read_to_string(cfg_file) {
+                    Ok(text) => Some(fmt::FmtConfig::from_toml(&text)),
+                    Err(e) => {
+                        eprintln!("failed to read config {}: {}", cfg_file.display(), e);
                         exit(1);
-                    } else {
-                        println!("formatted: {}", path);
                     }
                 }
-                Err(diags) => {
-                    for d in &diags {
-                        eprintln!("{}", d.format_human());
-                    }
+            } else {
+                None
+            };
+
+            if from_stdin {
+                let mut src = String::new();
+                if let Err(e) = std::io::stdin().read_to_string(&mut src) {
+                    eprintln!("failed to read stdin: {}", e);
                     exit(1);
                 }
+                let cfg = match &explicit_cfg {
+                    Some(c) => c.clone(),
+                    None => {
+                        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                        fmt::FmtConfig::discover(&cwd)
+                    }
+                };
+                let (tokens, _) = match lexer::tokenize_with_comments("<stdin>", &src) {
+                    Ok(toks) => toks,
+                    Err(e) => {
+                        eprintln!("not formatted: <stdin>: {:?}", e);
+                        exit(1);
+                    }
+                };
+                let module = match parser::parse_module("<stdin>", &tokens) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("not formatted: <stdin>: {:?}", e);
+                        exit(1);
+                    }
+                };
+                let formatted = match fmt::format_source_with_config(&src, &module, &cfg) {
+                    Ok(text) => text,
+                    Err(reason) => {
+                        eprintln!("not formatted: <stdin>: {}", reason);
+                        exit(1);
+                    }
+                };
+                let changed = src.replace("\r\n", "\n") != formatted;
+                if show_diff && changed {
+                    print!("{}", fmt::unified_diff("<stdin>", &src, &formatted));
+                }
+                if check_only {
+                    if changed {
+                        eprintln!("unformatted: <stdin>");
+                        exit(1);
+                    }
+                } else if !show_diff || to_stdout {
+                    print!("{}", formatted);
+                }
+                exit(0);
+            }
+
+            if inputs.is_empty() {
+                print_usage();
+                exit(1);
+            }
+
+            let files = match fmt::collect_isr_files(&inputs) {
+                Ok(list) => list,
+                Err(reason) => {
+                    eprintln!("fmt error: {}", reason);
+                    exit(1);
+                }
+            };
+
+            let mut had_error = false;
+            let mut had_unformatted = false;
+
+            for file_path in &files {
+                let path_str = file_path.to_string_lossy();
+                let cfg = match &explicit_cfg {
+                    Some(c) => c.clone(),
+                    None => fmt::FmtConfig::discover(file_path),
+                };
+                match load_and_parse(&path_str) {
+                    Ok((src, module)) => {
+                        let formatted =
+                            match fmt::format_source_with_config(&src, &module, &cfg) {
+                                Ok(text) => text,
+                                Err(reason) => {
+                                    eprintln!("not formatted: {}: {}", path_str, reason);
+                                    had_error = true;
+                                    continue;
+                                }
+                            };
+                        let changed = src.replace("\r\n", "\n") != formatted;
+                        if show_diff && changed {
+                            print!("{}", fmt::unified_diff(&path_str, &src, &formatted));
+                        }
+                        if check_only {
+                            if changed {
+                                eprintln!("unformatted: {}", path_str);
+                                had_unformatted = true;
+                            } else if !show_diff {
+                                println!("formatted: {}", path_str);
+                            }
+                        } else if to_stdout {
+                            print!("{}", formatted);
+                        } else if show_diff {
+                            if changed {
+                                had_unformatted = true;
+                            }
+                        } else if changed {
+                            if let Err(e) = fs::write(file_path, &formatted) {
+                                eprintln!("failed to write {}: {}", path_str, e);
+                                had_error = true;
+                            } else {
+                                println!("formatted: {}", path_str);
+                            }
+                        } else {
+                            println!("formatted: {}", path_str);
+                        }
+                    }
+                    Err(diags) => {
+                        for d in &diags {
+                            eprintln!("{}", d.format_human());
+                        }
+                        had_error = true;
+                    }
+                }
+            }
+
+            if had_error || (check_only && had_unformatted) {
+                exit(1);
             }
         }
         "doc" => {
-            let mut file: Option<&str> = None;
+            let mut target: Option<String> = None;
             let mut out_path: Option<String> = None;
+            let mut out_dir: Option<String> = None;
+            let mut format_opt: Option<doc::DocFormat> = None;
+            let mut title_opt: Option<String> = None;
+            let mut include_private = false;
+
             let mut i = 2;
             while i < args.len() {
                 let arg = args[i].as_str();
@@ -3436,38 +3617,542 @@ fn main() {
                 } else if let Some(val) = arg.strip_prefix("--out=") {
                     out_path = Some(val.to_string());
                     i += 1;
+                } else if arg == "--out-dir" {
+                    if i + 1 >= args.len() {
+                        eprintln!("missing directory after --out-dir");
+                        exit(1);
+                    }
+                    out_dir = Some(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--out-dir=") {
+                    out_dir = Some(val.to_string());
+                    i += 1;
+                } else if arg == "--format" || arg == "-f" {
+                    if i + 1 >= args.len() {
+                        eprintln!("missing format after {}", arg);
+                        exit(1);
+                    }
+                    match doc::DocFormat::parse_str(&args[i + 1]) {
+                        Some(fmt) => format_opt = Some(fmt),
+                        None => {
+                            eprintln!(
+                                "invalid doc format '{}' (expected html, md, or json)",
+                                args[i + 1]
+                            );
+                            exit(1);
+                        }
+                    }
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--format=") {
+                    match doc::DocFormat::parse_str(val) {
+                        Some(fmt) => format_opt = Some(fmt),
+                        None => {
+                            eprintln!(
+                                "invalid doc format '{}' (expected html, md, or json)",
+                                val
+                            );
+                            exit(1);
+                        }
+                    }
+                    i += 1;
+                } else if arg == "--title" {
+                    if i + 1 >= args.len() {
+                        eprintln!("missing title after --title");
+                        exit(1);
+                    }
+                    title_opt = Some(args[i + 1].clone());
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--title=") {
+                    title_opt = Some(val.to_string());
+                    i += 1;
+                } else if arg == "--include-private" {
+                    include_private = true;
+                    i += 1;
                 } else if arg.starts_with('-') {
                     eprintln!("unknown flag for isurus doc: {}", arg);
                     exit(1);
                 } else {
-                    file = Some(arg);
+                    target = Some(arg.to_string());
                     i += 1;
                 }
             }
-            let Some(path) = file else {
+
+            let Some(target_path_str) = target else {
                 print_usage();
                 exit(1);
             };
-            match load_and_parse(path) {
-                Ok((src, module)) => {
-                    let markdown = doc::generate_markdown(&module, &src);
-                    if let Some(out) = out_path {
-                        if let Err(e) = fs::write(&out, &markdown) {
-                            eprintln!("failed to write {}: {}", out, e);
-                            exit(1);
-                        }
-                        println!("wrote docs: {}", out);
-                    } else {
-                        print!("{}", markdown);
-                    }
+            let target_path = Path::new(&target_path_str);
+            let is_dir = target_path.is_dir();
+
+            let format = format_opt.unwrap_or_else(|| {
+                if out_dir.is_some() || is_dir {
+                    doc::DocFormat::Html
+                } else {
+                    doc::DocFormat::Markdown
                 }
-                Err(diags) => {
-                    for d in &diags {
-                        eprintln!("{}", d.format_human());
-                    }
+            });
+
+            if is_dir {
+                let mut isr_files = Vec::new();
+                if let Err(e) = collect_isr_files_recursive(target_path, &mut isr_files) {
+                    eprintln!("{}", e);
                     exit(1);
                 }
+                if isr_files.is_empty() {
+                    eprintln!("no .isr files found in {}", target_path.display());
+                    exit(1);
+                }
+
+                let mut loaded: Vec<(String, ast::Module)> = Vec::new();
+                for file_path in &isr_files {
+                    let p = file_path.to_string_lossy().to_string();
+                    match load_and_parse(&p) {
+                        Ok((src, module)) => loaded.push((src, module)),
+                        Err(diags) => {
+                            for d in &diags {
+                                eprintln!("{}", d.format_human());
+                            }
+                            exit(1);
+                        }
+                    }
+                }
+
+                let title = title_opt.unwrap_or_else(|| {
+                    target_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Isurus Docs")
+                        .to_string()
+                });
+
+                match format {
+                    doc::DocFormat::Html => {
+                        let dest = out_dir.unwrap_or_else(|| "docs".to_string());
+                        let refs: Vec<(&ast::Module, &str)> = loaded
+                            .iter()
+                            .map(|(src, m)| (m, src.as_str()))
+                            .collect();
+                        match doc::generate_html_site_with_options(
+                            &refs,
+                            Path::new(&dest),
+                            &title,
+                            include_private,
+                        ) {
+                            Ok(files) => {
+                                println!(
+                                    "wrote HTML doc site ({} files) to {}",
+                                    files.len(),
+                                    dest
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!("{}", e);
+                                exit(1);
+                            }
+                        }
+                    }
+                    doc::DocFormat::Json => {
+                        let mut parts = Vec::new();
+                        for (src, m) in &loaded {
+                            parts.push(doc::generate_json_with_options(m, src, include_private));
+                        }
+                        let combined = format!("[{}]", parts.join(","));
+                        if let Some(out) = out_path {
+                            if let Err(e) = fs::write(&out, &combined) {
+                                eprintln!("failed to write {}: {}", out, e);
+                                exit(1);
+                            }
+                            println!("wrote docs: {}", out);
+                        } else if let Some(dir) = out_dir {
+                            if let Err(e) = fs::create_dir_all(&dir) {
+                                eprintln!("failed to create {}: {}", dir, e);
+                                exit(1);
+                            }
+                            let dest = Path::new(&dir).join("docs.json");
+                            if let Err(e) = fs::write(&dest, &combined) {
+                                eprintln!("failed to write {}: {}", dest.display(), e);
+                                exit(1);
+                            }
+                            println!("wrote docs: {}", dest.display());
+                        } else {
+                            println!("{}", combined);
+                        }
+                    }
+                    doc::DocFormat::Markdown => {
+                        let mut combined = String::new();
+                        for (idx, (src, m)) in loaded.iter().enumerate() {
+                            if idx > 0 {
+                                combined.push_str("\n---\n\n");
+                            }
+                            combined.push_str(&doc::generate_markdown_with_options(
+                                m,
+                                src,
+                                include_private,
+                            ));
+                        }
+                        if let Some(out) = out_path {
+                            if let Err(e) = fs::write(&out, &combined) {
+                                eprintln!("failed to write {}: {}", out, e);
+                                exit(1);
+                            }
+                            println!("wrote docs: {}", out);
+                        } else if let Some(dir) = out_dir {
+                            if let Err(e) = fs::create_dir_all(&dir) {
+                                eprintln!("failed to create {}: {}", dir, e);
+                                exit(1);
+                            }
+                            let dest = Path::new(&dir).join("README.md");
+                            if let Err(e) = fs::write(&dest, &combined) {
+                                eprintln!("failed to write {}: {}", dest.display(), e);
+                                exit(1);
+                            }
+                            println!("wrote docs: {}", dest.display());
+                        } else {
+                            print!("{}", combined);
+                        }
+                    }
+                }
+            } else {
+                match load_and_parse(&target_path_str) {
+                    Ok((src, module)) => match format {
+                        doc::DocFormat::Markdown => {
+                            let markdown = doc::generate_markdown_with_options(
+                                &module,
+                                &src,
+                                include_private,
+                            );
+                            if let Some(out) = out_path {
+                                if let Err(e) = fs::write(&out, &markdown) {
+                                    eprintln!("failed to write {}: {}", out, e);
+                                    exit(1);
+                                }
+                                println!("wrote docs: {}", out);
+                            } else if let Some(dir) = out_dir {
+                                if let Err(e) = fs::create_dir_all(&dir) {
+                                    eprintln!("failed to create {}: {}", dir, e);
+                                    exit(1);
+                                }
+                                let dest = Path::new(&dir).join(format!("{}.md", module.name));
+                                if let Err(e) = fs::write(&dest, &markdown) {
+                                    eprintln!("failed to write {}: {}", dest.display(), e);
+                                    exit(1);
+                                }
+                                println!("wrote docs: {}", dest.display());
+                            } else {
+                                print!("{}", markdown);
+                            }
+                        }
+                        doc::DocFormat::Json => {
+                            let json =
+                                doc::generate_json_with_options(&module, &src, include_private);
+                            if let Some(out) = out_path {
+                                if let Err(e) = fs::write(&out, &json) {
+                                    eprintln!("failed to write {}: {}", out, e);
+                                    exit(1);
+                                }
+                                println!("wrote docs: {}", out);
+                            } else if let Some(dir) = out_dir {
+                                if let Err(e) = fs::create_dir_all(&dir) {
+                                    eprintln!("failed to create {}: {}", dir, e);
+                                    exit(1);
+                                }
+                                let dest = Path::new(&dir).join(format!("{}.json", module.name));
+                                if let Err(e) = fs::write(&dest, &json) {
+                                    eprintln!("failed to write {}: {}", dest.display(), e);
+                                    exit(1);
+                                }
+                                println!("wrote docs: {}", dest.display());
+                            } else {
+                                println!("{}", json);
+                            }
+                        }
+                        doc::DocFormat::Html => {
+                            if let Some(dir) = out_dir {
+                                let title = title_opt.unwrap_or_else(|| module.name.clone());
+                                match doc::generate_html_site_with_options(
+                                    &[(&module, src.as_str())],
+                                    Path::new(&dir),
+                                    &title,
+                                    include_private,
+                                ) {
+                                    Ok(files) => {
+                                        println!(
+                                            "wrote HTML doc site ({} files) to {}",
+                                            files.len(),
+                                            dir
+                                        );
+                                    }
+                                    Err(e) => {
+                                        eprintln!("{}", e);
+                                        exit(1);
+                                    }
+                                }
+                            } else {
+                                let html = doc::generate_html_single_with_options(
+                                    &module,
+                                    &src,
+                                    include_private,
+                                );
+                                if let Some(out) = out_path {
+                                    if let Err(e) = fs::write(&out, &html) {
+                                        eprintln!("failed to write {}: {}", out, e);
+                                        exit(1);
+                                    }
+                                    println!("wrote docs: {}", out);
+                                } else {
+                                    print!("{}", html);
+                                }
+                            }
+                        }
+                    },
+                    Err(diags) => {
+                        for d in &diags {
+                            eprintln!("{}", d.format_human());
+                        }
+                        exit(1);
+                    }
+                }
             }
+        }
+        "bench" => {
+            let mut cfg = bench::BenchConfig::default();
+            let mut inputs: Vec<PathBuf> = Vec::new();
+
+            let mut i = 2;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                match arg {
+                    "--json" => {
+                        cfg.json_output = true;
+                        i += 1;
+                    }
+                    "--filter" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("missing value after --filter");
+                            exit(1);
+                        }
+                        cfg.filter = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    _ if arg.starts_with("--filter=") => {
+                        cfg.filter = Some(arg["--filter=".len()..].to_string());
+                        i += 1;
+                    }
+                    "--warmup" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("missing value after --warmup");
+                            exit(1);
+                        }
+                        cfg.warmup_iters = args[i + 1].parse::<u64>().unwrap_or_else(|_| {
+                            eprintln!("invalid --warmup value: {}", args[i + 1]);
+                            exit(1);
+                        });
+                        i += 2;
+                    }
+                    _ if arg.starts_with("--warmup=") => {
+                        let v = &arg["--warmup=".len()..];
+                        cfg.warmup_iters = v.parse::<u64>().unwrap_or_else(|_| {
+                            eprintln!("invalid --warmup value: {}", v);
+                            exit(1);
+                        });
+                        i += 1;
+                    }
+                    "--samples" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("missing value after --samples");
+                            exit(1);
+                        }
+                        cfg.samples = args[i + 1].parse::<usize>().unwrap_or_else(|_| {
+                            eprintln!("invalid --samples value: {}", args[i + 1]);
+                            exit(1);
+                        });
+                        i += 2;
+                    }
+                    _ if arg.starts_with("--samples=") => {
+                        let v = &arg["--samples=".len()..];
+                        cfg.samples = v.parse::<usize>().unwrap_or_else(|_| {
+                            eprintln!("invalid --samples value: {}", v);
+                            exit(1);
+                        });
+                        i += 1;
+                    }
+                    "--min-time-ms" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("missing value after --min-time-ms");
+                            exit(1);
+                        }
+                        cfg.min_time_ms = args[i + 1].parse::<u64>().unwrap_or_else(|_| {
+                            eprintln!("invalid --min-time-ms value: {}", args[i + 1]);
+                            exit(1);
+                        });
+                        i += 2;
+                    }
+                    _ if arg.starts_with("--min-time-ms=") => {
+                        let v = &arg["--min-time-ms=".len()..];
+                        cfg.min_time_ms = v.parse::<u64>().unwrap_or_else(|_| {
+                            eprintln!("invalid --min-time-ms value: {}", v);
+                            exit(1);
+                        });
+                        i += 1;
+                    }
+                    "--save-baseline" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("missing path after --save-baseline");
+                            exit(1);
+                        }
+                        cfg.save_baseline = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    _ if arg.starts_with("--save-baseline=") => {
+                        cfg.save_baseline =
+                            Some(PathBuf::from(&arg["--save-baseline=".len()..]));
+                        i += 1;
+                    }
+                    "--compare" | "--compare-baseline" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("missing path after {}", arg);
+                            exit(1);
+                        }
+                        cfg.compare_baseline = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    _ if arg.starts_with("--compare=") => {
+                        cfg.compare_baseline = Some(PathBuf::from(&arg["--compare=".len()..]));
+                        i += 1;
+                    }
+                    _ if arg.starts_with("--compare-baseline=") => {
+                        cfg.compare_baseline =
+                            Some(PathBuf::from(&arg["--compare-baseline=".len()..]));
+                        i += 1;
+                    }
+                    "--fail-on-regression-pct" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("missing value after --fail-on-regression-pct");
+                            exit(1);
+                        }
+                        cfg.fail_on_regression_pct =
+                            Some(args[i + 1].parse::<f64>().unwrap_or_else(|_| {
+                                eprintln!(
+                                    "invalid --fail-on-regression-pct value: {}",
+                                    args[i + 1]
+                                );
+                                exit(1);
+                            }));
+                        i += 2;
+                    }
+                    _ if arg.starts_with("--fail-on-regression-pct=") => {
+                        let v = &arg["--fail-on-regression-pct=".len()..];
+                        cfg.fail_on_regression_pct = Some(v.parse::<f64>().unwrap_or_else(|_| {
+                            eprintln!("invalid --fail-on-regression-pct value: {}", v);
+                            exit(1);
+                        }));
+                        i += 1;
+                    }
+                    _ if arg.starts_with('-') => {
+                        eprintln!("unknown flag for isurus bench: {}", arg);
+                        exit(1);
+                    }
+                    other => {
+                        inputs.push(PathBuf::from(other));
+                        i += 1;
+                    }
+                }
+            }
+
+            if inputs.is_empty() {
+                inputs.push(PathBuf::from("."));
+            }
+
+            let files = match fmt::collect_isr_files(&inputs) {
+                Ok(list) => list,
+                Err(reason) => {
+                    eprintln!("bench error: {}", reason);
+                    exit(1);
+                }
+            };
+
+            let mut agg = bench::BaselineReport {
+                version: 1,
+                benchmarks: Vec::new(),
+            };
+            let mut had_error = false;
+
+            for file_path in &files {
+                let path_str = file_path.to_string_lossy().to_string();
+                match load_and_check_ctx(&path_str, None) {
+                    Ok((module, ti)) => {
+                        if bench::discover_benchmarks(&module).is_empty() {
+                            continue;
+                        }
+                        match bench::run_benchmarks(&module, &ti, &cfg) {
+                            Ok(report) => agg.benchmarks.extend(report.benchmarks),
+                            Err(err) => {
+                                eprintln!("bench failed for {}: {}", path_str, err);
+                                had_error = true;
+                            }
+                        }
+                    }
+                    Err(diags) => {
+                        for d in &diags {
+                            eprintln!("{}", d.format_human());
+                        }
+                        had_error = true;
+                    }
+                }
+            }
+
+            if cfg.json_output {
+                println!("{}", agg.to_json());
+            } else {
+                print!("{}", agg.format_table());
+            }
+
+            if let Some(ref save_path) = cfg.save_baseline {
+                if let Err(e) = fs::write(save_path, agg.to_json()) {
+                    eprintln!(
+                        "failed to save baseline {}: {}",
+                        save_path.display(),
+                        e
+                    );
+                    exit(1);
+                }
+                if !cfg.json_output {
+                    println!("saved baseline: {}", save_path.display());
+                }
+            }
+
+            let mut regressed = false;
+            if let Some(ref cmp_path) = cfg.compare_baseline {
+                match fs::read_to_string(cmp_path)
+                    .map_err(|e| format!("failed to read baseline {}: {}", cmp_path.display(), e))
+                    .and_then(|txt| bench::BaselineReport::from_json(&txt))
+                {
+                    Ok(baseline) => {
+                        let threshold = cfg.fail_on_regression_pct.unwrap_or(0.0);
+                        let deltas =
+                            bench::compare_with_baseline_threshold(&agg, &baseline, threshold);
+                        if !cfg.json_output {
+                            print!("\n{}", bench::format_deltas(&deltas));
+                        }
+                        if cfg.fail_on_regression_pct.is_some()
+                            && deltas.iter().any(|d| d.regressed)
+                        {
+                            regressed = true;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("{}", err);
+                        exit(1);
+                    }
+                }
+            }
+
+            if had_error || regressed {
+                exit(1);
+            }
+        }
+        "dap" => {
+            exit(dap::run_dap_stdio());
         }
         "check" => {
             let parsed = parse_common_args(&args[2..]);
@@ -4315,6 +5000,124 @@ fn main() {
             }
         }
         "build" => {
+            let mut wasm_target_opt: Option<codegen_wasm::WasmTarget> = None;
+            let mut wasm_emit_wat = false;
+            let mut wasm_out_opt: Option<PathBuf> = None;
+            let mut wasm_file_opt: Option<String> = None;
+            {
+                let mut wi = 2;
+                while wi < args.len() {
+                    let arg = args[wi].as_str();
+                    match arg {
+                        "--target" if wi + 1 < args.len() => {
+                            match args[wi + 1].as_str() {
+                                "wasm32-wasi" | "wasi" => {
+                                    wasm_target_opt = Some(codegen_wasm::WasmTarget::WasiPreview1);
+                                }
+                                "wasm32-browser" | "wasm32-unknown-unknown" => {
+                                    wasm_target_opt = Some(codegen_wasm::WasmTarget::Browser);
+                                }
+                                _ => {}
+                            }
+                            wi += 2;
+                        }
+                        _ if arg.starts_with("--target=") => {
+                            match &arg["--target=".len()..] {
+                                "wasm32-wasi" | "wasi" => {
+                                    wasm_target_opt = Some(codegen_wasm::WasmTarget::WasiPreview1);
+                                }
+                                "wasm32-browser" | "wasm32-unknown-unknown" => {
+                                    wasm_target_opt = Some(codegen_wasm::WasmTarget::Browser);
+                                }
+                                _ => {}
+                            }
+                            wi += 1;
+                        }
+                        "--emit" if wi + 1 < args.len() => {
+                            if args[wi + 1].eq_ignore_ascii_case("wat") {
+                                wasm_emit_wat = true;
+                            }
+                            wi += 2;
+                        }
+                        "--emit=wat" => {
+                            wasm_emit_wat = true;
+                            wi += 1;
+                        }
+                        "-o" | "--out" if wi + 1 < args.len() => {
+                            wasm_out_opt = Some(PathBuf::from(&args[wi + 1]));
+                            wi += 2;
+                        }
+                        _ if arg.starts_with("--out=") => {
+                            wasm_out_opt = Some(PathBuf::from(&arg["--out=".len()..]));
+                            wi += 1;
+                        }
+                        _ if arg.starts_with('-') => {
+                            wi += 1;
+                        }
+                        other => {
+                            wasm_file_opt = Some(other.to_string());
+                            wi += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(wasm_target) = wasm_target_opt {
+                let Some(src_path) = wasm_file_opt else {
+                    eprintln!("missing input .isr file for --target wasm32-*");
+                    exit(1);
+                };
+                let (module, _ti) = match load_and_check_ctx(&src_path, None) {
+                    Ok(res) => res,
+                    Err(diags) => {
+                        for d in &diags {
+                            eprintln!("{}", d.format_human());
+                        }
+                        exit(1);
+                    }
+                };
+                let stem = Path::new(&src_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("module");
+                if wasm_emit_wat {
+                    let wat = match codegen_wasm::emit_wat(&module, wasm_target) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("wasm codegen error: {}", e);
+                            exit(1);
+                        }
+                    };
+                    if let Some(out_path) = wasm_out_opt {
+                        if let Err(e) = fs::write(&out_path, &wat) {
+                            eprintln!("failed to write {}: {}", out_path.display(), e);
+                            exit(1);
+                        }
+                        println!("wrote WAT: {}", out_path.display());
+                    } else {
+                        print!("{}", wat);
+                    }
+                } else {
+                    let bytes = match codegen_wasm::compile_to_wasm(&module, wasm_target) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!("wasm codegen error: {}", e);
+                            exit(1);
+                        }
+                    };
+                    let out_path = wasm_out_opt.unwrap_or_else(|| PathBuf::from(format!("{}.wasm", stem)));
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                    }
+                    if let Err(e) = fs::write(&out_path, &bytes) {
+                        eprintln!("failed to write {}: {}", out_path.display(), e);
+                        exit(1);
+                    }
+                    println!("built wasm: {} ({} bytes)", out_path.display(), bytes.len());
+                }
+                exit(0);
+            }
             let parsed = parse_common_args(&args[2..]);
             let (path, pol, manifest_opt) = match resolve_target_and_policy(&parsed) {
                 Ok(v) => v,
