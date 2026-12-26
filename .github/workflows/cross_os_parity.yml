@@ -105,6 +105,18 @@ jobs:
           "$WORK/probe"
           dwarfdump --debug-line "$WORK/probe.dSYM" | grep -q "isurus_dsym_probe.isr"
 
+      - name: Verify Wave 16/17 C99 portability, Crypto KATs, FFI, C10K & WASM on macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          ISURUS_BIN="$(pwd)/target/debug/isurus"
+          cc -std=c99 -O2 -Wall -Wextra -Werror -pthread -Iruntime tests/cross_c99_portability_test.c -o "$RUNNER_TEMP/cross_c99" && "$RUNNER_TEMP/cross_c99"
+          cc -std=c99 -O2 -Wall -Wextra -Werror -pthread -Iruntime tests/ffi_runtime_safety_test.c -o "$RUNNER_TEMP/ffi_safety" && "$RUNNER_TEMP/ffi_safety"
+          cc -std=c99 -O2 -Wall -Wextra -Werror -pthread -Iruntime tests/c10k_reactor_test.c -o "$RUNNER_TEMP/c10k_test" && "$RUNNER_TEMP/c10k_test"
+          cc -std=c99 -O2 -Wall -Wextra -Werror -pthread -Iruntime tests/test_crypto_audited.c runtime/vendor/monocypher.c -o "$RUNNER_TEMP/crypto_kat" && "$RUNNER_TEMP/crypto_kat"
+          "$ISURUS_BIN" targets --json > /dev/null
+          "$ISURUS_BIN" build examples/isurus_wasm_edge/edge_handler.isr --target wasm32-browser -o "$RUNNER_TEMP/edge_handler.wasm"
+
   windows-parity:
     name: Windows Parity (DB shims + Z3 + PDB line-map)
     runs-on: windows-latest
@@ -167,3 +179,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "probe.exe returned non-zero" }
           $raw = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($pdbFile))
           if (-not ($raw -match "isurus_pdb_probe\.isr")) { throw "Expected isurus_pdb_probe.isr in PDB" }
+      - name: Verify Wave 16/17 targets, WASM & C99 portability on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $isurusBin = Join-Path (Get-Location) "target\debug\isurus.exe"
+          & $isurusBin targets --json | Out-Null
+          & $isurusBin build examples/isurus_wasm_edge/edge_handler.isr --target wasm32-browser -o (Join-Path $env:RUNNER_TEMP "edge_handler.wasm")

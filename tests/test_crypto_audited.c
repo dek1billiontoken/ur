@@ -272,6 +272,13 @@ static void test_argon2_kdf(void) {
                                          salt, sizeof(salt),
                                          key, sizeof(key),
                                          ad, sizeof(ad), &params);
+    {
+        isurus_crypto_kdf_argon2_params defp = isurus_crypto_kdf_argon2_default_params();
+        check_cond("argon2_default_is_argon2id", defp.algorithm == ISURUS_ARGON2_ID);
+        check_cond("argon2_default_blocks_64mib", defp.nb_blocks == 65536U);
+        check_cond("argon2_default_passes_3", defp.nb_passes == 3U);
+        check_cond("argon2_default_lanes_1", defp.nb_lanes == 1U);
+    }
     check_cond("argon2i_rfc9106_rc", rc == ISURUS_CRYPTO_OK);
     check_hex("RFC9106_argon2i_vec", hash_i, sizeof(hash_i),
               "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8");

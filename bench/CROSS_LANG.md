@@ -1,56 +1,57 @@
-# Cross-Language Benchmark: Isurus 3.1.1 vs C99 vs Rust
+# Cross-Language Benchmark: Isurus 3.2.0 vs C99 vs Rust (O2)
 
-- **Date (UTC):** 2026-12-23T08:57:49Z
+- **Date (UTC):** 2026-12-26T13:44:24Z
 - **Host:** Linux-6.12.105+-x86_64-with-glibc2.36 | CPU: Intel(R) Xeon(R) Platinum 8481C (2 logical cores)
-- **Config:** 1 warmup + 5 timed runs per workload
-- **Isurus:** `isurus 3.1.1 (ee4b7fa 2026-12-23)` (`/tmp/v31_base/isurus/target/release/isurus`)
+- **Config:** opt=`O2`, 1 warmup + 5 timed runs per workload
+- **Isurus:** `isurus 3.2.0 (70a3173 2026-12-26)` (`/tmp/isurus_w17/target/release/isurus build --no-manifest --no-cache`)
 - **C99:** `cc (Debian 12.2.0-14+deb12u1) 12.2.0` (`cc -std=c99 -O2 -Wall -Wextra`)
-- **Rust:** `rustc 1.100.1 (20ddd0171 2026-11-25)` (`rustc -O`)
+- **Rust:** `rustc 1.100.1 (20ddd0171 2026-11-25)` (`rustc -C opt-level=2`)
 - **All Outputs Verified Identical:** PASS
 
 ## Runtime Comparison (Median Wall-Clock, ms)
 
-| Workload | Output | Match | Isurus 3.1.1 (ms) | C99 `-O2` (ms) | Rust `-O` (ms) | Isurus / C99 | Isurus / Rust |
+| Workload | Output | Match | Isurus 3.2.0 (ms) | C99 `-O2` (ms) | Rust `-O2` (ms) | Isurus / C99 | Isurus / Rust |
 | --- | --- | :---: | ---: | ---: | ---: | ---: | ---: |
-| `hello` | `hello battle bench` | PASS | 0.621 | 0.531 | 0.755 | 1.17x | 0.82x |
-| `collatz` | `22938602` | PASS | 52.235 | 43.226 | 32.466 | 1.21x | 1.61x |
-| `dot2d` | `8235424254` | PASS | 13.310 | 13.332 | 12.821 | 1.00x | 1.04x |
-| `str_concat` | `60000` | PASS | 0.843 | 1.764 | 0.795 | 0.48x | 1.06x |
-| `str_len` | `1536000000` | PASS | 4.794 | 11.728 | 0.888 | 0.41x | 5.40x |
+| `hello` | `hello battle bench` | PASS | 0.710 | 0.685 | 0.698 | 1.04x | 1.02x |
+| `collatz` | `22938602` | PASS | 38.120 | 37.542 | 30.383 | 1.02x | 1.25x |
+| `dot2d` | `8448044314` | PASS | 9.385 | 7.915 | 6.818 | 1.19x | 1.38x |
+| `str_concat` | `60000` | PASS | 0.665 | 0.663 | 0.702 | 1.00x | 0.95x |
+| `str_len` | `1536000000` | PASS | 1.243 | 10.245 | 1.804 | 0.12x | 0.69x |
 
-## Compile Time & Binary Size
+## Peak Memory (RSS), Compile Time & Binary Size
 
-| Workload | Isurus compile (ms) | C99 compile (ms) | Rust compile (ms) | Isurus size | C99 size | Rust size |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `hello` | 70.865 | 39.424 | 81.795 | 15.8 KiB | 15.6 KiB | 4387.1 KiB |
-| `collatz` | 88.083 | 47.666 | 93.319 | 16.1 KiB | 15.6 KiB | 4387.7 KiB |
-| `dot2d` | 86.945 | 46.225 | 93.466 | 16.1 KiB | 15.6 KiB | 4388.0 KiB |
-| `str_concat` | 141.027 | 51.131 | 109.765 | 16.7 KiB | 15.8 KiB | 4388.0 KiB |
-| `str_len` | 159.058 | 51.697 | 122.228 | 16.8 KiB | 15.9 KiB | 4388.7 KiB |
+| Workload | Isurus RSS | C99 RSS | Rust RSS | Isurus compile (ms) | C99 compile (ms) | Rust compile (ms) | Isurus size | C99 size | Rust size |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `hello` | 8576.0 KiB | 8576.0 KiB | 8576.0 KiB | 62.055 | 33.219 | 66.029 | 17.1 KiB | 15.6 KiB | 4387.1 KiB |
+| `collatz` | 8576.0 KiB | 8684.0 KiB | 8684.0 KiB | 99.631 | 39.787 | 72.364 | 17.5 KiB | 15.6 KiB | 4387.7 KiB |
+| `dot2d` | 8684.0 KiB | 8684.0 KiB | 8684.0 KiB | 99.241 | 41.665 | 69.570 | 17.5 KiB | 15.6 KiB | 4387.8 KiB |
+| `str_concat` | 8684.0 KiB | 8684.0 KiB | 8684.0 KiB | 109.336 | 39.431 | 78.177 | 21.6 KiB | 15.7 KiB | 4388.0 KiB |
+| `str_len` | 8684.0 KiB | 8684.0 KiB | 8684.0 KiB | 114.612 | 41.947 | 96.945 | 21.7 KiB | 15.8 KiB | 4389.4 KiB |
 
 ## Spread (Min / Median / Max / Stdev, ms)
 
 | Workload | Language | Min | Median | Mean | Max | Stdev |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `hello` | `isurus` | 0.569 | 0.621 | 0.624 | 0.674 | 0.045 |
-| `hello` | `c99` | 0.482 | 0.531 | 0.530 | 0.559 | 0.031 |
-| `hello` | `rust` | 0.694 | 0.755 | 0.749 | 0.816 | 0.050 |
-| `collatz` | `isurus` | 51.116 | 52.235 | 53.260 | 55.996 | 2.102 |
-| `collatz` | `c99` | 42.867 | 43.226 | 43.320 | 43.820 | 0.390 |
-| `collatz` | `rust` | 31.949 | 32.466 | 32.402 | 32.660 | 0.267 |
-| `dot2d` | `isurus` | 13.242 | 13.310 | 13.324 | 13.419 | 0.078 |
-| `dot2d` | `c99` | 13.139 | 13.332 | 13.326 | 13.559 | 0.181 |
-| `dot2d` | `rust` | 12.672 | 12.821 | 12.789 | 12.872 | 0.081 |
-| `str_concat` | `isurus` | 0.774 | 0.843 | 0.826 | 0.858 | 0.039 |
-| `str_concat` | `c99` | 0.933 | 1.764 | 1.630 | 2.404 | 0.642 |
-| `str_concat` | `rust` | 0.731 | 0.795 | 0.783 | 0.826 | 0.036 |
-| `str_len` | `isurus` | 4.737 | 4.794 | 4.851 | 5.167 | 0.179 |
-| `str_len` | `c99` | 11.615 | 11.728 | 11.752 | 11.910 | 0.119 |
-| `str_len` | `rust` | 0.885 | 0.888 | 0.920 | 0.970 | 0.045 |
+| `hello` | `isurus` | 0.670 | 0.710 | 0.713 | 0.774 | 0.039 |
+| `hello` | `c99` | 0.678 | 0.685 | 0.688 | 0.697 | 0.008 |
+| `hello` | `rust` | 0.686 | 0.698 | 0.827 | 1.254 | 0.243 |
+| `collatz` | `isurus` | 36.366 | 38.120 | 37.968 | 39.320 | 1.064 |
+| `collatz` | `c99` | 35.948 | 37.542 | 37.712 | 39.645 | 1.330 |
+| `collatz` | `rust` | 29.905 | 30.383 | 30.422 | 30.991 | 0.477 |
+| `dot2d` | `isurus` | 9.060 | 9.385 | 9.377 | 9.696 | 0.299 |
+| `dot2d` | `c99` | 7.382 | 7.915 | 7.720 | 7.953 | 0.287 |
+| `dot2d` | `rust` | 6.226 | 6.818 | 6.959 | 8.083 | 0.680 |
+| `str_concat` | `isurus` | 0.659 | 0.665 | 0.668 | 0.680 | 0.009 |
+| `str_concat` | `c99` | 0.650 | 0.663 | 0.665 | 0.681 | 0.011 |
+| `str_concat` | `rust` | 0.682 | 0.702 | 0.910 | 1.247 | 0.303 |
+| `str_len` | `isurus` | 1.239 | 1.243 | 1.259 | 1.324 | 0.036 |
+| `str_len` | `c99` | 9.695 | 10.245 | 10.524 | 11.791 | 0.805 |
+| `str_len` | `rust` | 1.766 | 1.804 | 1.799 | 1.817 | 0.020 |
 
 ## Notes
 
-- `hello`, `collatz`, `dot2d`, and `str_concat` are reused verbatim from `/tmp/v32_agents/battle_bench/src/`.
+- Workload sources are loaded from `/tmp/isurus_w17/bench/workloads` (`<name>.isr`, `<name>.c`, `<name>.rs`).
 - `str_len` constructs two heap strings (4096 bytes and 2048 bytes via repeated doubling) and sums `str_len`/`strlen`/`.len()` over 500,000 alternating iterations.
 - Timings are end-to-end process wall-clock times (`perf_counter_ns`), which include process startup for tiny workloads (`hello`).
-- Isurus compiles use `--no-manifest --no-cache` so compile times reflect clean builds.
+- Peak RSS is collected per child process via `os.wait4` (`ru_maxrss`, reported in KiB).
+- Isurus compiles use `--no-manifest --no-cache` so compile times reflect clean builds; `--opt O3` passes `--release` (`-O3 -DNDEBUG`) to Isurus, `-O3 -DNDEBUG` to C99, and `-C opt-level=3` to Rust.

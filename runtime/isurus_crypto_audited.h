@@ -45,7 +45,7 @@ extern "C" {
 
 /* OWASP / RFC 9106 baseline parameters for interactive password hashing:
  * 64 MiB memory, 3 passes, 1 lane (Monocypher is single-threaded). */
-#define ISURUS_ARGON2_DEFAULT_ALG    ISURUS_ARGON2_I
+#define ISURUS_ARGON2_DEFAULT_ALG    ISURUS_ARGON2_ID
 #define ISURUS_ARGON2_DEFAULT_BLOCKS 65536U
 #define ISURUS_ARGON2_DEFAULT_PASSES 3U
 #define ISURUS_ARGON2_DEFAULT_LANES  1U
