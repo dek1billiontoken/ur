@@ -49,6 +49,7 @@ typedef struct {
     int64_t max_connections;
     int64_t max_header_bytes;
     int64_t max_body_bytes;
+    int64_t header_timeout_ms;
     int64_t request_timeout_ms;
     int64_t idle_timeout_ms;
     int64_t write_timeout_ms;
@@ -559,6 +560,7 @@ typedef struct isurus_hsv_conn {
     int close_after;
     int write_failed;
     int64_t deadline;
+    int64_t start;     /* when the current request began to arrive */
     int64_t served;
     isurus_hsv_buf in;
     size_t scan;
@@ -981,6 +983,19 @@ static inline void isurus_hsv_reject(isurus_hsv_conn* c, int status, const isuru
     c->deadline = now + cfg->write_timeout_ms;
 }
 
+static inline int64_t isurus_hsv_head_timeout(const isurus_hsv_config* cfg) {
+    return cfg->header_timeout_ms < cfg->request_timeout_ms ? cfg->header_timeout_ms : cfg->request_timeout_ms;
+}
+
+/* The first byte of a request starts both of its deadlines. Neither moves
+ * again, however slowly the rest arrives. */
+static inline void isurus_hsv_begin(isurus_hsv_conn* c, const isurus_hsv_config* cfg, int64_t now) {
+    if (c->started) return;
+    c->started = 1;
+    c->start = now;
+    c->deadline = now + isurus_hsv_head_timeout(cfg);
+}
+
 /* Advances a connection that is reading or writing as far as it can without
  * blocking. */
 static inline void isurus_hsv_advance(isurus_hsv_server* s, isurus_hsv_conn* c, int64_t now, int draining) {
@@ -989,12 +1004,9 @@ static inline void isurus_hsv_advance(isurus_hsv_server* s, isurus_hsv_conn* c, 
     for (;;) {
         if (c->state == ISURUS_HSV_READ) {
             int rc = c->in.len ? isurus_hsv_parse(c, cfg) : 0;
-            if (c->in.len || c->phase != ISURUS_HSV_HEAD || rc) {
-                if (!c->started) {
-                    c->started = 1;
-                    c->deadline = now + cfg->request_timeout_ms;
-                }
-            }
+            if (c->in.len || c->phase != ISURUS_HSV_HEAD || rc) isurus_hsv_begin(c, cfg, now);
+            /* Headers are in: what is left runs under the request deadline. */
+            if (c->phase != ISURUS_HSV_HEAD) c->deadline = c->start + cfg->request_timeout_ms;
             if (rc == 1) {
                 c->state = ISURUS_HSV_BUSY;
                 c->next = NULL;
@@ -1036,10 +1048,7 @@ static inline void isurus_hsv_advance(isurus_hsv_server* s, isurus_hsv_conn* c, 
                 } else {
                     c->in.len += (size_t)got;
                     /* Empty lines count too, so they cannot hold off a 408. */
-                    if (!c->started) {
-                        c->started = 1;
-                        c->deadline = now + cfg->request_timeout_ms;
-                    }
+                    isurus_hsv_begin(c, cfg, now);
                 }
             }
         } else if (c->state == ISURUS_HSV_WRITE) {
@@ -1111,7 +1120,7 @@ static inline void isurus_hsv_accept(isurus_hsv_server* s, isurus_hs_sock_t lfd,
         c->fd = fd;
         c->state = ISURUS_HSV_READ;
         c->phase = ISURUS_HSV_HEAD;
-        c->deadline = now + s->cfg.request_timeout_ms;
+        c->deadline = now + isurus_hsv_head_timeout(&s->cfg);
         if (victim >= 0) {
             isurus_hsv_conn_free(s->conns[victim]);
             s->conns[victim] = c;
@@ -1248,6 +1257,7 @@ static inline int isurus_hsv_config_ok(const isurus_hsv_config* c) {
            c->max_connections >= 1 && c->max_connections <= 65536 &&
            c->max_header_bytes >= 256 && c->max_header_bytes <= 1048576 &&
            c->max_body_bytes >= 0 && c->max_body_bytes <= 1073741824 &&
+           c->header_timeout_ms >= 1 && c->header_timeout_ms <= hour &&
            c->request_timeout_ms >= 1 && c->request_timeout_ms <= hour &&
            c->idle_timeout_ms >= 1 && c->idle_timeout_ms <= hour &&
            c->write_timeout_ms >= 1 && c->write_timeout_ms <= hour &&
@@ -1314,7 +1324,7 @@ static inline int64_t isurus_hsv_serve(int64_t handle, const isurus_hsv_config* 
     seen = isurus_hsv_signal_count();
 
     /* Reference counts must be atomic before a second thread exists. */
-    isurus_str_rc_mt = 1;
+    if (!isurus_str_rc_mt) isurus_str_rc_mt = 1;
     for (i = 0; i < cfg->workers; i++) {
 #ifdef _WIN32
         s->threads[i] = (HANDLE)_beginthreadex(NULL, 8U * 1024U * 1024U, isurus_hsv_worker, s,

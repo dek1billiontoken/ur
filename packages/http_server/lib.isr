@@ -3,7 +3,6 @@ mod http_server
 // Types and pure helpers for the concurrent HTTP server builtins
 // (httpd_listen, httpd_port, httpd_serve, httpd_stop). The compiler embeds this
 // file, so `import http_server` works without a manifest entry.
-
 pub struct RequestHeader {
     name: untrusted[str],
     value: untrusted[str],
@@ -34,6 +33,7 @@ pub struct ServerConfig {
     max_connections: i64,
     max_header_bytes: i64,
     max_body_bytes: i64,
+    header_timeout_ms: i64,
     request_timeout_ms: i64,
     idle_timeout_ms: i64,
     write_timeout_ms: i64,
@@ -42,21 +42,10 @@ pub struct ServerConfig {
 }
 
 pub fn server_config() -> ServerConfig {
-    return ServerConfig {
-        workers: 4,
-        max_connections: 1024,
-        max_header_bytes: 16384,
-        max_body_bytes: 1048576,
-        request_timeout_ms: 10000,
-        idle_timeout_ms: 30000,
-        write_timeout_ms: 10000,
-        drain_timeout_ms: 10000,
-        max_requests_per_connection: 1000,
-    }
+    return ServerConfig { workers: 4, max_connections: 1024, max_header_bytes: 16384, max_body_bytes: 1048576, header_timeout_ms: 5000, request_timeout_ms: 10000, idle_timeout_ms: 30000, write_timeout_ms: 10000, drain_timeout_ms: 10000, max_requests_per_connection: 1000 }
 }
 
 // ---- responses ----
-
 pub fn respond(status: i64, content_type: str, body: str) -> Response {
     let mut headers: vec[Header] = vec[Header]()
     headers.push(Header { name: "Content-Type", value: content_type })
@@ -96,7 +85,6 @@ pub fn with_header(resp: Response, name: str, value: str) -> Response {
 }
 
 // ---- requests ----
-
 /// The first header with this name. Pass the name in lower case.
 pub fn request_header(req: Request, name: str) -> opt[untrusted[str]] {
     let mut i = 0
@@ -111,7 +99,6 @@ pub fn request_header(req: Request, name: str) -> opt[untrusted[str]] {
 }
 
 // ---- routing ----
-
 pub struct PathParam {
     name: str,
     value: untrusted[str],
@@ -159,7 +146,7 @@ pub fn route(req: Request, table: vec[str]) -> RouteHit {
             let verb = entry[0]
             let pattern = str_split(entry[1], "/")
             if route_segments_match(pattern, path) {
-                if str_eq(verb, method) || (str_eq(verb, "GET") && str_eq(method, "HEAD")) {
+                if str_eq(verb, method) || str_eq(verb, "GET") && str_eq(method, "HEAD") {
                     let mut params: vec[PathParam] = vec[PathParam]()
                     let mut j = 0
                     while j < pattern.len() {

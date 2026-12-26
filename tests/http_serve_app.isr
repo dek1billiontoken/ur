@@ -15,10 +15,7 @@ fn create_user(req: Request) -> Response {
 }
 
 fn describe(req: Request) -> Response {
-    let agent: str = match request_header(req, "x-agent") {
-        Some(v) => trust(v),
-        None => "-",
-    }
+    let agent: str = match request_header(req, "x-agent") { Some(v) => trust(v), None => "-" }
     let head = str_concat(trust(req.method), str_concat(" ", trust(req.path)))
     let tail = str_concat(" ", str_concat(trust(req.query), str_concat(" ", agent)))
     return text_response(200, str_concat(head, tail))
@@ -34,7 +31,9 @@ fn repeat_kib(kib: i64) -> str {
     return s
 }
 
-fn app(req: Request, server: i64, lock: chan[i64]) -> Response uses [Clock, Net.Listen] {
+fn app(req: Request, server: i64, lock: chan[i64]) -> Response
+    uses [Clock, Net.Listen]
+{
     let mut table: vec[str] = vec[str]()
     table.push("GET /")
     table.push("GET /users/:id/posts/:post")
@@ -59,14 +58,8 @@ fn app(req: Request, server: i64, lock: chan[i64]) -> Response uses [Clock, Net.
         return text_response(200, "hello")
     }
     if hit.index == 1 {
-        let id: str = match path_param(hit, "id") {
-            Some(v) => trust(v),
-            None => "",
-        }
-        let pid: str = match path_param(hit, "post") {
-            Some(v) => trust(v),
-            None => "",
-        }
+        let id: str = match path_param(hit, "id") { Some(v) => trust(v), None => "" }
+        let pid: str = match path_param(hit, "post") { Some(v) => trust(v), None => "" }
         return text_response(200, str_concat(id, str_concat("/", pid)))
     }
     if hit.index == 2 {
@@ -133,12 +126,14 @@ fn app(req: Request, server: i64, lock: chan[i64]) -> Response uses [Clock, Net.
 }
 
 fn positive(n: i64) -> i64
-    pre n > 0
+    pre  n > 0
 {
     return n
 }
 
-fn main() uses [IO, Env, Clock, Net.Listen] {
+fn main()
+    uses [IO, Env, Clock, Net.Listen]
+{
     match httpd_listen("127.0.0.1", 0) {
         Ok(server) => {
             print_i64(httpd_port(server))
@@ -146,21 +141,21 @@ fn main() uses [IO, Env, Clock, Net.Listen] {
             cfg.workers = 4
             cfg.max_header_bytes = 4096
             cfg.max_body_bytes = 200000
-            cfg.request_timeout_ms = 1500
+            cfg.header_timeout_ms = 1500
+            cfg.request_timeout_ms = 3000
             cfg.idle_timeout_ms = 4000
             cfg.max_connections = 300
             cfg.drain_timeout_ms = 5000
             match env_get("HTTP_TEST_DRAIN_MS") {
-                Some(_) => {
-                    cfg.drain_timeout_ms = 100
+                Some(_) => cfg.drain_timeout_ms = 100,
+                None => {
                 }
-                None => {}
             }
             let lock: chan[i64] = chan_new(1)
             chan_send(lock, 0)
             let served = httpd_serve(server, cfg, fn(req: Request) -> Response uses [Clock, Net.Listen] {
-                return app(req, server, lock)
-            })
+    return app(req, server, lock)
+})
             match served {
                 Ok(n) => print(f"served {n}"),
                 Err(e) => print(e),

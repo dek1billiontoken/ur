@@ -198,6 +198,7 @@ static inline isurus_res_i64_str isurus_stdlib_httpd_serve(int64_t srv, isurus_s
     cfg.max_connections = c.max_connections;
     cfg.max_header_bytes = c.max_header_bytes;
     cfg.max_body_bytes = c.max_body_bytes;
+    cfg.header_timeout_ms = c.header_timeout_ms;
     cfg.request_timeout_ms = c.request_timeout_ms;
     cfg.idle_timeout_ms = c.idle_timeout_ms;
     cfg.write_timeout_ms = c.write_timeout_ms;

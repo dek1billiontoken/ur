@@ -254,6 +254,56 @@ fn slow_clients_hold_no_worker_and_get_408() {
     s.stop();
 }
 
+/// Sends one byte every 200 ms until the server answers. Returns the answer and
+/// how long it took.
+fn trickle(s: &Server, start: &[u8]) -> (String, Duration) {
+    let t = Instant::now();
+    let mut c = s.connect();
+    c.write_all(start).unwrap();
+    let mut reader = c.try_clone().unwrap();
+    let answer = thread::spawn(move || {
+        let mut all = String::new();
+        let _ = reader.read_to_string(&mut all);
+        (all, t.elapsed())
+    });
+    while !answer.is_finished() && t.elapsed() < Duration::from_secs(15) {
+        thread::sleep(Duration::from_millis(200));
+        let _ = c.write_all(b"a");
+    }
+    answer.join().unwrap()
+}
+
+/// One deadline for the headers (1.5 s here) and one for the whole request
+/// (3 s), however steadily the bytes keep coming.
+#[test]
+fn trickled_bytes_do_not_extend_the_deadlines() {
+    let s = Server::start();
+    let (got, took) = trickle(&s, b"GET / HTTP/1.1\r\nHost: t\r\nX: ");
+    assert_eq!(status_of(&got), 408, "{got}");
+    assert!(took >= Duration::from_millis(1400) && took < Duration::from_millis(2900), "header: {took:?}");
+    for head in [
+        &b"POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 1000\r\n\r\n"[..],
+        &b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n"[..],
+    ] {
+        let (got, took) = trickle(&s, head);
+        assert_eq!(status_of(&got), 408, "{got}");
+        assert!(took >= Duration::from_millis(2900) && took < Duration::from_millis(6000), "request: {took:?}");
+    }
+    s.stop();
+}
+
+/// Connections that send nothing hold no worker, so the server answers at once.
+#[test]
+fn idle_clients_do_not_stop_the_server() {
+    let s = Server::start();
+    let idle: Vec<TcpStream> = (0..40).map(|_| s.connect()).collect();
+    let t = Instant::now();
+    assert_eq!(s.request("GET", "/", "").body, "hello");
+    assert!(t.elapsed() < Duration::from_millis(1000), "{:?}", t.elapsed());
+    drop(idle);
+    s.stop();
+}
+
 #[test]
 fn idle_connections_make_room_when_full() {
     let s = Server::start();
@@ -589,4 +639,67 @@ fn the_checker_guards_httpd_serve() {
 
     let out = check("noimport", "mod p\nfn run() uses [Net.Listen] { let r = httpd_serve(0, 0, 0) }\n");
     assert!(out.contains("import http_server"), "{out}");
+}
+
+/// Two servers on spawned threads, stopped from a third; a stop before
+/// `httpd_serve` makes it return at once.
+#[test]
+fn servers_can_run_on_spawned_threads_and_be_stopped_from_outside() {
+    let dir = std::env::temp_dir().join(format!("isurus_http_two_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("p.isr");
+    std::fs::write(
+        &file,
+        r#"mod p
+import http_server
+
+fn serve(srv: i64, name: str, out: chan[i64]) uses [Net.Listen] {
+    let done = httpd_serve(srv, server_config(), fn(req: Request) -> Response {
+        return text_response(200, name)
+    })
+    match done {
+        Ok(n) => chan_send(out, n),
+        Err(_) => chan_send(out, -1),
+    }
+}
+
+fn listen() -> i64 uses [Net.Listen] {
+    match httpd_listen("127.0.0.1", 0) {
+        Ok(s) => return s,
+        Err(_) => return -1,
+    }
+}
+
+fn main() uses [IO, Clock, Net.Listen] {
+    let out: chan[i64] = chan_new(3)
+    let early = listen()
+    print_bool(httpd_stop(early))
+    serve(early, "early", out)
+    let a = listen()
+    let b = listen()
+    scope {
+        spawn serve(a, str_concat("server ", "a"), out)
+        spawn serve(b, str_concat("server ", "b"), out)
+        sleep_ms(200)
+        print_bool(httpd_stop(a))
+        print_bool(httpd_stop(b))
+    }
+    print_bool(httpd_stop(a))
+    let mut i = 0
+    while i < 3 {
+        match chan_recv(out) {
+            Some(n) => print_i64(n),
+            None => print("closed"),
+        }
+        i = i + 1
+    }
+}
+"#,
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_isurus")).arg("run").arg(&file).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout, "true\ntrue\ntrue\nfalse\n0\n0\n0\n");
+    std::fs::remove_dir_all(dir).unwrap();
 }

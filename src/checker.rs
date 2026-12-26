@@ -5580,6 +5580,7 @@ impl<'a> FnChecker<'a> {
             "max_connections",
             "max_header_bytes",
             "max_body_bytes",
+            "header_timeout_ms",
             "request_timeout_ms",
             "idle_timeout_ms",
             "write_timeout_ms",
