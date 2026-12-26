@@ -13,6 +13,9 @@
 #include "isurus_scheduler.h"
 #include "isurus_ws_full.h"
 #include "isurus_crypto_audited.h"
+#ifndef ISURUS_HEAP_PROF_THREADSAFE
+#define ISURUS_HEAP_PROF_THREADSAFE 1
+#endif
 #include "isurus_heap_prof.h"
 
 #include <assert.h>

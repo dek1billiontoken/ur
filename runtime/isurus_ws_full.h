@@ -511,15 +511,22 @@ static inline int isurus_wsf_build_server_handshake(const char* client_key,
     char accept[29];
     int rc = isurus_wsf_compute_accept(client_key, accept);
     if (rc != ISURUS_WSF_OK) return rc;
-    int n = snprintf(out, out_cap,
-                     "HTTP/1.1 101 Switching Protocols\r\n"
-                     "Upgrade: websocket\r\n"
-                     "Connection: Upgrade\r\n"
-                     "Sec-WebSocket-Accept: %s\r\n\r\n",
-                     accept);
-    if (n < 0) return ISURUS_WSF_ERR_HANDSHAKE;
-    if ((size_t)n >= out_cap) return ISURUS_WSF_ERR_BUF_TOO_SMALL;
-    if (out_len) *out_len = (size_t)n;
+    static const char prefix[] =
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Accept: ";
+    static const char suffix[] = "\r\n\r\n";
+    const size_t prefix_len = sizeof(prefix) - 1U;
+    const size_t suffix_len = sizeof(suffix) - 1U;
+    const size_t accept_len = strlen(accept);
+    const size_t total_len = prefix_len + accept_len + suffix_len;
+    if (total_len + 1U > out_cap) return ISURUS_WSF_ERR_BUF_TOO_SMALL;
+    memcpy(out, prefix, prefix_len);
+    memcpy(out + prefix_len, accept, accept_len);
+    memcpy(out + prefix_len + accept_len, suffix, suffix_len);
+    out[total_len] = '\0';
+    if (out_len) *out_len = total_len;
     return ISURUS_WSF_OK;
 }
 
