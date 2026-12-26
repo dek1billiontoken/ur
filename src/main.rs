@@ -180,6 +180,35 @@ fn compile_to_bin(
     manifest_ctx: Option<(&Path, &manifest::Manifest)>,
     load_ctx: Option<&loader::LoadContext>,
 ) -> i32 {
+    compile_to_bin_with_links(
+        src_path,
+        out_path,
+        pol,
+        release,
+        hardened,
+        debug,
+        target,
+        use_cache,
+        manifest_ctx,
+        load_ctx,
+        &cc::NativeLinkOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_to_bin_with_links(
+    src_path: &str,
+    out_path: &Path,
+    pol: &policy::CapabilityPolicy,
+    release: bool,
+    hardened: bool,
+    debug: bool,
+    target: Option<&str>,
+    use_cache: bool,
+    manifest_ctx: Option<(&Path, &manifest::Manifest)>,
+    load_ctx: Option<&loader::LoadContext>,
+    cli_links: &cc::NativeLinkOptions,
+) -> i32 {
     let pol_hdr = build_policy_header(pol);
 
     // Incremental build cache: fingerprint all inputs before loading, checking,
@@ -195,6 +224,18 @@ fn compile_to_bin(
     }
     if debug {
         flags.push("--debug".to_string());
+    }
+    for l in &cli_links.libs {
+        flags.push(format!("--link-lib={}", l));
+    }
+    for s in &cli_links.search_dirs {
+        flags.push(format!("--link-search={}", s));
+    }
+    for inc in &cli_links.include_dirs {
+        flags.push(format!("--include-dir={}", inc));
+    }
+    for cs in &cli_links.c_sources {
+        flags.push(format!("--c-source={}", cs));
     }
     let fingerprint = if cache_enabled {
         cache::compute_fingerprint(
@@ -306,7 +347,44 @@ fn compile_to_bin(
         let _ = fs::write(&tmp_c, format!("{}{}", hdr, c_code));
     }
 
-    let res = cc::compile_c_target_with_rt(&tmp_c, out_path, opt, target, rt_obj.as_deref());
+    let mut link_opts = cli_links.clone();
+    // Collect #[link(...)] attributes from module and extern functions
+    let mut raw_links: Vec<&ast::LinkSpec> = module.links.iter().collect();
+    for f in &module.functions {
+        if let Some(ref lk) = f.link {
+            raw_links.push(lk);
+        }
+    }
+    for lk in raw_links {
+        if let Some(ref lib) = lk.lib {
+            if let Err(d) = native_spec::validate_native_link_lib(src_path, lk.span.line, lib) {
+                eprintln!("{}", d.format_human());
+                let _ = fs::remove_file(&tmp_c);
+                return 1;
+            }
+            link_opts.push_lib(lib.clone());
+        }
+        if let Some(ref fw) = lk.framework {
+            if let Err(d) = native_spec::validate_native_link_lib(src_path, lk.span.line, fw) {
+                eprintln!("{}", d.format_human());
+                let _ = fs::remove_file(&tmp_c);
+                return 1;
+            }
+            link_opts.push_framework(fw.clone());
+        }
+    }
+    for lib in &cli_links.libs {
+        if let Err(d) = native_spec::validate_native_link_lib(src_path, 0, lib) {
+            eprintln!("{}", d.format_human());
+            let _ = fs::remove_file(&tmp_c);
+            return 1;
+        }
+    }
+    let res = if link_opts.is_empty() {
+        cc::compile_c_target_with_rt(&tmp_c, out_path, opt, target, rt_obj.as_deref())
+    } else {
+        cc::compile_c_target_with_rt_and_links(&tmp_c, out_path, opt, target, rt_obj.as_deref(), &link_opts)
+    };
     let _ = fs::remove_file(&tmp_c);
 
     match res {
@@ -422,8 +500,22 @@ struct ParsedArgs {
     no_cache: bool,
     locked: bool,
     workspace: bool,
+    link_libs: Vec<String>,
+    link_search: Vec<String>,
+    include_dirs: Vec<String>,
+    c_sources: Vec<String>,
     positional: Vec<String>,
     pass_args: Vec<String>,
+}
+
+fn cli_link_options(parsed: &ParsedArgs) -> cc::NativeLinkOptions {
+    cc::NativeLinkOptions {
+        libs: parsed.link_libs.clone(),
+        frameworks: Vec::new(),
+        search_dirs: parsed.link_search.clone(),
+        include_dirs: parsed.include_dirs.clone(),
+        c_sources: parsed.c_sources.clone(),
+    }
 }
 
 fn is_unknown_flag(arg: &str) -> bool {
@@ -513,6 +605,10 @@ fn parse_common_args(args: &[String]) -> ParsedArgs {
     let mut no_cache = false;
     let mut locked = false;
     let mut workspace = false;
+    let mut link_libs = Vec::new();
+    let mut link_search = Vec::new();
+    let mut include_dirs = Vec::new();
+    let mut c_sources = Vec::new();
     let mut positional = Vec::new();
     let mut pass_args = Vec::new();
     let mut i = 0;
@@ -577,6 +673,34 @@ fn parse_common_args(args: &[String]) -> ParsedArgs {
             }
             s if s.starts_with("--target=") => {
                 target_opt = Some(s["--target=".len()..].to_string());
+            }
+            "--link-lib" | "-l" if i + 1 < args.len() => {
+                link_libs.push(args[i + 1].clone());
+                i += 1;
+            }
+            s if s.starts_with("--link-lib=") => {
+                link_libs.push(s["--link-lib=".len()..].to_string());
+            }
+            "--link-search" | "-L" if i + 1 < args.len() => {
+                link_search.push(args[i + 1].clone());
+                i += 1;
+            }
+            s if s.starts_with("--link-search=") => {
+                link_search.push(s["--link-search=".len()..].to_string());
+            }
+            "--include-dir" | "-I" if i + 1 < args.len() => {
+                include_dirs.push(args[i + 1].clone());
+                i += 1;
+            }
+            s if s.starts_with("--include-dir=") => {
+                include_dirs.push(s["--include-dir=".len()..].to_string());
+            }
+            "--c-source" if i + 1 < args.len() => {
+                c_sources.push(args[i + 1].clone());
+                i += 1;
+            }
+            s if s.starts_with("--c-source=") => {
+                c_sources.push(s["--c-source=".len()..].to_string());
             }
             "--targets" if i + 1 < args.len() => {
                 targets_opt = Some(args[i + 1].clone());
@@ -711,6 +835,10 @@ fn parse_common_args(args: &[String]) -> ParsedArgs {
         no_cache,
         locked,
         workspace,
+        link_libs,
+        link_search,
+        include_dirs,
+        c_sources,
         positional,
         pass_args,
     }
@@ -4496,6 +4624,8 @@ fn main() {
                                 .unwrap_or_else(|_| ast::Module {
                                     name: String::new(),
                                     imports: Vec::new(),
+                                    opaque_types: Vec::new(),
+                                    links: Vec::new(),
                                     structs: Vec::new(),
                                     enums: Vec::new(),
                                     traits: Vec::new(),
@@ -4518,6 +4648,8 @@ fn main() {
                                 .unwrap_or_else(|_| ast::Module {
                                     name: String::new(),
                                     imports: Vec::new(),
+                                    opaque_types: Vec::new(),
+                                    links: Vec::new(),
                                     structs: Vec::new(),
                                     enums: Vec::new(),
                                     traits: Vec::new(),
@@ -5291,8 +5423,9 @@ fn main() {
                 },
                 None => None,
             };
-            let out = parsed.out_opt.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(&bin_name));
-            let code = compile_to_bin(
+            let out = parsed.out_opt.as_ref().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(&bin_name));
+            let cli_links = cli_link_options(&parsed);
+            let code = compile_to_bin_with_links(
                 &path,
                 &out,
                 &pol,
@@ -5303,6 +5436,7 @@ fn main() {
                 !parsed.no_cache,
                 manifest_ctx,
                 Some(&load_ctx),
+                &cli_links,
             );
             exit(code);
         }
@@ -5440,7 +5574,8 @@ fn main() {
             }
 
             let out = cc::exe_path(&env::temp_dir().join(format!("isurus_run_{}", std::process::id())));
-            let code = compile_to_bin(&path, &out, &pol, parsed.release, parsed.hardened, parsed.debug, None, false, None, Some(&load_ctx));
+            let cli_links = cli_link_options(&parsed);
+            let code = compile_to_bin_with_links(&path, &out, &pol, parsed.release, parsed.hardened, parsed.debug, None, false, None, Some(&load_ctx), &cli_links);
             if code != 0 {
                 let _ = fs::remove_file(&out);
                 exit(code);

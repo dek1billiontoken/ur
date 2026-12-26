@@ -149,6 +149,7 @@ pub(crate) fn structs() -> [StructDecl; 6] {
     let make_struct = |name: &str, fields: [(&str, Type); 2]| StructDecl {
         is_pub: true,
         is_linear: false,
+        is_repr_c: false,
         name: name.into(),
         type_params: Vec::new(),
         type_param_bounds: Vec::new(),

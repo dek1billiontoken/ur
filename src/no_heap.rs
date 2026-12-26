@@ -105,7 +105,7 @@ fn type_heap_reason_inner(
         | Type::F64
         | Type::Bool
         | Type::Unit
-        | Type::Ptr
+        | Type::Ptr | Type::PtrT(_) | Type::MutPtrT(_) | Type::CStr | Type::CInt | Type::CUInt | Type::CLong | Type::CULong | Type::CShort | Type::CUShort | Type::CChar | Type::CUChar | Type::CSize | Type::CSSize | Type::CFloat | Type::CDouble | Type::CVoid
         | Type::Bytes(_) => None,
         Type::Str => Some("`str` is heap/RC-allocated".to_string()),
         Type::Vec(_) => Some(format!("`{}` is a heap/RC dynamic list", ty.display())),
@@ -402,6 +402,7 @@ impl<'a> NoHeapChecker<'a> {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Ident(_) | ExprKind::OptNone => {}
+            ExprKind::Cast { expr: inner, .. } => self.check_expr(fn_name, inner),
             ExprKind::Spawn(inner) | ExprKind::Await(inner) => {
                 self.emit(
                     span.line,
@@ -644,6 +645,8 @@ mod tests {
 
     fn empty_module(structs: Vec<StructDecl>, functions: Vec<FnDecl>) -> Module {
         Module {
+            opaque_types: vec![],
+            links: vec![],
             name: "test".to_string(),
             imports: Vec::new(),
             structs,
@@ -657,6 +660,11 @@ mod tests {
     fn make_fn(name: &str, params: Vec<Param>, ret_ty: Type, body: Vec<Stmt>) -> FnDecl {
         FnDecl {
             is_pub: true,
+            is_c_abi: false,
+            is_variadic: false,
+            link: None,
+            link_name: None,
+            export_name: None,
             is_extern: false,
             is_no_heap: false,
             is_async: false,
@@ -678,6 +686,7 @@ mod tests {
     fn accepts_stack_only_numeric_and_linear_struct_functions() {
         let linear_token = StructDecl {
             is_pub: true,
+            is_repr_c: false,
             is_linear: true,
             name: "Token".to_string(),
             type_params: Vec::new(),
@@ -920,6 +929,7 @@ mod tests {
     fn rejects_linear_struct_containing_heap_field() {
         let bad_struct = StructDecl {
             is_pub: true,
+            is_repr_c: false,
             is_linear: true,
             name: "Packet".to_string(),
             type_params: Vec::new(),

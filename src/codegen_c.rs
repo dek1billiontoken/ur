@@ -89,6 +89,7 @@ pub fn emit_with_hook_options(
         emits_http_server_live: false,
         emits_structured_async: false,
         emits_c10k_net: false,
+        emits_ffi_runtime: false,
         pending_stdlib_wrappers: Vec::new(),
         pending_opt_res_rc_defs: Vec::new(),
         hardened,
@@ -110,10 +111,27 @@ pub fn emit_with_hook_options(
         gen.enums.insert(e.name.clone(), e);
     }
     gen.generate();
+    let mut link_includes = String::new();
+    let mut seen_headers: HashSet<String> = HashSet::new();
+    for lk in module.links.iter().chain(module.functions.iter().filter_map(|f| f.link.as_ref())) {
+        if let Some(ref hdr) = lk.header {
+            if !hdr.is_empty() && !hdr.contains("..") && !hdr.starts_with('/') && !hdr.starts_with('\\')
+                && hdr.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'+'))
+                && seen_headers.insert(hdr.clone())
+            {
+                link_includes.push_str(&format!("#include <{}>\n", hdr));
+            }
+        }
+    }
+    let ffi_rt = if gen.emits_ffi_runtime {
+        include_str!("../runtime/isurus_ffi_runtime.h")
+    } else {
+        ""
+    };
     let rt = filter_runtime_header(include_str!("../runtime/isurus_rt.h"), &gen.out, hook);
     format!(
-        "{}\n{}\n{}\n{}\n{}",
-        rt, CLANG_WARNINGS_PUSH, hook, gen.out, CLANG_WARNINGS_POP
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        rt, link_includes, ffi_rt, CLANG_WARNINGS_PUSH, hook, gen.out, CLANG_WARNINGS_POP
     )
 }
 
@@ -524,6 +542,7 @@ struct CGen<'a> {
     emits_http_server_live: bool,
     emits_structured_async: bool,
     emits_c10k_net: bool,
+    emits_ffi_runtime: bool,
     pending_stdlib_wrappers: Vec<(&'static str, &'static str)>,
     pending_opt_res_rc_defs: Vec<String>,
     hardened: bool,
@@ -608,6 +627,7 @@ impl<'a> CGen<'a> {
                 parts.is_empty()
                     || (parts.len() == 1 && matches!(parts[0], FStrPart::Literal(_)))
             }
+            ExprKind::Cast { expr: inner, .. } => self.expr_is_pure_leaf(inner),
             ExprKind::Unary { op, expr: inner } => {
                 if *op == UnaryOp::Neg
                     && matches!(self.type_info.expr_types.get(&inner.span), Some(Type::I64))
@@ -1165,6 +1185,22 @@ impl<'a> CGen<'a> {
             Type::Str => "isurus_str".to_string(),
             Type::Unit => "void".to_string(),
             Type::Ptr => "void*".to_string(),
+            Type::PtrT(inner) => if matches!(inner.as_ref(), Type::CVoid) { "const void*".to_string() } else { format!("const {}*", self.c_type(inner)) },
+            Type::MutPtrT(inner) => if matches!(inner.as_ref(), Type::CVoid) { "void*".to_string() } else { format!("{}*", self.c_type(inner)) },
+            Type::CStr => "const char*".to_string(),
+            Type::CInt => "int".to_string(),
+            Type::CUInt => "unsigned int".to_string(),
+            Type::CLong => "long".to_string(),
+            Type::CULong => "unsigned long".to_string(),
+            Type::CShort => "short".to_string(),
+            Type::CUShort => "unsigned short".to_string(),
+            Type::CChar => "char".to_string(),
+            Type::CUChar => "unsigned char".to_string(),
+            Type::CSize => "size_t".to_string(),
+            Type::CSSize => "ptrdiff_t".to_string(),
+            Type::CFloat => "float".to_string(),
+            Type::CDouble => "double".to_string(),
+            Type::CVoid => "void".to_string(),
             Type::Bytes(n) => format!("isurus_bytes_{}", n),
             Type::Tensor(_, _) => format!("isurus_{}", ty.c_mangled()),
             Type::Secret(inner) => format!("isurus_secret_{}", inner.c_mangled()),
@@ -1172,7 +1208,9 @@ impl<'a> CGen<'a> {
             Type::Canary(inner) => format!("isurus_canary_{}", inner.c_mangled()),
             Type::Uncertain(inner) => format!("isurus_uncertain_{}", inner.c_mangled()),
             Type::Named(n) => {
-                if self.structs.contains_key(n) {
+                if self.module.opaque_types.iter().any(|o| o.name == *n) {
+                    format!("isurus_opaque_{}", n)
+                } else if self.structs.contains_key(n) {
                     format!("isurus_struct_{}", n)
                 } else {
                     format!("isurus_enum_{}", n)
@@ -1200,7 +1238,8 @@ impl<'a> CGen<'a> {
 
     fn uses_user_type(ty: &Type) -> bool {
         match ty {
-            Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit | Type::Ptr | Type::Bytes(_) | Type::Tensor(_, _) => false,
+            Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit | Type::Ptr | Type::CStr | Type::CInt | Type::CUInt | Type::CLong | Type::CULong | Type::CShort | Type::CUShort | Type::CChar | Type::CUChar | Type::CSize | Type::CSSize | Type::CFloat | Type::CDouble | Type::CVoid | Type::Bytes(_) | Type::Tensor(_, _) => false,
+            Type::PtrT(i) | Type::MutPtrT(i) => Self::uses_user_type(i),
             Type::Named(_) | Type::GenericInst(_, _) | Type::DynTrait(_) => true,
             Type::Opt(i) | Type::Vec(i) | Type::Iter(i) | Type::Chan(i) | Type::Task(i) | Type::Secret(i) | Type::Untrusted(i) | Type::Canary(i) | Type::Uncertain(i) => Self::uses_user_type(i),
             Type::Res(o, e) | Type::Map(o, e) => Self::uses_user_type(o) || Self::uses_user_type(e),
@@ -2707,7 +2746,8 @@ impl<'a> CGen<'a> {
 
         fn visit(ty: &Type, seen: &mut HashSet<Type>, ordered: &mut Vec<Type>) {
             match ty {
-                Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit | Type::Ptr | Type::Named(_) | Type::GenericInst(_, _) => {}
+                Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit | Type::Ptr | Type::CStr | Type::CInt | Type::CUInt | Type::CLong | Type::CULong | Type::CShort | Type::CUShort | Type::CChar | Type::CUChar | Type::CSize | Type::CSSize | Type::CFloat | Type::CDouble | Type::CVoid | Type::Named(_) | Type::GenericInst(_, _) => {}
+                Type::PtrT(inner) | Type::MutPtrT(inner) => visit(inner, seen, ordered),
                 Type::Tensor(elem, _) => {
                     visit(elem, seen, ordered);
                     let vec_ty = Type::Vec(elem.clone());
@@ -3483,13 +3523,24 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             );
         }
 
+        // 2b. Opaque C FFI handle forward declarations
+        for ot in &self.module.opaque_types {
+            self.out.push_str(&format!(
+                "typedef struct isurus_opaque_{} isurus_opaque_{};\n",
+                ot.name, ot.name
+            ));
+        }
+        if !self.module.opaque_types.is_empty() {
+            self.out.push('\n');
+        }
+
         // 3. User structs, tagged enums, and non-deferred compound templates in topological order
         for idx in emit_order {
             match type_items[idx] {
                 TypeDeclItem::Struct(s_idx) => {
                     let s = &self.module.structs[s_idx];
                     self.out.push_str("typedef struct {\n");
-                    let order = if self.hardened {
+                    let order = if self.hardened && !s.is_repr_c {
                         mtd_shuffled_indices(s.fields.len(), self.mtd_seed, &s.name)
                     } else {
                         (0..s.fields.len()).collect()
@@ -3759,9 +3810,19 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 self.out.push_str(";\n");
             }
         }
+        let mut emitted_extern_syms: HashSet<String> = HashSet::new();
         for f in &self.module.functions {
             if f.name == "main" {
                 continue;
+            }
+            if f.is_extern {
+                if f.link.as_ref().and_then(|l| l.header.as_ref()).is_some() {
+                    continue;
+                }
+                let sym = f.link_name.clone().unwrap_or_else(|| crate::loader::extern_link_name(&f.name).to_string());
+                if !emitted_extern_syms.insert(sym) {
+                    continue;
+                }
             }
             let sig = self.fn_sig_c(f);
             if f.is_extern {
@@ -4196,13 +4257,18 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             .map(|p| format!("{} {}", self.c_type(&p.ty), p.name))
             .collect();
         let pstr = if params.is_empty() {
-            "void".to_string()
+            if f.is_variadic { "...".to_string() } else { "void".to_string() }
+        } else if f.is_variadic {
+            format!("{}, ...", params.join(", "))
         } else {
             params.join(", ")
         };
         if f.is_extern {
-            let link_name = crate::loader::extern_link_name(&f.name);
+            let link_name = f.link_name.clone().unwrap_or_else(|| crate::loader::extern_link_name(&f.name).to_string());
             format!("{} {}({})", self.c_type(&f.ret_ty), link_name, pstr)
+        } else if f.is_c_abi {
+            let export_name = f.export_name.clone().unwrap_or_else(|| f.name.clone());
+            format!("{} {}({})", self.c_type(&f.ret_ty), export_name, pstr)
         } else {
             format!("{} isurus_fn_{}({})", self.c_type(&f.ret_ty), f.name, pstr)
         }
@@ -6252,6 +6318,10 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     s.clone()
                 }
             }
+            ExprKind::Cast { expr: inner, target_ty } => {
+                let inner_c = self.emit_expr(inner, f, indent, prelude);
+                format!("(({})({}))", self.c_type(target_ty), inner_c)
+            }
             ExprKind::Unary { op, expr: inner } => {
                 let inner_c = self.emit_expr(inner, f, indent, prelude);
                 if *op == UnaryOp::Neg
@@ -6333,6 +6403,53 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 format!("({} {} {})", lc, op.symbol(), rc)
             }
             ExprKind::Call { callee, args } => {
+                match callee.as_str() {
+                    "ptr_null" | "mut_ptr_null" => return "NULL".to_string(),
+                    "ptr_is_null" if args.len() == 1 => {
+                        let a0 = self.emit_expr(&args[0], f, indent, prelude);
+                        return format!("(({}) == NULL)", a0);
+                    }
+                    "ptr_addr" if args.len() == 1 => {
+                        let a0 = self.emit_expr(&args[0], f, indent, prelude);
+                        return format!("((uint64_t)(uintptr_t)({}))", a0);
+                    }
+                    "cstr_from_str" if args.len() == 1 => {
+                        let a0 = self.emit_expr(&args[0], f, indent, prelude);
+                        return format!("((const char*)({}))", a0);
+                    }
+                    "str_from_cstr" if args.len() == 1 => {
+                        let a0 = self.emit_expr(&args[0], f, indent, prelude);
+                        return format!("isurus_str_concat(\"\", ({}) ? (const char*)({}) : \"\")", a0, a0);
+                    }
+                    "cstr_len" if args.len() == 1 => {
+                        self.emits_ffi_runtime = true;
+                        let a0 = self.emit_expr(&args[0], f, indent, prelude);
+                        return format!("((uint64_t)isurus_cstr_len_bounded((const char*)({}), (size_t)16777216u))", a0);
+                    }
+                    "ffi_errno" if args.is_empty() => {
+                        self.emits_ffi_runtime = true;
+                        return "((int64_t)isurus_ffi_errno_get())".to_string();
+                    }
+                    "ffi_sizeof" if args.len() == 1 => {
+                        if let Some(ty) = self.type_info.expr_types.get(&args[0].span).cloned() {
+                            return format!("((uint64_t)sizeof({}))", self.c_type(&ty));
+                        }
+                        let a0 = self.emit_expr(&args[0], f, indent, prelude);
+                        return format!("((uint64_t)sizeof({}))", a0);
+                    }
+                    "ffi_alignof" if args.len() == 1 => {
+                        if let Some(ty) = self.type_info.expr_types.get(&args[0].span).cloned() {
+                            let ct = self.c_type(&ty);
+                            return format!("((uint64_t)offsetof(struct {{ char _c; {} _v; }}, _v))", ct);
+                        }
+                        return "((uint64_t)sizeof(void*))".to_string();
+                    }
+                    "addr_of" | "mut_addr_of" if args.len() == 1 => {
+                        let a0 = self.emit_expr(&args[0], f, indent, prelude);
+                        return format!("(&({}))", a0);
+                    }
+                    _ => {}
+                }
                 let builds_wrapper = matches!(
                     callee.as_str(),
                     "uncertain" | "secret" | "untrusted" | "canary"
@@ -8718,8 +8835,13 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 let closure_fn = FnDecl {
                     is_pub: false,
                     is_extern: false,
+                    is_c_abi: false,
+                    is_variadic: false,
                     is_no_heap: false,
                     is_async: false,
+                    link: None,
+                    link_name: None,
+                    export_name: None,
                     name: cname.clone(),
                     type_params: Vec::new(),
                     type_param_bounds: Vec::new(),
@@ -8936,8 +9058,10 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             && !self.module.functions.iter().any(|fun| fun.name == name)
         {
             format!("isurus_stdlib_{name}")
-        } else if self.module.functions.iter().any(|fun| fun.name == name && fun.is_extern) {
-            crate::loader::extern_link_name(name).to_string()
+        } else if let Some(fun) = self.module.functions.iter().find(|fun| fun.name == name && fun.is_extern) {
+            fun.link_name.clone().unwrap_or_else(|| crate::loader::extern_link_name(name).to_string())
+        } else if let Some(fun) = self.module.functions.iter().find(|fun| fun.name == name && fun.is_c_abi) {
+            fun.export_name.clone().unwrap_or_else(|| fun.name.clone())
         } else {
             format!("isurus_fn_{name}")
         }

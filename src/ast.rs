@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Span {
     pub file_id: u32,
     pub line: usize,
@@ -18,6 +18,22 @@ pub enum Type {
     Str,
     Unit,
     Ptr,
+    PtrT(Box<Type>),
+    MutPtrT(Box<Type>),
+    CStr,
+    CInt,
+    CUInt,
+    CLong,
+    CULong,
+    CShort,
+    CUShort,
+    CChar,
+    CUChar,
+    CSize,
+    CSSize,
+    CFloat,
+    CDouble,
+    CVoid,
     Bytes(usize),
     Tensor(Box<Type>, Vec<usize>),
     Secret(Box<Type>),
@@ -50,6 +66,22 @@ impl Type {
             Type::Str => "str".to_string(),
             Type::Unit => "unit".to_string(),
             Type::Ptr => "ptr".to_string(),
+            Type::PtrT(inner) => format!("Ptr[{}]", inner.display()),
+            Type::MutPtrT(inner) => format!("MutPtr[{}]", inner.display()),
+            Type::CStr => "c_str".to_string(),
+            Type::CInt => "c_int".to_string(),
+            Type::CUInt => "c_uint".to_string(),
+            Type::CLong => "c_long".to_string(),
+            Type::CULong => "c_ulong".to_string(),
+            Type::CShort => "c_short".to_string(),
+            Type::CUShort => "c_ushort".to_string(),
+            Type::CChar => "c_char".to_string(),
+            Type::CUChar => "c_uchar".to_string(),
+            Type::CSize => "c_size".to_string(),
+            Type::CSSize => "c_ssize".to_string(),
+            Type::CFloat => "c_float".to_string(),
+            Type::CDouble => "c_double".to_string(),
+            Type::CVoid => "c_void".to_string(),
             Type::Bytes(n) => format!("bytes[{}]", n),
             Type::Tensor(elem, dims) => {
                 let ds: Vec<String> = dims.iter().map(|d| d.to_string()).collect();
@@ -95,6 +127,22 @@ impl Type {
             Type::Str => "str".to_string(),
             Type::Unit => "unit".to_string(),
             Type::Ptr => "ptr".to_string(),
+            Type::PtrT(inner) => format!("ptrt_{}", inner.c_mangled()),
+            Type::MutPtrT(inner) => format!("mutptrt_{}", inner.c_mangled()),
+            Type::CStr => "c_str".to_string(),
+            Type::CInt => "c_int".to_string(),
+            Type::CUInt => "c_uint".to_string(),
+            Type::CLong => "c_long".to_string(),
+            Type::CULong => "c_ulong".to_string(),
+            Type::CShort => "c_short".to_string(),
+            Type::CUShort => "c_ushort".to_string(),
+            Type::CChar => "c_char".to_string(),
+            Type::CUChar => "c_uchar".to_string(),
+            Type::CSize => "c_size".to_string(),
+            Type::CSSize => "c_ssize".to_string(),
+            Type::CFloat => "c_float".to_string(),
+            Type::CDouble => "c_double".to_string(),
+            Type::CVoid => "c_void".to_string(),
             Type::Bytes(n) => format!("bytes_{}", n),
             Type::Tensor(elem, dims) => {
                 let ds: Vec<String> = dims.iter().map(|d| d.to_string()).collect();
@@ -160,6 +208,27 @@ impl Type {
             _ => None,
         }
     }
+
+    pub fn is_c_int(&self) -> bool {
+        matches!(
+            self,
+            Type::CInt | Type::CUInt | Type::CLong | Type::CULong
+                | Type::CShort | Type::CUShort | Type::CChar | Type::CUChar
+                | Type::CSize | Type::CSSize
+        )
+    }
+
+    pub fn is_c_float(&self) -> bool {
+        matches!(self, Type::CFloat | Type::CDouble)
+    }
+
+    pub fn is_c_numeric(&self) -> bool {
+        self.is_c_int() || self.is_c_float()
+    }
+
+    pub fn is_ffi_ptr(&self) -> bool {
+        matches!(self, Type::Ptr | Type::PtrT(_) | Type::MutPtrT(_) | Type::CStr)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -184,10 +253,27 @@ pub struct ImplDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LinkSpec {
+    pub lib: Option<String>,
+    pub header: Option<String>,
+    pub framework: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueTypeDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct Module {
     pub name: String,
     pub imports: Vec<ImportDecl>,
+    pub opaque_types: Vec<OpaqueTypeDecl>,
+    pub links: Vec<LinkSpec>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
     pub traits: Vec<TraitDecl>,
@@ -205,13 +291,18 @@ pub struct FieldDecl {
 #[derive(Debug, Clone, Default)]
 pub struct ItemAttrs {
     pub is_no_heap: bool,
+    pub is_repr_c: bool,
     pub derives: Vec<String>,
+    pub link: Option<LinkSpec>,
+    pub link_name: Option<String>,
+    pub export_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct StructDecl {
     pub is_pub: bool,
     pub is_linear: bool,
+    pub is_repr_c: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub type_param_bounds: Vec<(String, Vec<String>)>,
@@ -230,6 +321,7 @@ pub struct VariantDecl {
 #[derive(Debug, Clone)]
 pub struct EnumDecl {
     pub is_pub: bool,
+    pub is_repr_c: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub type_param_bounds: Vec<(String, Vec<String>)>,
@@ -264,8 +356,13 @@ pub struct PreContract {
 pub struct FnDecl {
     pub is_pub: bool,
     pub is_extern: bool,
+    pub is_c_abi: bool,
+    pub is_variadic: bool,
     pub is_no_heap: bool,
     pub is_async: bool,
+    pub link: Option<LinkSpec>,
+    pub link_name: Option<String>,
+    pub export_name: Option<String>,
     pub name: String,
     pub type_params: Vec<String>,
     pub type_param_bounds: Vec<(String, Vec<String>)>,
@@ -541,6 +638,10 @@ pub enum ExprKind {
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
+    },
+    Cast {
+        expr: Box<Expr>,
+        target_ty: Type,
     },
     Binary {
         op: BinOp,

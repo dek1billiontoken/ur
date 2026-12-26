@@ -1,0 +1,125 @@
+mod ffi_pkg_test
+
+use isurus_ffi
+
+fn test_null_checks() -> i64
+    uses []
+{
+    if !ptr_is_null(0) {
+        return 1
+    }
+    if ptr_is_non_null(0) {
+        return 2
+    }
+    let res: Result[CheckedPtr, FfiError] = require_non_null(0, "test")
+    match res {
+        Ok(_) => return 3,
+        Err(e) => {
+            if ffi_error_code(e) != -1 {
+                return 4
+            }
+        }
+    }
+    return 0
+}
+
+fn test_cstring_validation() -> i64
+    uses [FFI("c")]
+{
+    let ok_res: Result[CString, FfiError] = cstring_new("hello")
+    match ok_res {
+        Err(_) => return 10,
+        Ok(cs) => {
+            if cstring_len(cs) != 5 {
+                return 11
+            }
+            if cstring_is_empty(cs) {
+                return 12
+            }
+            if strlen(cstring_as_ptr(cs)) != 5 {
+                return 13
+            }
+        }
+    }
+    let empty_res: Result[CString, FfiError] = cstring_new("")
+    match empty_res {
+        Err(_) => return 14,
+        Ok(cs) => {
+            if !cstring_is_empty(cs) {
+                return 15
+            }
+        }
+    }
+    let nul_res: Result[CStr, FfiError] = cstr_from_raw(0)
+    match nul_res {
+        Ok(_) => return 16,
+        Err(_) => {}
+    }
+    return 0
+}
+
+fn test_errno_formatting() -> i64
+    uses [FFI("c")]
+{
+    clear_errno()
+    if last_errno() != 0 {
+        return 20
+    }
+    let msg: str = errno_message(2) // ENOENT
+    if str_len(msg) == 0 {
+        return 21
+    }
+    let ok_rc: Result[i32, FfiError] = check_c_int(0, "noop")
+    match ok_rc {
+        Err(_) => return 22,
+        Ok(v) => {
+            if v != 0 {
+                return 23
+            }
+        }
+    }
+    return 0
+}
+
+fn test_dynlib_load_libz() -> i64
+    uses [FFI("dl"), FFI("c")]
+{
+    let lib_res: Result[DynLib, FfiError] = dl_open_lazy("libz.so.1")
+    match lib_res {
+        Err(_) => return 30,
+        Ok(lib) => {
+            if !dl_is_open(lib) {
+                return 31
+            }
+            let sym_res: Result[CheckedPtr, FfiError] = dl_sym(lib, "zlibVersion")
+            match sym_res {
+                Err(_) => return 32,
+                Ok(sym) => {
+                    if ptr_is_null(checked_ptr_raw(sym)) {
+                        return 33
+                    }
+                }
+            }
+            let close_res: Result[unit, FfiError] = dl_close(lib)
+            match close_res {
+                Err(_) => return 34,
+                Ok(_) => {}
+            }
+        }
+    }
+    return 0
+}
+
+pub fn main() -> i64
+    uses [FFI("c"), FFI("dl")]
+{
+    let r1: i64 = test_null_checks()
+    if r1 != 0 { return r1 }
+    let r2: i64 = test_cstring_validation()
+    if r2 != 0 { return r2 }
+    let r3: i64 = test_errno_formatting()
+    if r3 != 0 { return r3 }
+    let r4: i64 = test_dynlib_load_libz()
+    if r4 != 0 { return r4 }
+    return 0
+}

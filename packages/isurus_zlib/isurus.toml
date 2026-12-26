@@ -1,0 +1,14 @@
+[package]
+name = "isurus_zlib"
+version = "0.1.0"
+entry = "src/lib.isr"
+
+[policy]
+allow = ["FFI(\"z\")"]
+allow_ffi = ["z"]
+
+[native]
+native_id = "zlib"
+native_mode = "system_lib"
+native_link_libs = ["z"]
+native_min_cc = "any"

@@ -121,6 +121,8 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let mut opaque_types = Vec::new();
+        let mut links: Vec<LinkSpec> = Vec::new();
         let mut structs = Vec::new();
         let mut enums = Vec::new();
         let mut traits = Vec::new();
@@ -139,19 +141,41 @@ impl<'a> Parser<'a> {
             };
 
             match self.peek().kind {
+                TokenKind::Ident(ref s) if s == "opaque" => {
+                    self.advance();
+                    if let TokenKind::Ident(ref kw) = self.peek().kind {
+                        if kw == "type" {
+                            self.advance();
+                        } else {
+                            self.err(self.peek().span, "expected 'type' after 'opaque'");
+                        }
+                    } else {
+                        self.err(self.peek().span, "expected 'type' after 'opaque'");
+                    }
+                    if let Some((oname, ospan)) = self.expect_ident("opaque type name") {
+                        if self.peek().kind == TokenKind::Semi {
+                            self.advance();
+                        }
+                        opaque_types.push(OpaqueTypeDecl {
+                            is_pub,
+                            name: oname,
+                            span: ospan,
+                        });
+                    }
+                }
                 TokenKind::Ident(ref s) if s == "linear" => {
                     self.advance();
-                    if let Some(st) = self.parse_struct(is_pub, true, attrs.derives, span) {
+                    if let Some(st) = self.parse_struct(is_pub, true, attrs.is_repr_c, attrs.derives, span) {
                         structs.push(st);
                     }
                 }
                 TokenKind::Struct => {
-                    if let Some(s) = self.parse_struct(is_pub, false, attrs.derives, span) {
+                    if let Some(s) = self.parse_struct(is_pub, false, attrs.is_repr_c, attrs.derives, span) {
                         structs.push(s);
                     }
                 }
                 TokenKind::Enum => {
-                    if let Some(e) = self.parse_enum(is_pub, attrs.derives, span) {
+                    if let Some(e) = self.parse_enum(is_pub, attrs.is_repr_c, attrs.derives, span) {
                         enums.push(e);
                     }
                 }
@@ -160,8 +184,96 @@ impl<'a> Parser<'a> {
                         self.err(span, "#[derive(...)] is only supported on struct and enum declarations");
                     }
                     self.advance();
-                    if let Some(f) = self.parse_fn(is_pub, true, is_no_heap, false, false, span) {
-                        functions.push(f);
+                    if let Some(ref lk) = attrs.link {
+                        if !links.iter().any(|x| x.lib == lk.lib && x.header == lk.header && x.framework == lk.framework) {
+                            links.push(lk.clone());
+                        }
+                    }
+                    let mut is_c_abi = false;
+                    if let TokenKind::Str(ref abi) = self.peek().kind {
+                        let abi_s = abi.clone();
+                        let abi_sp = self.peek().span;
+                        self.advance();
+                        if abi_s == "C" || abi_s == "c" {
+                            is_c_abi = true;
+                        } else {
+                            self.err(abi_sp, format!("unsupported extern ABI '{}'; expected \"C\"", abi_s));
+                            is_c_abi = true;
+                        }
+                    }
+                    if is_c_abi && (self.peek().kind == TokenKind::LBrace || self.peek().kind == TokenKind::Uses) {
+                        let mut block_uses = Vec::new();
+                        if self.peek().kind == TokenKind::Uses {
+                            self.advance();
+                            self.expect(TokenKind::LBracket, "'['");
+                            while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
+                                if let Some(cap) = self.parse_capability() {
+                                    block_uses.push(cap);
+                                } else {
+                                    break;
+                                }
+                                if self.peek().kind == TokenKind::Comma {
+                                    self.advance();
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.expect(TokenKind::RBracket, "']'");
+                        }
+                        self.expect(TokenKind::LBrace, "'{'");
+                        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                            let fspan = self.peek().span;
+                            let fattrs = self.parse_item_attrs();
+                            let f_pub = if self.peek().kind == TokenKind::Pub {
+                                self.advance();
+                                true
+                            } else {
+                                is_pub
+                            };
+                            let merged_link = fattrs.link.clone().or_else(|| attrs.link.clone());
+                            if let Some(ref lk) = merged_link {
+                                if !links.iter().any(|x| x.lib == lk.lib && x.header == lk.header && x.framework == lk.framework) {
+                                    links.push(lk.clone());
+                                }
+                            }
+                            if let Some(mut f) = self.parse_fn_ext(
+                                f_pub,
+                                true,
+                                true,
+                                fattrs.is_no_heap || is_no_heap,
+                                false,
+                                false,
+                                merged_link,
+                                fattrs.link_name,
+                                fattrs.export_name,
+                                fspan,
+                            ) {
+                                for u in &block_uses {
+                                    if !f.uses.contains(u) {
+                                        f.uses.push(u.clone());
+                                    }
+                                }
+                                functions.push(f);
+                            } else {
+                                self.advance();
+                            }
+                        }
+                        self.expect(TokenKind::RBrace, "'}'");
+                    } else {
+                        if let Some(f) = self.parse_fn_ext(
+                            is_pub,
+                            true,
+                            is_c_abi,
+                            is_no_heap,
+                            false,
+                            is_c_abi,
+                            attrs.link,
+                            attrs.link_name,
+                            attrs.export_name,
+                            span,
+                        ) {
+                            functions.push(f);
+                        }
                     }
                 }
                 TokenKind::Ident(ref s) if s == "trait" => {
@@ -220,6 +332,8 @@ impl<'a> Parser<'a> {
         Module {
             name,
             imports,
+            opaque_types,
+            links,
             structs,
             enums,
             traits,
@@ -245,30 +359,93 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::RParen, "')'");
     }
 
+    fn parse_link_args(&mut self, span: Span) -> LinkSpec {
+        let mut spec = LinkSpec { span, ..Default::default() };
+        self.expect(TokenKind::LParen, "'('");
+        while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+            if let TokenKind::Str(s) = self.peek().kind.clone() {
+                self.advance();
+                spec.lib = Some(s);
+            } else if let Some((key, _)) = self.expect_ident("link attribute key") {
+                self.expect(TokenKind::Eq, "'='");
+                if let TokenKind::Str(val) = self.peek().kind.clone() {
+                    self.advance();
+                    match key.as_str() {
+                        "lib" | "name" => spec.lib = Some(val),
+                        "header" => spec.header = Some(val),
+                        "framework" => spec.framework = Some(val),
+                        other => self.err(span, format!("unknown #[link(...)] key '{}'", other)),
+                    }
+                } else {
+                    self.err(self.peek().span, "expected string literal value in #[link(...)]");
+                    break;
+                }
+            } else {
+                break;
+            }
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, "')'");
+        spec
+    }
+
+    fn parse_attr_body(&mut self, attr: &str, span: Span, attrs: &mut ItemAttrs) {
+        if crate::no_heap::is_no_heap_attr(attr) {
+            attrs.is_no_heap = true;
+        } else if attr == "derive" && self.peek().kind == TokenKind::LParen {
+            self.parse_derive_args(&mut attrs.derives);
+        } else if attr == "repr" && self.peek().kind == TokenKind::LParen {
+            self.advance();
+            if let Some((rname, rspan)) = self.expect_ident("repr name") {
+                if rname == "C" {
+                    attrs.is_repr_c = true;
+                } else {
+                    self.err(rspan, format!("unsupported #[repr({})]; expected #[repr(C)]", rname));
+                }
+            }
+            self.expect(TokenKind::RParen, "')'");
+        } else if attr == "link" && self.peek().kind == TokenKind::LParen {
+            attrs.link = Some(self.parse_link_args(span));
+        } else if attr == "link_name" && self.peek().kind == TokenKind::Eq {
+            self.advance();
+            if let TokenKind::Str(val) = self.peek().kind.clone() {
+                self.advance();
+                attrs.link_name = Some(val);
+            } else {
+                self.err(self.peek().span, "expected string literal after link_name =");
+            }
+        } else if attr == "export_name" && self.peek().kind == TokenKind::Eq {
+            self.advance();
+            if let TokenKind::Str(val) = self.peek().kind.clone() {
+                self.advance();
+                attrs.export_name = Some(val);
+            } else {
+                self.err(self.peek().span, "expected string literal after export_name =");
+            }
+        }
+    }
+
     fn parse_item_attrs(&mut self) -> ItemAttrs {
         let mut attrs = ItemAttrs::default();
         loop {
+            let span = self.peek().span;
             match self.peek().kind {
                 TokenKind::Hash if self.peek_next().kind == TokenKind::LBracket => {
-                    self.advance(); // '#'
-                    self.advance(); // '['
+                    self.advance();
+                    self.advance();
                     if let Some((attr, _)) = self.expect_ident("attribute name") {
-                        if crate::no_heap::is_no_heap_attr(&attr) {
-                            attrs.is_no_heap = true;
-                        } else if attr == "derive" && self.peek().kind == TokenKind::LParen {
-                            self.parse_derive_args(&mut attrs.derives);
-                        }
+                        self.parse_attr_body(&attr, span, &mut attrs);
                     }
                     self.expect(TokenKind::RBracket, "']'");
                 }
                 TokenKind::At => {
-                    self.advance(); // '@'
+                    self.advance();
                     if let Some((attr, _)) = self.expect_ident("attribute name") {
-                        if crate::no_heap::is_no_heap_attr(&attr) {
-                            attrs.is_no_heap = true;
-                        } else if attr == "derive" && self.peek().kind == TokenKind::LParen {
-                            self.parse_derive_args(&mut attrs.derives);
-                        }
+                        self.parse_attr_body(&attr, span, &mut attrs);
                     }
                 }
                 _ => break,
@@ -399,6 +576,7 @@ impl<'a> Parser<'a> {
         &mut self,
         is_pub: bool,
         is_linear: bool,
+        is_repr_c: bool,
         derives: Vec<String>,
         span: Span,
     ) -> Option<StructDecl> {
@@ -432,6 +610,7 @@ impl<'a> Parser<'a> {
         Some(StructDecl {
             is_pub,
             is_linear,
+            is_repr_c,
             name,
             type_params,
             type_param_bounds,
@@ -441,7 +620,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_enum(&mut self, is_pub: bool, derives: Vec<String>, span: Span) -> Option<EnumDecl> {
+    fn parse_enum(&mut self, is_pub: bool, is_repr_c: bool, derives: Vec<String>, span: Span) -> Option<EnumDecl> {
         self.expect(TokenKind::Enum, "'enum'");
         let (name, _) = self.expect_ident("enum name")?;
         let (type_params, type_param_bounds) = self.parse_type_params();
@@ -471,6 +650,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::RBrace, "'}'");
         Some(EnumDecl {
             is_pub,
+            is_repr_c,
             name,
             type_params,
             type_param_bounds,
@@ -543,6 +723,32 @@ impl<'a> Parser<'a> {
                 "str" => Some(Type::Str),
                 "unit" => Some(Type::Unit),
                 "ptr" => Some(Type::Ptr),
+                "Ptr" => {
+                    self.expect(TokenKind::LBracket, "'[' after 'Ptr'");
+                    let inner = self.parse_type().unwrap_or(Type::CVoid);
+                    self.expect(TokenKind::RBracket, "']'");
+                    Some(Type::PtrT(Box::new(inner)))
+                }
+                "MutPtr" => {
+                    self.expect(TokenKind::LBracket, "'[' after 'MutPtr'");
+                    let inner = self.parse_type().unwrap_or(Type::CVoid);
+                    self.expect(TokenKind::RBracket, "']'");
+                    Some(Type::MutPtrT(Box::new(inner)))
+                }
+                "c_str" => Some(Type::CStr),
+                "c_int" => Some(Type::CInt),
+                "c_uint" => Some(Type::CUInt),
+                "c_long" => Some(Type::CLong),
+                "c_ulong" => Some(Type::CULong),
+                "c_short" => Some(Type::CShort),
+                "c_ushort" => Some(Type::CUShort),
+                "c_char" => Some(Type::CChar),
+                "c_uchar" => Some(Type::CUChar),
+                "c_size" => Some(Type::CSize),
+                "c_ssize" => Some(Type::CSSize),
+                "c_float" => Some(Type::CFloat),
+                "c_double" => Some(Type::CDouble),
+                "c_void" => Some(Type::CVoid),
                 "tensor" => {
                     self.expect(TokenKind::LBracket, "'[' after 'tensor'");
                     let elem = self.parse_type().unwrap_or(Type::F32);
@@ -723,6 +929,23 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_fn(&mut self, is_pub: bool, is_extern: bool, is_no_heap: bool, is_async: bool, allow_default_body: bool, span: Span) -> Option<FnDecl> {
+        self.parse_fn_ext(is_pub, is_extern, false, is_no_heap, is_async, allow_default_body, None, None, None, span)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_fn_ext(
+        &mut self,
+        is_pub: bool,
+        is_extern: bool,
+        is_c_abi: bool,
+        is_no_heap: bool,
+        is_async: bool,
+        allow_default_body: bool,
+        link: Option<LinkSpec>,
+        link_name: Option<String>,
+        export_name: Option<String>,
+        span: Span,
+    ) -> Option<FnDecl> {
         if !self.expect(TokenKind::Fn, "'fn'") {
             return None;
         }
@@ -767,7 +990,20 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LParen, "'('");
 
         let mut params = Vec::new();
+        let mut is_variadic = false;
         while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+            if self.peek().kind == TokenKind::DotDotDot {
+                let vspan = self.peek().span;
+                self.advance();
+                if !is_extern {
+                    self.err(vspan, "variadic '...' parameters are only allowed in extern \"C\" function declarations");
+                }
+                is_variadic = true;
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                }
+                break;
+            }
             let (pname, pspan) = self.expect_ident("parameter name")?;
             self.expect(TokenKind::Colon, "':'");
             let ty = self.parse_type().unwrap_or(Type::I64);
@@ -855,7 +1091,9 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let (is_extern, body) = if is_extern {
+        let (is_extern, body) = if is_extern && allow_default_body && self.peek().kind == TokenKind::LBrace {
+            (false, self.parse_block()?)
+        } else if is_extern {
             if self.peek().kind == TokenKind::Semi {
                 self.advance();
             }
@@ -876,8 +1114,13 @@ impl<'a> Parser<'a> {
         Some(FnDecl {
             is_pub,
             is_extern,
+            is_c_abi,
+            is_variadic,
             is_no_heap,
             is_async,
+            link,
+            link_name,
+            export_name,
             name,
             type_params,
             type_param_bounds,
@@ -1596,8 +1839,25 @@ impl<'a> Parser<'a> {
         Some(left)
     }
 
+    fn parse_cast(&mut self) -> Option<Expr> {
+        let mut expr = self.parse_unary()?;
+        while matches!(&self.peek().kind, TokenKind::Ident(s) if s == "as") {
+            let sp = self.peek().span;
+            self.advance();
+            let target_ty = self.parse_type()?;
+            expr = Expr {
+                kind: ExprKind::Cast {
+                    expr: Box::new(expr),
+                    target_ty,
+                },
+                span: sp,
+            };
+        }
+        Some(expr)
+    }
+
     fn parse_mul(&mut self) -> Option<Expr> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_cast()?;
         loop {
             let op = match self.peek().kind {
                 TokenKind::Star => BinOp::Mul,
@@ -1607,7 +1867,7 @@ impl<'a> Parser<'a> {
             };
             let sp = self.peek().span;
             self.advance();
-            let right = self.parse_unary()?;
+            let right = self.parse_cast()?;
             left = Expr {
                 kind: ExprKind::Binary {
                     op,
@@ -2336,6 +2596,7 @@ fn postfix_base_to_string(expr: &Expr) -> String {
     match &expr.kind {
         ExprKind::Binary { .. }
         | ExprKind::Unary { .. }
+        | ExprKind::Cast { .. }
         | ExprKind::MatchExpr { .. }
         | ExprKind::Closure { .. } => parenthesized(expr),
         _ => expr_to_string(expr),
@@ -2370,6 +2631,9 @@ pub fn expr_to_string(expr: &Expr) -> String {
             out
         }
         ExprKind::Ident(s) => s.clone(),
+        ExprKind::Cast { expr, target_ty } => {
+            format!("({} as {})", expr_to_string(expr), target_ty.display())
+        }
         ExprKind::Unary { op, expr } => {
             let sym = match op {
                 UnaryOp::Neg => "-",

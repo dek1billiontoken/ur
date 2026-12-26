@@ -1,0 +1,72 @@
+mod zlib_test
+
+use isurus_zlib
+
+fn test_version() -> i64
+    uses [FFI("z")]
+{
+    let ver: str = zlib_version()
+    if str_len(ver) == 0 {
+        return 1
+    }
+    return 0
+}
+
+fn test_checksums() -> i64
+    uses [FFI("z")]
+{
+    // Standard CRC-32 check value for ASCII "123456789" is 0xCBF43926 (3421780262)
+    let sample: str = "123456789"
+    let crc: u64 = crc32_bytes(sample as *const u8, 9)
+    if crc != 3421780262 {
+        return 10
+    }
+    // Standard Adler-32 check value for ASCII "Wikipedia" is 0x11E60398 (300286872)
+    let wiki: str = "Wikipedia"
+    let adl: u64 = adler32_bytes(wiki as *const u8, 9)
+    if adl != 300286872 {
+        return 11
+    }
+    // Empty CRC-32 seed is 0; empty Adler-32 seed is 1
+    if crc32_bytes(0, 0) != 0 {
+        return 12
+    }
+    if adler32_bytes(0, 0) != 1 {
+        return 13
+    }
+    return 0
+}
+
+fn test_compress_bound_and_errors() -> i64
+    uses [FFI("z")]
+{
+    let bound: u64 = compress_bound(1024)
+    if bound <= 1024 {
+        return 20
+    }
+    let bad_level: Result[u64, ZlibError] = compress_with_level(0, 0, 0, 0, 42)
+    match bad_level {
+        Ok(_) => return 21,
+        Err(e) => {
+            if zlib_error_code(e) != Z_STREAM_ERROR {
+                return 22
+            }
+        }
+    }
+    if str_len(zlib_error_message(Z_DATA_ERROR)) == 0 {
+        return 23
+    }
+    return 0
+}
+
+pub fn main() -> i64
+    uses [FFI("z")]
+{
+    let r1: i64 = test_version()
+    if r1 != 0 { return r1 }
+    let r2: i64 = test_checksums()
+    if r2 != 0 { return r2 }
+    let r3: i64 = test_compress_bound_and_errors()
+    if r3 != 0 { return r3 }
+    return 0
+}

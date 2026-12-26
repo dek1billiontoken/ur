@@ -104,6 +104,10 @@ fn subst_pattern(pat: &mut Pattern, subst: &HashMap<String, Type>) {
 
 fn subst_expr(expr: &mut Expr, subst: &HashMap<String, Type>) {
     match &mut expr.kind {
+        ExprKind::Cast { expr: inner, target_ty } => {
+            subst_expr(inner, subst);
+            *target_ty = subst_type(target_ty, subst);
+        }
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::Spawn(inner)
         | ExprKind::Await(inner) => subst_expr(inner, subst),
@@ -438,6 +442,7 @@ impl MonoCtx {
         self.out_structs.push(StructDecl {
             is_pub: gen_s.is_pub,
             is_linear: gen_s.is_linear,
+            is_repr_c: gen_s.is_repr_c,
             name: mangled.clone(),
             type_params: Vec::new(),
             type_param_bounds: Vec::new(),
@@ -493,6 +498,7 @@ impl MonoCtx {
         self.enum_variants.insert(mangled.clone(), vmap);
         self.out_enums.push(EnumDecl {
             is_pub: gen_e.is_pub,
+            is_repr_c: gen_e.is_repr_c,
             name: mangled.clone(),
             type_params: Vec::new(),
             type_param_bounds: Vec::new(),
@@ -646,6 +652,10 @@ impl MonoCtx {
 
     fn rewrite_expr(&mut self, expr: &mut Expr, env: &HashMap<String, Type>, expected_ty: Option<&Type>) {
         match &mut expr.kind {
+            ExprKind::Cast { expr: inner, target_ty } => {
+                self.rewrite_expr(inner, env, None);
+                *target_ty = self.resolve_type(target_ty);
+            }
             ExprKind::Unary { expr: inner, .. }
             | ExprKind::Spawn(inner)
             | ExprKind::Await(inner) => self.rewrite_expr(inner, env, None),
