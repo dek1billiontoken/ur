@@ -1142,6 +1142,7 @@ mod tests {
                     },
                     invariants: Vec::new(),
                     body: vec![Stmt::Assign {
+                        op: None,
                         name: "i".to_string(),
                         value: Expr {
                             kind: ExprKind::Binary {
@@ -1217,6 +1218,7 @@ mod tests {
                     },
                     invariants: Vec::new(),
                     body: vec![Stmt::Assign {
+                        op: None,
                         name: "i".to_string(),
                         value: Expr {
                             kind: ExprKind::Binary {
@@ -1313,6 +1315,7 @@ mod tests {
                     cond: bin(BinOp::Le, id("i", s(22, 1)), id("n", s(22, 2)), s(22, 0)),
                     invariants: Vec::new(),
                     body: vec![Stmt::Assign {
+                        op: None,
                         name: "i".to_string(),
                         value: bin(BinOp::Add, id("i", s(23, 1)), lit(1, s(23, 2)), inc_span),
                         span: s(23, 0),
@@ -1513,6 +1516,7 @@ mod tests {
                             span: s(50, 8),
                         },
                         Stmt::Assign {
+                            op: None,
                             name: "i".to_string(),
                             value: bin(BinOp::Add, id("i", s(50, 9)), lit(1, s(50, 10)), s(50, 11)),
                             span: s(50, 12),

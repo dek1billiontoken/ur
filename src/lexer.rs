@@ -74,6 +74,11 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    PlusEq,    // +=
+    MinusEq,   // -=
+    StarEq,    // *=
+    SlashEq,   // /=
+    PercentEq, // %=
     Amp,
     Pipe,
     Caret,
@@ -599,6 +604,11 @@ pub fn tokenize_with_comments(
             let pair = (ch, chars[i + 1]);
             let two = match pair {
                 ('-', '>') => Some(TokenKind::Arrow),
+                ('+', '=') => Some(TokenKind::PlusEq),
+                ('-', '=') => Some(TokenKind::MinusEq),
+                ('*', '=') => Some(TokenKind::StarEq),
+                ('/', '=') => Some(TokenKind::SlashEq),
+                ('%', '=') => Some(TokenKind::PercentEq),
                 ('=', '>') => Some(TokenKind::FatArrow),
                 ('=', '=') => Some(TokenKind::EqEq),
                 ('!', '=') => Some(TokenKind::BangEq),

@@ -21,6 +21,7 @@ mod fuzz;
 mod lexer;
 mod line_map;
 mod loader;
+mod lower;
 mod lockfile;
 mod lsp;
 mod lsp_v31_hints;

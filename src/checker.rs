@@ -3840,7 +3840,7 @@ impl<'a> FnChecker<'a> {
                 self.insert_var(name.clone(), final_ty, *mutable);
                 self.set_interval(name.clone(), iv);
             }
-            Stmt::Assign { name, value, span } => {
+            Stmt::Assign { name, value, span, .. } => {
                 let Some(info) = self.lookup_var(name) else {
                     self.err(
                         *span,
@@ -3880,6 +3880,7 @@ impl<'a> FnChecker<'a> {
                 fields,
                 value,
                 span,
+                ..
             } => {
                 let field_path = fields.join(".");
                 let Some(info) = self.lookup_var(object) else {
@@ -3954,7 +3955,7 @@ impl<'a> FnChecker<'a> {
                     }
                 }
             }
-            Stmt::IndexAssign { target, value, span } => {
+            Stmt::IndexAssign { target, value, span, .. } => {
                 let expected = self.check_place(target, "assign to an element of");
                 let Some(expected) = expected else {
                     let _ = self.check_expr(value, None);

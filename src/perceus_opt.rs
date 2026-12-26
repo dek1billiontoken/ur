@@ -1345,7 +1345,7 @@ fn analyze_block_reuse(
 
     for (i, stmt) in stmts.iter().enumerate() {
         match stmt {
-            Stmt::Assign { name, value, span } => {
+            Stmt::Assign { name, value, span, .. } => {
                 // Pattern 1: Self-overwrite `x = Alloc(...)` where `x` is owned and compatible.
                 if !borrowed_params.contains(name) {
                     if let (Some(var_shape), Some((alloc_shape, kind))) =
@@ -2091,6 +2091,7 @@ mod tests {
                     span: sp(3, 1),
                 },
                 Stmt::Assign {
+                    op: None,
                     name: "n".to_string(),
                     value: alloc_expr,
                     span: sp(5, 1),

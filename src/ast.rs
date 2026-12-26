@@ -488,12 +488,16 @@ pub enum Stmt {
     Assign {
         name: String,
         value: Expr,
+        /// `Some` for `x += e`; `value` is then `x + e`.
+        op: Option<BinOp>,
         span: Span,
     },
     FieldAssign {
         object: String,
         fields: Vec<String>,
         value: Expr,
+        /// `Some` for `s.f += e`; `value` is then `s.f + e`.
+        op: Option<BinOp>,
         span: Span,
     },
     /// `v[i] = x`, `grid[r][c] = x`, `s.items[i] = x`, `v[i].field = x`.
@@ -501,6 +505,9 @@ pub enum Stmt {
     IndexAssign {
         target: Expr,
         value: Expr,
+        /// `Some` for `v[i] += e`; `value` is then `v[i] + e`. `lower` has
+        /// already bound any index with side effects to a temporary.
+        op: Option<BinOp>,
         span: Span,
     },
     If {

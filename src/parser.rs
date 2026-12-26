@@ -3,6 +3,14 @@ use crate::diag::Diagnostic;
 use crate::lexer::{Token, TokenKind};
 
 pub fn parse_module(file: &str, tokens: &[Token]) -> Result<Module, Vec<Diagnostic>> {
+    let mut module = parse_surface(file, tokens)?;
+    crate::lower::lower_module(&mut module);
+    Ok(module)
+}
+
+/// Parses without lowering, so the module still mirrors the source text.
+/// Only tools that print source back, such as the formatter, want this.
+pub fn parse_surface(file: &str, tokens: &[Token]) -> Result<Module, Vec<Diagnostic>> {
     let mut p = Parser {
         file: file.to_string(),
         tokens,
@@ -1560,32 +1568,63 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Some(Stmt::Break { span: sp })
             }
-            TokenKind::Ident(name) if self.peek_next().kind == TokenKind::Eq => {
+            TokenKind::Ident(name)
+                if self.peek_next().kind == TokenKind::Eq
+                    || compound_op(&self.peek_next().kind).is_some() =>
+            {
                 self.advance();
-                self.advance();
-                let value = self.parse_expr()?;
+                let op_tok = self.advance().clone();
+                let op = compound_op(&op_tok.kind);
+                let mut value = self.parse_expr()?;
+                if let Some(op) = op {
+                    let place = Expr {
+                        kind: ExprKind::Ident(name.clone()),
+                        span: sp,
+                    };
+                    value = compound_value(op, place, value, op_tok.span);
+                }
                 Some(Stmt::Assign {
                     name,
                     value,
+                    op,
                     span: sp,
                 })
             }
             TokenKind::Ident(object) if self.looks_like_field_assign() => {
                 self.advance();
                 let mut fields = Vec::new();
+                let mut place = Expr {
+                    kind: ExprKind::Ident(object.clone()),
+                    span: sp,
+                };
                 while self.peek().kind == TokenKind::Dot {
-                    self.advance();
+                    let dot = self.advance().span;
                     let (field, _) = self.expect_ident("field name after '.'")?;
+                    place = Expr {
+                        kind: ExprKind::FieldAccess {
+                            object: Box::new(place),
+                            field: field.clone(),
+                        },
+                        span: dot,
+                    };
                     fields.push(field);
                 }
-                if !self.expect(TokenKind::Eq, "'=' after field path") {
+                let op_tok = self.peek().clone();
+                let op = compound_op(&op_tok.kind);
+                if op.is_some() {
+                    self.advance();
+                } else if !self.expect(TokenKind::Eq, "'=' after field path") {
                     return None;
                 }
-                let value = self.parse_expr()?;
+                let mut value = self.parse_expr()?;
+                if let Some(op) = op {
+                    value = compound_value(op, place, value, op_tok.span);
+                }
                 Some(Stmt::FieldAssign {
                     object,
                     fields,
                     value,
+                    op,
                     span: sp,
                 })
             }
@@ -1597,6 +1636,25 @@ impl<'a> Parser<'a> {
                     return Some(Stmt::IndexAssign {
                         target: expr,
                         value,
+                        op: None,
+                        span: sp,
+                    });
+                }
+                if let Some(op) = compound_op(&self.peek().kind) {
+                    let op_span = self.advance().span;
+                    let rhs = self.parse_expr()?;
+                    if !is_index_place(&expr) {
+                        self.err(
+                            op_span,
+                            "compound assignment needs a variable, field or element on the left",
+                        );
+                        return Some(Stmt::Expr { expr, span: sp });
+                    }
+                    let value = compound_value(op, expr.clone(), rhs, op_span);
+                    return Some(Stmt::IndexAssign {
+                        target: expr,
+                        value,
+                        op: Some(op),
                         span: sp,
                     });
                 }
@@ -1637,7 +1695,8 @@ impl<'a> Parser<'a> {
             saw_field = true;
             i += 2;
         }
-        saw_field && self.peek_at(i).kind == TokenKind::Eq
+        let next = &self.peek_at(i).kind;
+        saw_field && (*next == TokenKind::Eq || compound_op(next).is_some())
     }
 
     fn parse_expr(&mut self) -> Option<Expr> {
@@ -2609,6 +2668,28 @@ fn postfix_base_to_string(expr: &Expr) -> String {
         | ExprKind::MatchExpr { .. }
         | ExprKind::Closure { .. } => parenthesized(expr),
         _ => expr_to_string(expr),
+    }
+}
+
+fn compound_op(kind: &TokenKind) -> Option<BinOp> {
+    match kind {
+        TokenKind::PlusEq => Some(BinOp::Add),
+        TokenKind::MinusEq => Some(BinOp::Sub),
+        TokenKind::StarEq => Some(BinOp::Mul),
+        TokenKind::SlashEq => Some(BinOp::Div),
+        TokenKind::PercentEq => Some(BinOp::Mod),
+        _ => None,
+    }
+}
+
+fn compound_value(op: BinOp, place: Expr, rhs: Expr, span: Span) -> Expr {
+    Expr {
+        kind: ExprKind::Binary {
+            op,
+            left: Box::new(place),
+            right: Box::new(rhs),
+        },
+        span,
     }
 }
 

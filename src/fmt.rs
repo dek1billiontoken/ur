@@ -142,13 +142,18 @@ pub fn format_source_with_config(
 ) -> Result<String, String> {
     let (tokens, comments) = lexer::tokenize_with_comments("<source>", src)
         .map_err(|_| "the source has lexical errors".to_string())?;
+    // The caller's module has been lowered; print the one that mirrors the source.
+    let surface = parser::parse_surface("<source>", &tokens)
+        .map_err(|_| "the source has syntax errors".to_string())?;
+    debug_assert_eq!(surface.name, module.name);
+    let module = &surface;
     let formatted = Printer::new(&tokens, &comments, cfg).module(module);
 
     let unsupported = || "the formatter doesn't support some syntax in this file yet".to_string();
     let (formatted_tokens, formatted_comments) =
         lexer::tokenize_with_comments("<formatted>", &formatted).map_err(|_| unsupported())?;
     let again =
-        parser::parse_module("<formatted>", &formatted_tokens).map_err(|_| unsupported())?;
+        parser::parse_surface("<formatted>", &formatted_tokens).map_err(|_| unsupported())?;
 
     if cfg.sort_imports {
         let mut expected = module.clone();
@@ -886,27 +891,28 @@ impl<'a> Printer<'a> {
                     &format!("let {mut_kw}{name}{ty_ann} = {value}"),
                 );
             }
-            Stmt::Assign { name, value, .. } => {
-                let value = self.value(value, indent);
-                self.emit(out, indent, span.line, &format!("{name} = {value}"));
+            Stmt::Assign { name, value, op, .. } => {
+                let tail = self.assign_tail(value, *op, indent);
+                self.emit(out, indent, span.line, &format!("{name} {tail}"));
             }
-            Stmt::IndexAssign { target, value, .. } => {
+            Stmt::IndexAssign { target, value, op, .. } => {
                 let target = self.value(target, indent);
-                let value = self.value(value, indent);
-                self.emit(out, indent, span.line, &format!("{target} = {value}"));
+                let tail = self.assign_tail(value, *op, indent);
+                self.emit(out, indent, span.line, &format!("{target} {tail}"));
             }
             Stmt::FieldAssign {
                 object,
                 fields,
                 value,
+                op,
                 ..
             } => {
-                let value = self.value(value, indent);
+                let tail = self.assign_tail(value, *op, indent);
                 self.emit(
                     out,
                     indent,
                     span.line,
-                    &format!("{object}.{} = {value}", fields.join(".")),
+                    &format!("{object}.{} {tail}", fields.join(".")),
                 );
             }
             Stmt::If {
@@ -1119,6 +1125,16 @@ impl<'a> Printer<'a> {
         match expr.kind {
             ExprKind::Closure { .. } => self.closure(expr, indent),
             _ => fmt_expr(expr),
+        }
+    }
+
+    /// `= value`, or `op= rhs` for a compound assignment.
+    fn assign_tail(&mut self, value: &Expr, op: Option<BinOp>, indent: usize) -> String {
+        match (op, &value.kind) {
+            (Some(op), ExprKind::Binary { right, .. }) => {
+                format!("{}= {}", op.symbol(), self.value(right, indent))
+            }
+            _ => format!("= {}", self.value(value, indent)),
         }
     }
 

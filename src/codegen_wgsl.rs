@@ -912,6 +912,7 @@ mod tests {
                     iter: call("range", vec![uint(0), ident("n")]),
                     invariants: Vec::new(),
                     body: vec![Stmt::Assign {
+                        op: None,
                         name: "acc".to_string(),
                         value: bin(
                             BinOp::Add,
@@ -1028,6 +1029,7 @@ mod tests {
                             iter: call("range", vec![uint(0), ident("k")]),
                             invariants: Vec::new(),
                             body: vec![Stmt::Assign {
+                                op: None,
                                 name: "sum".to_string(),
                                 value: bin(
                                     BinOp::Add,

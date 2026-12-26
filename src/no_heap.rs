@@ -323,7 +323,7 @@ impl<'a> NoHeapChecker<'a> {
             Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } => {
                 self.check_expr(fn_name, value);
             }
-            Stmt::IndexAssign { target, value, span } => {
+            Stmt::IndexAssign { target, value, span, .. } => {
                 self.emit(
                     span.line,
                     span.col,
