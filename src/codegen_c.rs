@@ -1279,6 +1279,9 @@ impl<'a> CGen<'a> {
     }
 
     fn named_has_rc_inner(&self, name: &str, visited: &mut HashSet<String>) -> bool {
+        if self.type_graph.is_recursive(name) {
+            return true;
+        }
         if !visited.insert(name.to_string()) {
             return false;
         }
@@ -1336,6 +1339,84 @@ impl<'a> CGen<'a> {
             | Type::Uncertain(inner) => self.is_managed_ty(inner),
             Type::Res(ok, err) => self.is_managed_ty(ok) || self.is_managed_ty(err),
             _ => false,
+        }
+    }
+
+    /// The box type of the field (`is_field`) or enum payload of type `ty` in
+    /// `owner`, if that slot is stored behind one.
+    fn slot_box(&self, owner: &str, is_field: bool, ty: &Type) -> Option<String> {
+        self.type_graph
+            .is_boxed(owner, is_field, ty)
+            .then(|| format!("isurus_box_{}", ty.c_mangled()))
+    }
+
+    fn slot_ctype(&self, owner: &str, is_field: bool, ty: &Type) -> String {
+        self.slot_box(owner, is_field, ty)
+            .unwrap_or_else(|| self.c_type(ty))
+    }
+
+    /// Reads a slot. The result is borrowed from the value holding the slot.
+    fn slot_get(&self, owner: &str, is_field: bool, ty: &Type, slot: &str) -> String {
+        match self.slot_box(owner, is_field, ty) {
+            Some(b) => format!("{b}_get({slot})"),
+            None => slot.to_string(),
+        }
+    }
+
+    /// The value to store in a slot, given an owned value of its declared type.
+    fn slot_new(&self, owner: &str, is_field: bool, ty: &Type, value: String) -> String {
+        match self.slot_box(owner, is_field, ty) {
+            Some(b) => format!("{b}_new({value})"),
+            None => value,
+        }
+    }
+
+    /// The declared type of field `field` of struct `owner`.
+    fn field_ty(&self, owner: &str, field: &str) -> Option<Type> {
+        let s = self.structs.get(owner)?;
+        Some(s.fields.iter().find(|f| f.name == field)?.ty.clone())
+    }
+
+    /// The struct a value of type `ty` has the fields of.
+    fn struct_name_of(ty: &Type) -> Option<String> {
+        match ty {
+            Type::Named(n) => Some(n.clone()),
+            Type::GenericInst(_, _) => Some(ty.c_mangled()),
+            Type::Secret(i) | Type::Untrusted(i) | Type::Canary(i) | Type::Uncertain(i) => {
+                Self::struct_name_of(i)
+            }
+            _ => None,
+        }
+    }
+
+    /// Every boxed slot type in the module, once each, with the types that use
+    /// it in declaration order.
+    fn boxed_slot_types(&self) -> Vec<Type> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let fields = self.module.structs.iter().flat_map(|s| {
+            s.fields
+                .iter()
+                .map(move |f| (s.name.as_str(), true, &f.ty))
+        });
+        let payloads = self.module.enums.iter().flat_map(|e| {
+            e.variants
+                .iter()
+                .filter_map(move |v| v.payload.as_ref().map(|t| (e.name.as_str(), false, t)))
+        });
+        for (owner, is_field, ty) in fields.chain(payloads) {
+            if self.type_graph.is_boxed(owner, is_field, ty) && seen.insert(ty.c_mangled()) {
+                out.push(ty.clone());
+            }
+        }
+        out
+    }
+
+    /// The statement that releases a slot of a deep type.
+    fn release_slot(&self, owner: &str, is_field: bool, ty: &Type, slot: &str) -> Option<String> {
+        match self.slot_box(owner, is_field, ty) {
+            Some(b) => Some(format!("{b}_release({slot}, list);")),
+            None => self.release_stmt(ty, slot),
         }
     }
 
@@ -1713,6 +1794,32 @@ impl<'a> CGen<'a> {
             }
             _ => unreachable!("filtered by is_json_derive_mvp_struct/enum"),
         }
+    }
+
+    /// `emit_json_decode` for a field or payload, which may be boxed. A recursive
+    /// value is decoded whole or not at all, so nothing is left half built.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_json_decode_slot(
+        &mut self,
+        owner: &str,
+        is_field: bool,
+        ty: &Type,
+        target: &str,
+        label: &str,
+        depth: &str,
+        tmp: &str,
+    ) {
+        let Some(bx) = self.slot_box(owner, is_field, ty) else {
+            self.emit_json_decode(ty, target, label, "vs", "ve", depth, tmp);
+            return;
+        };
+        let ct = self.c_type(ty);
+        self.out.push_str(&format!(
+            "    {{\n    {ct} {tmp}_slot;\n    memset(&{tmp}_slot, 0, sizeof({tmp}_slot));\n"
+        ));
+        self.emit_json_decode(ty, &format!("{tmp}_slot"), label, "vs", "ve", depth, tmp);
+        self.out
+            .push_str(&format!("    {target} = {bx}_new({tmp}_slot);\n    }}\n"));
     }
 
     fn emit_json_decode(
@@ -2431,10 +2538,12 @@ impl<'a> CGen<'a> {
                 self.out.push_str("    bool eq = true;\n");
                 for field in &s.fields {
                     self.out.push_str("    if (eq) {\n");
+                    let a = format!("a.{}", field.name);
+                    let b = format!("b.{}", field.name);
                     self.emit_eq_check_into(
                         &field.ty,
-                        &format!("a.{}", field.name),
-                        &format!("b.{}", field.name),
+                        &self.slot_get(&s.name, true, &field.ty, &a),
+                        &self.slot_get(&s.name, true, &field.ty, &b),
                         "eq",
                         "        ",
                     );
@@ -2458,10 +2567,12 @@ impl<'a> CGen<'a> {
                             "    case ISURUS_TAG_{}_{}: {{\n        bool eq = true;\n",
                             e.name, v.name,
                         ));
+                        let a = format!("a.data.{}", v.name);
+                        let b = format!("b.data.{}", v.name);
                         self.emit_eq_check_into(
                             pty,
-                            &format!("a.data.{}", v.name),
-                            &format!("b.data.{}", v.name),
+                            &self.slot_get(&e.name, false, pty, &a),
+                            &self.slot_get(&e.name, false, pty, &b),
                             "eq",
                             "        ",
                         );
@@ -2536,7 +2647,9 @@ impl<'a> CGen<'a> {
                         "    if (isurus_strbuf_push(sb, \"{prefix}\", {len}u) != 0) return -1;\n",
                         len = prefix.len(),
                     ));
-                    self.emit_debug_write(&field.ty, &format!("v.{}", field.name));
+                    let slot = format!("v.{}", field.name);
+                    let value = self.slot_get(&s.name, true, &field.ty, &slot);
+                    self.emit_debug_write(&field.ty, &value);
                 }
                 self.out.push_str(
                     "    return isurus_strbuf_push(sb, \" }\", 2u);\n}\n",
@@ -2583,7 +2696,9 @@ impl<'a> CGen<'a> {
                         "        if (isurus_strbuf_push(sb, \"{prefix}\", {len}u) != 0) return -1;\n",
                         len = prefix.len(),
                     ));
-                    self.emit_debug_write(pty, &format!("v.data.{}", v.name));
+                    let slot = format!("v.data.{}", v.name);
+                    let value = self.slot_get(&e.name, false, pty, &slot);
+                    self.emit_debug_write(pty, &value);
                     self.out.push_str(
                         "        return isurus_strbuf_push(sb, \")\", 1u);\n    }\n",
                     );
@@ -2744,7 +2859,9 @@ impl<'a> CGen<'a> {
                 self.out.push_str(&format!(
                     "    if (isurus_strbuf_push(sb, \"{prefix}\", {prefix_len}u) != 0) return -1;\n"
                 ));
-                self.emit_json_encode(&field.ty, &format!("v.{}", field.name));
+                let slot = format!("v.{}", field.name);
+                let value = self.slot_get(&s.name, true, &field.ty, &slot);
+                self.emit_json_encode(&field.ty, &value);
             }
             self.out.push_str(
                 "    return isurus_strbuf_push(sb, \"}\", 1u);\n}\n",
@@ -2795,12 +2912,12 @@ impl<'a> CGen<'a> {
                 self.out.push_str(&format!(
                     "    if (!isurus_jx_obj_find(raw, \"{fname}\", &vs, &ve)) {{ err_msg = \"missing field: {fname}\"; goto fail; }}\n"
                 ));
-                self.emit_json_decode(
+                self.emit_json_decode_slot(
+                    &s.name,
+                    true,
                     &field.ty,
                     &format!("out.{fname}"),
                     fname,
-                    "vs",
-                    "ve",
                     "depth + 1",
                     &format!("f{fname}"),
                 );
@@ -2811,7 +2928,7 @@ impl<'a> CGen<'a> {
                 if has_rc_cleanup {
                     for field in &s.fields {
                         if self.ty_needs_rc(&field.ty) {
-                            let fct = self.c_type(&field.ty);
+                            let fct = self.slot_ctype(&s.name, true, &field.ty);
                             self.out.push_str(&format!(
                                 "    {fct}_dec(out.{});\n",
                                 field.name
@@ -2873,7 +2990,9 @@ impl<'a> CGen<'a> {
                     self.out.push_str(
                         "            if (isurus_strbuf_push(sb, \":\", 1u) != 0) return -1;\n",
                     );
-                    self.emit_json_encode(pty, &format!("v.data.{vname}"));
+                    let slot = format!("v.data.{vname}");
+                    let value = self.slot_get(&e.name, false, pty, &slot);
+                    self.emit_json_encode(pty, &value);
                     self.out.push_str(
                         "            return isurus_strbuf_push(sb, \"}\", 1u);\n",
                     );
@@ -2976,12 +3095,12 @@ impl<'a> CGen<'a> {
                     "            out.tag = ISURUS_TAG_{}_{vname};\n",
                     e.name
                 ));
-                self.emit_json_decode(
+                self.emit_json_decode_slot(
+                    &e.name,
+                    false,
                     pty,
                     &format!("out.data.{vname}"),
                     vname,
-                    "vs",
-                    "ve",
                     "depth + 1",
                     &format!("v{vname}"),
                 );
@@ -3659,6 +3778,14 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             }
         }
 
+        // 1c. Boxes, which likewise only need their handle until the types are complete.
+        for t in &self.boxed_slot_types() {
+            self.out.push_str(&format!(
+                "ISURUS_DECLARE_BOX(isurus_box_{})\n",
+                t.c_mangled()
+            ));
+        }
+
         // 2. User structs (defer structs with Fn fields referencing user types until 3c)
         for s in self.pqc_structs {
             self.out.push_str("typedef struct {\n");
@@ -3782,14 +3909,20 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 let mut raw = Vec::new();
                 match item {
                     TypeDeclItem::Struct(s_idx) => {
-                        for f in &self.module.structs[s_idx].fields {
-                            collect_direct_c_deps(self, &f.ty, &mut raw);
+                        let s = &self.module.structs[s_idx];
+                        for f in &s.fields {
+                            if !self.type_graph.is_boxed(&s.name, true, &f.ty) {
+                                collect_direct_c_deps(self, &f.ty, &mut raw);
+                            }
                         }
                     }
                     TypeDeclItem::Enum(e_idx) => {
-                        for v in &self.module.enums[e_idx].variants {
+                        let e = &self.module.enums[e_idx];
+                        for v in &e.variants {
                             if let Some(pty) = &v.payload {
-                                collect_direct_c_deps(self, pty, &mut raw);
+                                if !self.type_graph.is_boxed(&e.name, false, pty) {
+                                    collect_direct_c_deps(self, pty, &mut raw);
+                                }
                             }
                         }
                     }
@@ -3893,8 +4026,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     };
                     for &fidx in &order {
                         let f = &s.fields[fidx];
-                        self.out
-                            .push_str(&format!("    {} {};\n", self.c_type(&f.ty), f.name));
+                        let ct = self.slot_ctype(&s.name, true, &f.ty);
+                        self.out.push_str(&format!("    {} {};\n", ct, f.name));
                     }
                     self.out
                         .push_str(&format!("}} isurus_struct_{};\n", s.name));
@@ -3934,11 +4067,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         for &vidx in &tag_order {
                             let v = &e.variants[vidx];
                             if let Some(pty) = &v.payload {
-                                self.out.push_str(&format!(
-                                    "        {} {};\n",
-                                    self.c_type(pty),
-                                    v.name
-                                ));
+                                let ct = self.slot_ctype(&e.name, false, pty);
+                                self.out
+                                    .push_str(&format!("        {} {};\n", ct, v.name));
                             }
                         }
                         self.out.push_str("    } data;\n");
@@ -3978,8 +4109,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             };
             for &idx in &order {
                 let f = &s.fields[idx];
-                self.out
-                    .push_str(&format!("    {} {};\n", self.c_type(&f.ty), f.name));
+                let ct = self.slot_ctype(&s.name, true, &f.ty);
+                self.out.push_str(&format!("    {} {};\n", ct, f.name));
             }
             self.out
                 .push_str(&format!("}} isurus_struct_{};\n", s.name));
@@ -4066,6 +4197,20 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             self.out.push('\n');
         }
 
+        // 4a. Box cells, now that every type they hold is complete.
+        for t in &self.boxed_slot_types() {
+            let inner = self.c_type(t);
+            let empty = if matches!(t, Type::Opt(_)) {
+                "ISURUS_BOX_IS_NONE"
+            } else {
+                "ISURUS_BOX_ALWAYS"
+            };
+            self.out.push_str(&format!(
+                "ISURUS_DEFINE_BOX(isurus_box_{}, {inner}, {inner}_release, {empty})\n",
+                t.c_mangled()
+            ));
+        }
+
         // 4b-1. Opt-in Perceus RC helper bodies for opt[T]/res[T, E] with managed
         // payloads. Emitted before the struct RC helpers so a struct containing
         // opt[T] can call opt[T]_inc/dec.
@@ -4101,7 +4246,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 .push_str(&format!("static inline {} {}_inc({} s) {{\n", ct, ct, ct));
             for field in &s.fields {
                 if self.ty_needs_rc(&field.ty) {
-                    let fct = self.c_type(&field.ty);
+                    let fct = self.slot_ctype(&s.name, true, &field.ty);
                     self.out
                         .push_str(&format!("    {}_inc(s.{});\n", fct, field.name));
                 }
@@ -4111,7 +4256,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 .push_str(&format!("static inline void {}_dec({} s) {{\n", ct, ct));
             for field in &s.fields {
                 if self.ty_needs_rc(&field.ty) {
-                    let fct = self.c_type(&field.ty);
+                    let fct = self.slot_ctype(&s.name, true, &field.ty);
                     self.out
                         .push_str(&format!("    {}_dec(s.{});\n", fct, field.name));
                 }
@@ -4122,7 +4267,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     "static inline void {ct}_release({ct} s, isurus_drop_node** list) {{\n"
                 ));
                 for field in &s.fields {
-                    if let Some(stmt) = self.release_stmt(&field.ty, &format!("s.{}", field.name)) {
+                    let slot = format!("s.{}", field.name);
+                    if let Some(stmt) = self.release_slot(&s.name, true, &field.ty, &slot) {
                         self.out.push_str(&format!("    {stmt}\n"));
                     }
                 }
@@ -4150,7 +4296,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             "    case ISURUS_TAG_{}_{}: {}_{op}(e.data.{}); break;\n",
                             e.name,
                             v.name,
-                            self.c_type(ty),
+                            self.slot_ctype(&e.name, false, ty),
                             v.name
                         ));
                     }
@@ -4163,7 +4309,11 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 ));
                 for v in &e.variants {
                     let value = format!("e.data.{}", v.name);
-                    if let Some(stmt) = v.payload.as_ref().and_then(|ty| self.release_stmt(ty, &value)) {
+                    if let Some(stmt) = v
+                        .payload
+                        .as_ref()
+                        .and_then(|ty| self.release_slot(&e.name, false, ty, &value))
+                    {
                         self.out.push_str(&format!(
                             "    case ISURUS_TAG_{}_{}: {stmt} break;\n",
                             e.name, v.name
@@ -5300,6 +5450,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 object,
                 fields,
                 value,
+                span,
                 ..
             } => {
                 let mut prelude = String::new();
@@ -5308,6 +5459,29 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 self.out.push_str(&prelude);
                 let target_c = format!("{}.{}", object, fields.join("."));
                 let val_ty = self.type_info.expr_types.get(&value.span).cloned();
+                let boxed = self
+                    .type_info
+                    .field_assign_owners
+                    .get(span)
+                    .zip(fields.last())
+                    .and_then(|(o, name)| {
+                        let ty = self.field_ty(o, name)?;
+                        Some((self.slot_box(o, true, &ty)?, ty))
+                    });
+                if let Some((bx, ty)) = boxed {
+                    let ct = self.c_type(&ty);
+                    let owned = if self.borrows(&value.kind) {
+                        format!("{ct}_inc({val_c})")
+                    } else {
+                        val_c
+                    };
+                    let tmp = self.fresh_tmp("next_box");
+                    self.out.push_str(&format!(
+                        "{pad}{{ {bx} {tmp} = {bx}_new({owned}); {bx}_dec({target_c}); {target_c} = {tmp}; }}\n"
+                    ));
+                    self.end_temp_drops(indent);
+                    return;
+                }
                 let rc_ct = val_ty
                     .filter(|t| self.is_managed_ty(t))
                     .map(|t| self.c_type(&t));
@@ -5369,7 +5543,22 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     }
                     _ => owned_c,
                 };
-                let ct = self.c_type(&place_ty);
+                let mut ct = self.c_type(&place_ty);
+                let mut owned_c = owned_c;
+                if let ExprKind::FieldAccess { object, field } = &target.kind {
+                    let owner = self
+                        .type_info
+                        .expr_types
+                        .get(&object.span)
+                        .and_then(Self::struct_name_of);
+                    if let Some(bx) = owner.and_then(|o| {
+                        let ty = self.field_ty(&o, field)?;
+                        self.slot_box(&o, true, &ty)
+                    }) {
+                        owned_c = format!("{bx}_new({owned_c})");
+                        ct = bx;
+                    }
+                }
                 let new_tmp = self.fresh_tmp("elem_new");
                 prelude.push_str(&format!("{pad}{ct} {new_tmp} = {owned_c};\n"));
                 let place = self.emit_place(target, &mut indices.into_iter(), indent, &mut prelude);
@@ -6609,12 +6798,12 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         .and_then(|e| e.variants.iter().find(|v| v.name == *variant))
                         .and_then(|v| v.payload.as_ref());
                     if let Some(t) = pty {
+                        let slot = format!("{val}.data.{variant}");
                         binds.push(format!(
-                            "{} {} = {}.data.{};",
+                            "{} {} = {};",
                             self.c_type(t),
                             bname,
-                            val,
-                            variant
+                            self.slot_get(enum_name, false, t, &slot)
                         ));
                     }
                 }
@@ -6632,7 +6821,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     .and_then(|e| e.variants.iter().find(|v| v.name == *variant))
                     .and_then(|v| v.payload.as_ref());
                 if let Some(t) = pty {
-                    let sub_val = format!("({}.data.{})", val, variant);
+                    let slot = format!("({}.data.{})", val, variant);
+                    let sub_val = self.slot_get(enum_name, false, t, &slot);
                     self.emit_pattern_check(inner, t, &sub_val, conds, binds);
                 }
             }
@@ -6640,7 +6830,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 if let Some(sdecl) = self.structs.get(name) {
                     for (fname, fpat) in fields {
                         if let Some(fdecl) = sdecl.fields.iter().find(|f| f.name == *fname) {
-                            let sub_val = format!("({}.{})", val, fname);
+                            let slot = format!("({}.{})", val, fname);
+                            let sub_val = self.slot_get(name, true, &fdecl.ty, &slot);
                             self.emit_pattern_check(fpat, &fdecl.ty, &sub_val, conds, binds);
                         }
                     }
@@ -7999,6 +8190,10 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         }
                         _ => vc,
                     };
+                    let init_c = match self.field_ty(name, fname) {
+                        Some(t) => self.slot_new(name, true, &t, init_c),
+                        None => init_c,
+                    };
                     inits.push(format!(".{} = {}", fname, init_c));
                 }
                 format!("((isurus_struct_{}){{ {} }})", name, inits.join(", "))
@@ -8018,6 +8213,15 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         }
                         _ => raw,
                     };
+                    let declared = self
+                        .enums
+                        .get(enum_name)
+                        .and_then(|e| e.variants.iter().find(|v| v.name == *variant))
+                        .and_then(|v| v.payload.clone());
+                    let pc = match declared {
+                        Some(t) => self.slot_new(enum_name, false, &t, pc),
+                        None => pc,
+                    };
                     format!(
                         "((isurus_enum_{}){{ .tag = ISURUS_TAG_{}_{}, .data = {{ .{} = {} }} }})",
                         enum_name, enum_name, variant, variant, pc
@@ -8031,7 +8235,16 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             ExprKind::FieldAccess { object, field } => {
                 let oc = self.emit_expr(object, f, indent, prelude);
                 let oc = self.maybe_materialize_temp(object, oc, indent, prelude);
-                format!("({}).{}", oc, field)
+                let slot = format!("({}).{}", oc, field);
+                let owner = self
+                    .type_info
+                    .expr_types
+                    .get(&object.span)
+                    .and_then(Self::struct_name_of);
+                match owner.and_then(|o| Some((self.field_ty(&o, field)?, o))) {
+                    Some((ty, o)) => self.slot_get(&o, true, &ty, &slot),
+                    None => slot,
+                }
             }
             ExprKind::MethodCall {
                 receiver,

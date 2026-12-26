@@ -2139,6 +2139,64 @@ static inline void isurus_depth_fail(const char* what, int limit) {
     exit(108);
 }
 
+/* A box holds a field or enum payload of a type that would otherwise contain
+ * itself. The cell is never written after it is built. A NULL box reads as the
+ * zero value, which is None for opt[T]. */
+#define ISURUS_BOX_ALWAYS(v) ((void)(v), 0)
+#define ISURUS_BOX_IS_NONE(v) (!(v).is_some)
+
+#define ISURUS_DECLARE_BOX(NAME) \
+    typedef struct NAME##_buf NAME##_buf; \
+    typedef NAME##_buf* NAME; \
+    static inline NAME NAME##_inc(NAME b); \
+    static inline void NAME##_release(NAME b, isurus_drop_node** list); \
+    static inline void NAME##_dec(NAME b);
+
+/* NAME##_new takes over the reference held by v; NAME##_get only borrows. */
+#define ISURUS_DEFINE_BOX(NAME, T, T_RELEASE, IS_EMPTY) \
+    struct NAME##_buf { \
+        isurus_drop_node drop; \
+        int64_t rc; \
+        T value; \
+    }; \
+    static inline NAME NAME##_new(T v) { \
+        NAME b; \
+        if (IS_EMPTY(v)) return NULL; \
+        b = (NAME)malloc(sizeof(NAME##_buf)); \
+        if (!b) isurus_oom(); \
+        b->rc = 1; \
+        b->value = v; \
+        (void)isurus_rc_add(&isurus_rc_live_allocs, 1); \
+        return b; \
+    } \
+    static inline T NAME##_get(NAME b) { \
+        T v; \
+        if (b) return b->value; \
+        memset(&v, 0, sizeof(v)); \
+        return v; \
+    } \
+    static inline NAME NAME##_inc(NAME b) { \
+        if (b) (void)isurus_rc_add(&b->rc, 1); \
+        return b; \
+    } \
+    static inline void NAME##_destroy(isurus_drop_node* node, isurus_drop_node** list) { \
+        NAME b = (NAME)node; \
+        T_RELEASE(b->value, list); \
+        free(b); \
+        (void)isurus_rc_add(&isurus_rc_live_allocs, -1); \
+    } \
+    static inline void NAME##_release(NAME b, isurus_drop_node** list) { \
+        if (!b || isurus_rc_add(&b->rc, -1) != 0) return; \
+        b->drop.destroy = NAME##_destroy; \
+        b->drop.next = *list; \
+        *list = &b->drop; \
+    } \
+    static inline void NAME##_dec(NAME b) { \
+        isurus_drop_node* list = NULL; \
+        NAME##_release(b, &list); \
+        isurus_drop_drain(&list); \
+    }
+
 /* Optional value template: opt[T] */
 #define ISURUS_DEFINE_OPT(NAME, T) \
     typedef struct { \

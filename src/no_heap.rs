@@ -152,7 +152,9 @@ fn check_named_type_heap(
     visited: &mut HashSet<String>,
 ) -> Option<String> {
     if !visited.insert(name.to_string()) {
-        return None;
+        // A type met again on its own path holds itself, through a `vec` or a
+        // box. Either way the value lives on the heap.
+        return Some(format!("`{name}` is a recursive type, stored on the heap"));
     }
     let result = if let Some(s) = structs.get(name) {
         s.fields.iter().find_map(|f| {

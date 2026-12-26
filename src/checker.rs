@@ -286,6 +286,8 @@ pub struct TypeInfo {
     pub for_val_types: HashMap<Span, Type>,
     pub resolved_methods: HashMap<(String, Span), String>,
     pub closure_captures: HashMap<Span, Vec<CaptureInfo>>,
+    /// For `a.b.c = x`, the struct that declares the last field, by statement.
+    pub field_assign_owners: HashMap<Span, String>,
 }
 
 fn subst_self_ty(ty: &Type, target: &Type) -> Type {
@@ -3960,6 +3962,7 @@ impl<'a> FnChecker<'a> {
                         let _ = self.check_expr(value, None);
                         return;
                     };
+                    self.type_info.field_assign_owners.insert(*span, sname.clone());
                     let Some(fdecl) = sdecl.fields.iter().find(|f| f.name == *field) else {
                         self.err(
                             *span,
@@ -5208,27 +5211,36 @@ impl<'a> FnChecker<'a> {
     }
 
     fn is_send_type(&self, ty: &Type) -> bool {
+        self.is_send_inner(ty, &mut HashSet::new())
+    }
+
+    /// `seen` holds the user types already being checked: a recursive type is
+    /// Send unless something else it holds is not.
+    fn is_send_inner(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
         match ty {
             Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit | Type::Bytes(_) => true,
             Type::Ptr | Type::PtrT(_) | Type::MutPtrT(_) | Type::CStr | Type::CVoid => false,
             Type::CInt | Type::CUInt | Type::CLong | Type::CULong | Type::CShort | Type::CUShort | Type::CChar | Type::CUChar | Type::CSize | Type::CSSize | Type::CFloat | Type::CDouble => true,
-            Type::Tensor(elem, _) => self.is_send_type(elem),
+            Type::Tensor(elem, _) => self.is_send_inner(elem, seen),
             Type::Vec(_) | Type::Iter(_) | Type::Map(_, _) => false,
-            Type::Chan(inner) => self.is_send_type(inner),
-            Type::Task(inner) => self.is_send_type(inner),
-            Type::Opt(inner) | Type::Secret(inner) | Type::Untrusted(inner) | Type::Canary(inner) | Type::Uncertain(inner) => self.is_send_type(inner),
+            Type::Chan(inner) => self.is_send_inner(inner, seen),
+            Type::Task(inner) => self.is_send_inner(inner, seen),
+            Type::Opt(inner) | Type::Secret(inner) | Type::Untrusted(inner) | Type::Canary(inner) | Type::Uncertain(inner) => self.is_send_inner(inner, seen),
             Type::Fn(_, _, _) => true,
-            Type::Res(ok, err) => self.is_send_type(ok) && self.is_send_type(err),
+            Type::Res(ok, err) => self.is_send_inner(ok, seen) && self.is_send_inner(err, seen),
             Type::Named(name) => {
+                if !seen.insert(name.clone()) {
+                    return true;
+                }
                 if let Some(sd) = self.structs.get(name) {
-                    sd.fields.iter().all(|fd| self.is_send_type(&fd.ty))
+                    sd.fields.iter().all(|fd| self.is_send_inner(&fd.ty, seen))
                 } else if let Some(ed) = self.enums.get(name) {
-                    ed.variants.iter().all(|vd| vd.payload.as_ref().map(|t| self.is_send_type(t)).unwrap_or(true))
+                    ed.variants.iter().all(|vd| vd.payload.as_ref().map(|t| self.is_send_inner(t, seen)).unwrap_or(true))
                 } else {
                     false
                 }
             }
-            Type::GenericInst(_, args) => args.iter().all(|a| self.is_send_type(a)),
+            Type::GenericInst(_, args) => args.iter().all(|a| self.is_send_inner(a, seen)),
             Type::DynTrait(_) => false,
         }
     }
@@ -9161,7 +9173,7 @@ fn check_type_cycles(
             Some(h) => format!(
                 "passes through {h}; a type may refer to itself only through vec[...] or map[K, ...] values"
             ),
-            None => "has no finite size, because no vec or map breaks it".to_string(),
+            None => "has no finite size, because every value would need another one inside it".to_string(),
         };
         diags.push(
             Diagnostic::new(
@@ -9171,7 +9183,9 @@ fn check_type_cycles(
                 c.span.col,
                 format!("cyclic type reference involving '{name}' and '{next}' {why}"),
             )
-            .with_patch(format!("put the reference in a vec, for example `vec[{next}]`")),
+            .with_patch(format!(
+                "put the reference in a vec, or make it optional, for example `opt[{next}]`"
+            )),
         );
     }
 }
