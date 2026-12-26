@@ -380,6 +380,54 @@ struct PgRows  { columns: vec[str], rows: vec[PgRow], affected: i64 }
 - `#[derive(Row)]` on a non-linear, non-generic struct generates `<S>_from_row(PgRow) -> res[S, str]`.
 - Sign-in is SCRAM-SHA-256 with server signature verification. MD5, cleartext and no authentication are each opt-in. Cleartext is never sent unencrypted off loopback.
 
+## Concurrent HTTP server (`httpd_serve`)
+
+An HTTP/1.1 server whose handler is written in Isurus and runs on several worker threads at once. `import http_server` gives the types and helpers. The module is built into the compiler (`packages/http_server/lib.isr`); a local `http_server.isr` or a dependency of that name replaces it.
+
+Built-ins, all `uses [Net.Listen]`:
+
+- `httpd_listen(host: str, port: i64) -> res[i64, str]` opens a listener. `host` is an IPv4 address or `"localhost"`; `""` means `127.0.0.1`. Port `0` picks a free port.
+- `httpd_port(server: i64) -> i64` returns the port, or `-1` for a handle that is not open.
+- `httpd_serve(server: i64, config: ServerConfig, handler: fn(Request) -> Response) -> res[i64, str]` serves until stopped, then returns the number of requests handled.
+- `httpd_stop(server: i64) -> bool` stops the server from any thread, including from its own handler. Called before `httpd_serve`, it makes `httpd_serve` return at once.
+
+Types:
+
+- `Request { method, path, query: untrusted[str], headers: vec[RequestHeader], body: untrusted[str] }`. `RequestHeader` holds an `untrusted[str]` name (lower-cased) and value. Passing any of them where a `str` is expected needs `trust(...)` (`E223_UNTRUSTED_SINK`).
+- `Response { status: i64, headers: vec[Header], body: str }`, `Header { name: str, value: str }`.
+- `ServerConfig`, from `server_config()`:
+
+| Field | Default | Allowed |
+| --- | --- | --- |
+| `workers` | 4 | 1..256 |
+| `max_connections` | 1024 | 1..65536 |
+| `max_header_bytes` | 16384 | 256..1048576 |
+| `max_body_bytes` | 1048576 | 0..1073741824 |
+| `header_timeout_ms` | 5000 | 1..3600000 |
+| `request_timeout_ms` | 10000 | 1..3600000 |
+| `idle_timeout_ms` | 30000 | 1..3600000 |
+| `write_timeout_ms` | 10000 | 1..3600000 |
+| `drain_timeout_ms` | 10000 | 0..3600000 |
+| `max_requests_per_connection` | 1000 | 1 or more |
+
+Helpers: `text_response`, `json_response`, `respond(status, content_type, body)`, `error_response(status, message)`, `bad_request(message)`, `with_header(resp, name, value)`, `request_header(req, name)`, `route(req, table)`, `path_param(hit, name)`, `route_error(hit)`.
+
+**The handler.** It must be a top-level function or a closure written in the call, so that what it captures can be checked. A closure that needs capabilities is written `fn(req: Request) -> Response uses [..] { .. }`. The caller of `httpd_serve` must declare every capability of the handler (`E204_MISSING_CAPABILITY`, `E221_CAPABILITY_SCOPE_EXCEEDED`), so `isurus audit` lists them. Captured values are shared by all workers: they must be `Send`, and must not be function values or linear values (`E215_NON_SEND_SPAWN_ARG`). Captured bindings are immutable. A `chan[T]` with one slot works as a lock around shared state.
+
+**Routing.** `route(req, table)` takes entries such as `"GET /users/:id"`. `RouteHit.index` is the matching entry, `-1` for no such path and `-2` for a path that does not take the method. `route_error(hit)` answers 404, or 405 with `Allow`. Paths are compared byte for byte, without percent-decoding. `HEAD` matches `GET` entries.
+
+**Connections.** One thread does all socket I/O without blocking; workers only run the handler. A slow or silent client holds a connection, never a worker. Keep-alive and pipelining are supported; pipelined requests are handled one at a time, in order. When `max_connections` is reached, the longest-idle connection is closed to make room.
+
+**Limits and refusals.** The headers must arrive within `header_timeout_ms` of the first byte, and the whole request within `request_timeout_ms`; later bytes do not extend either (408). Oversized headers or trailers, or more than 100 header lines, get 431. A body over `max_body_bytes` gets 413. The server answers 400 to a bare CR or LF, folded header lines, white space before a colon, a missing or repeated `Host` in HTTP/1.1, a repeated or non-numeric `Content-Length`, both `Content-Length` and `Transfer-Encoding`, `Transfer-Encoding` in HTTP/1.0, bad chunk framing, an absolute-form target, and a body that holds a NUL byte (`str` cannot carry one). A `Transfer-Encoding` other than `chunked` gets 501, another `Expect` than `100-continue` 417, another major or minor version 505. The connection is closed after any of these.
+
+**Replies.** A header name that is not a token, a header value with CR, LF or another control character, a `Content-Length` or `Transfer-Encoding` header set by the handler, or a status outside 200..599 turns the reply into a 500. The reason goes to stderr without the data.
+
+**Traps.** A trap in a handler (bounds, overflow, contract, `assert`) ends the whole process with its usual exit code. It is not turned into a 500. Unwinding one request would skip the reference-count releases and secret zeroing of its frames, and could leave a channel used as a lock taken for good.
+
+**Shutdown.** `httpd_stop`, SIGINT or SIGTERM (Ctrl+C or Ctrl+Break on Windows) close the listener and idle connections. Requests already arriving, queued or running are finished and answered with `Connection: close`, for up to `drain_timeout_ms`. A second signal stops waiting. If a handler is still running at the deadline, its client is cut off and `httpd_serve` returns `Err`; the thread cannot be killed, so return from `main` soon after. A handler's running time is not otherwise limited.
+
+**Not included.** TLS, HTTP/2, IPv6, streaming bodies, WebSocket upgrade. Memory for buffered bodies can reach `max_connections * max_body_bytes`. The Windows code is compiled with MinGW but has not been run.
+
 ## Diagnostic Error Code Catalog (`E2xx` Supplement)
 
 Implemented `E2xx_*` diagnostic codes present in `src/` that were not yet named in the sections above (source paths verified against `src/`):

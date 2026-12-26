@@ -111,6 +111,7 @@ print_i64(await t)     // 6
 | `clock_now_ms` | `() -> i64` | `Clock` |
 | `http_get`, `http_post` (รองรับ HTTP และ HTTPS/TLS) | `(str) -> res[str, str]` / `(str, str) -> res[str, str]` | `Net.Http` |
 | `http_serve_once`, `http_serve_n` | `(i64, str) -> res[str, str]` / `(i64, i64, str) -> res[i64, str]` | `Net.Listen` |
+| `httpd_listen`, `httpd_port`, `httpd_serve`, `httpd_stop` | concurrent HTTP server | `Net.Listen` |
 | `tcp_listen`, `tcp_listen_addr` | `(i64) -> i64` / `(str, i64) -> i64` (ผูก loopback หรือ IPv4 literal เช่น `0.0.0.0` สำหรับรับข้ามเครื่อง) | `Net.Listen` |
 | `proc_run`, `proc_status` | `(str) -> res[str, str]` / `(str) -> res[i64, str]` | `Proc` |
 | `str_len`, `str_concat`, `str_contains`, `str_trim`, `str_eq`, `str_starts_with`, `str_slice` | ฟังก์ชันจัดการสตริงแบบบริสุทธิ์ | pure |
@@ -177,6 +178,49 @@ struct PgRows  { columns: vec[str], rows: vec[PgRow], affected: i64 }
 **Policy** `[policy].allow_hosts` มีผลกับโฮสต์ของ `pg_pool` และตอนนี้มีผลกับ `pg_query` ด้วย
 
 **ข้อจำกัด** ไม่มี Unix socket, `COPY`, `LISTEN`/`NOTIFY` หรือค่าแบบ binary การค้นหาชื่อโฮสต์ไม่อยู่ใน `connect_ms` ถ้าโปรแกรมมีฟังก์ชัน `pg_*` หรือชนิด `Pg*` ชื่อเดียวกัน ของโปรแกรมจะถูกใช้แทน
+
+## เซิร์ฟเวอร์ HTTP
+
+`httpd_serve` รัน handler ที่เขียนด้วย Isurus บนหลาย worker thread พร้อมกัน
+
+```isurus
+import http_server
+
+fn api(req: Request) -> Response {
+    let mut routes: vec[str] = vec[str]()
+    routes.push("GET /users/:id")
+    let hit = route(req, routes)
+    if hit.index < 0 {
+        return route_error(hit)
+    }
+    match path_param(hit, "id") {
+        Some(id) => return text_response(200, trust(id)),
+        None => return bad_request("no id"),
+    }
+}
+
+fn main() uses [IO, Net.Listen] {
+    match httpd_listen("127.0.0.1", 8080) {
+        Ok(server) => {
+            let served = httpd_serve(server, server_config(), api)
+            match served {
+                Ok(n) => print(f"served {n}"),
+                Err(e) => print(e),
+            }
+        }
+        Err(e) => print(e),
+    }
+}
+```
+
+- ข้อมูลทุกอย่างใน `Request` มาจาก client และเป็น `untrusted[str]` ให้ใช้ `trust(...)` หลังตรวจสอบแล้ว
+- JSON: ถอดด้วยฟังก์ชันจาก derive และตอบ 400 เมื่อผิด: `match User_from_json(trust(req.body)) { Ok(u) => ..., Err(e) => return bad_request(e) }`
+- ฟังก์ชันที่เรียก `httpd_serve` ต้องประกาศ capability ของ handler ด้วย
+- closure ที่เป็น handler จับได้เฉพาะค่า `Send` ใช้ `chan[str]` หนึ่งช่องเป็นตัวล็อกข้อมูลร่วมได้
+- trap ใน handler จะจบทั้งโปรเซส ไม่ได้กลายเป็น 500
+- Ctrl+C, SIGTERM และ `httpd_stop(server)` จะรอให้ request ที่กำลังทำเสร็จก่อนแล้วจึงคืนค่า
+
+ดูตัวอย่างที่ `examples/v34_http_json_api.isr` และดูขีดจำกัดกับค่าเริ่มต้นใน `SPEC.md`
 
 ## รหัส Diagnostic
 

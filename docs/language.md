@@ -171,6 +171,7 @@ Every invariant must have type `bool` (`E202_TYPE_MISMATCH`) and must not depend
 | `proc_run` | `(str) -> res[str, str]` | `Proc` |
 | `proc_status` | `(str) -> res[i64, str]` | `Proc` |
 | `http_serve_once`, `http_serve_n` | `(i64, str) -> res[str, str]` / `(i64, i64, str) -> res[i64, str]` | `Net.Listen` |
+| `httpd_listen`, `httpd_port`, `httpd_serve`, `httpd_stop` | concurrent HTTP server | `Net.Listen` |
 | `tcp_listen`, `tcp_listen_addr` | `(i64) -> i64` / `(str, i64) -> i64` (bind loopback, or an explicit IPv4 literal such as `0.0.0.0`) | `Net.Listen` |
 | `str_len`, `str_concat`, `str_contains`, `str_trim`, `str_eq`, `str_starts_with`, `str_slice` | pure string utilities | pure |
 | `i64_to_str`, `i64_to_f64`, `f64_to_i64`, `f64_to_str`, `f64_abs` | pure numeric conversions & math | pure |
@@ -236,6 +237,49 @@ struct PgRows  { columns: vec[str], rows: vec[PgRow], affected: i64 }
 **Policy.** `[policy].allow_hosts` applies to the host of `pg_pool`, and now also of `pg_query`.
 
 **Limits.** No Unix sockets, no `COPY`, no `LISTEN`/`NOTIFY`, no binary values. Host name lookup is not covered by `connect_ms`. A program's own `pg_*` function or `Pg*` type with the same name wins over the built-in one.
+
+## HTTP server
+
+`httpd_serve` runs a handler written in Isurus on several worker threads.
+
+```isurus
+import http_server
+
+fn api(req: Request) -> Response {
+    let mut routes: vec[str] = vec[str]()
+    routes.push("GET /users/:id")
+    let hit = route(req, routes)
+    if hit.index < 0 {
+        return route_error(hit)
+    }
+    match path_param(hit, "id") {
+        Some(id) => return text_response(200, trust(id)),
+        None => return bad_request("no id"),
+    }
+}
+
+fn main() uses [IO, Net.Listen] {
+    match httpd_listen("127.0.0.1", 8080) {
+        Ok(server) => {
+            let served = httpd_serve(server, server_config(), api)
+            match served {
+                Ok(n) => print(f"served {n}"),
+                Err(e) => print(e),
+            }
+        }
+        Err(e) => print(e),
+    }
+}
+```
+
+- Everything in `Request` comes from the client and is `untrusted[str]`. Use `trust(...)` after checking it.
+- For JSON, decode with a derived function and answer 400 on failure: `match User_from_json(trust(req.body)) { Ok(u) => ..., Err(e) => return bad_request(e) }`.
+- The caller of `httpd_serve` must declare the handler's capabilities.
+- A closure handler may capture numbers, `str`, `vec`, `map`, channels and structs of them. A one-slot `chan[str]` works as a lock around shared data.
+- A trap in a handler ends the process. It does not become a 500.
+- Ctrl+C, SIGTERM and `httpd_stop(server)` finish running requests and return.
+
+See `examples/v34_http_json_api.isr` and `SPEC.md` for limits and defaults.
 
 ## Diagnostic codes
 
