@@ -7,9 +7,15 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 
 ### Added
 - `vec[T]` element mutation: `v[i] = x` (including `grid[r][c] = x`, `s.items[i] = x` and `v[i].field = x`), `v.swap(i, j)` and a stable `v.sort()` for integers, floats and `str` (`tests/vec_mutation.rs`).
+- Compound assignment `+=`, `-=`, `*=`, `/=`, `%=` on variables, fields and elements, evaluating each index once.
+- Top-level `const` and `pub const` (integers, floats, `bool`, `str`), evaluated at compile time. New diagnostic `E270_CONST_EVAL`.
+- `if` as an expression: `let x = if a { 1 } else { 2 }`.
+- `v.sort_by(before)`, `v.insert(i, x)`, `v.remove(i)` and the slice `v[a..b]` (`tests/everyday_syntax.rs`).
 - On a terminal, diagnostics show the source line with an ASCII marker under the problem, and `isurus test` ends with a pass/fail bar. Piped output and `--ai` are unchanged. `ISURUS_DISPLAY=rich|plain` overrides the choice and `NO_COLOR` turns colour off.
 
 ### Fixed
+- Out-of-bounds read: a bounds check was dropped after `i < v.len()` even when `v` had since shrunk (for example `v.pop()` inside another expression or a loop body) or an inner binding shadowed `v`.
+- Closure parameters that the body does not use no longer make the generated C warn.
 - Use-after-free when the body of a `for x in v` or `for (k, v) in m` loop reassigned or changed the collection. The loop now holds its own reference and visits the elements the collection had when it started.
 
 ## [3.3.0] - 2026-12-26

@@ -283,11 +283,21 @@ Existing integer literals in the `i64` range still default to `i64` without an u
     - Interpolating unsupported types (such as `untrusted[T]`, structs, enums, or collections) is rejected with `E202_TYPE_MISMATCH`.
     - Non-literal `f"..."` expressions inside `#[no_heap]` functions are rejected with `E262_NO_HEAP_VIOLATION`.
 
+## Compound Assignment, Constants & `if` Expressions
+
+- **`+=`, `-=`, `*=`, `/=`, `%=`** work on a local, a field, an element or a nested place (`grid[r][c]`, `s.items[i]`, `v[i].f`). `a op= b` types, checks and traps like `a = a op b`, including the `let mut` rule (`E203_IMMUTABLE_ASSIGN`). Index expressions are evaluated exactly once. They apply to numeric types only.
+- **Constants**: `const NAME: T = expr` and `pub const NAME: T = expr` at the top level, where `T` is an integer type, `f32`, `f64`, `bool` or `str`. The initializer is built from literals, other constants and operators, and is evaluated at compile time. Importers see `pub const` as they see `pub fn`. Overflow, division by zero, an out-of-range shift or cast, a cycle and anything else that isn't a constant expression are rejected (`E270_CONST_EVAL`, or `E202`/`E203`/`E263` for type errors, assignment and name conflicts). A local binding, parameter or pattern can't reuse a constant's name (`E263_SYMBOL_CONFLICT`). `const` is a keyword only where an item starts, so it remains usable as an identifier.
+- **`if` expressions**: `let x = if a { 1 } else if b { 2 } else { 3 }`, usable anywhere a value is. `else` is required, each branch is a single expression, all branches have the same type, and only the chosen branch is evaluated. Secret and untrusted values, linear moves and capabilities are checked as for the `if` statement. `isurus prove` reports functions that use one as `UNSUPPORTED`, and the WebAssembly, WGSL and Cranelift backends don't support it.
+
 ## `vec[T]` Element Mutation
 
 - **`v[i] = x`** replaces an element. The target can be nested: `grid[r][c] = x`, `s.items[i] = x`, `v[i].field = x`.
 - **`v.swap(i, j)`** exchanges two elements.
 - **`v.sort()`** sorts in ascending order, in place. It is stable, takes `O(n log n)` time, and accepts elements of type `i64`, `u8`, `u32`, `u64`, `f32`, `f64` and `str`. `str` compares by bytes; `NaN` sorts last. A trait method named `sort` or `swap` that the program defines for the same type takes precedence.
+- **`v.sort_by(before)`** sorts in place with `before: fn(T, T) -> bool`, which returns `true` when its first argument goes first: `v.sort_by(|a: P, b: P| a.age < b.age)`. It is stable and works for any element type except linear ones. The comparator may capture and may read the vector through another binding; while it runs, the vector is unchanged. A comparator that gives inconsistent answers leaves the elements in some order, each still present once. The caller needs the capabilities the comparator uses.
+- **`v.insert(i, x)`** places `x` before element `i` (`0 <= i <= len`). **`v.remove(i)`** takes out element `i` (`0 <= i < len`) and returns it. Both are `O(len)`.
+- **`v[a..b]`** is a new `vec[T]` holding elements `a` up to but not including `b` (`0 <= a <= b <= len`). It is an independent value. It can't be assigned to, and linear elements can't be sliced.
+- A trait method named `sort_by`, `insert` or `remove` that the program defines for the same type takes precedence.
 - The variable at the root of the target must be `let mut` (`E203_IMMUTABLE_ASSIGN`). Indices are checked at run time (exit `102`), and a `secret[i64]` index is rejected (`E217_SECRET_IN_CONTROL_FLOW`).
 - Vectors keep value semantics: a write copies the buffer first if another value shares it. The indices and `x` are evaluated before the write.
 - A `for .. in` loop over a vector or map visits the elements it had when the loop started, even if the body changes the variable.
@@ -366,3 +376,4 @@ Implemented `E2xx_*` diagnostic codes present in `src/` that were not yet named 
 | `E260_TRAIT_BOUND_NOT_SATISFIED` | `src/checker.rs` | Concrete type argument at a generic call site does not satisfy the declared trait bound |
 | `E262_NO_HEAP_VIOLATION` | `src/no_heap.rs` | Function annotated with `no_heap` / `#[no_heap]` / `@no_heap` uses a heap/RC-allocating type or builtin |
 | `E263_SYMBOL_CONFLICT` | `src/loader.rs`, `src/checker.rs` | Loaded dependency introduces a struct, enum, trait, or function name that conflicts with an existing symbol, or a derived `<Struct>_to_json` / `<Struct>_from_json` conflicts with an existing function |
+| `E270_CONST_EVAL` | `src/lower.rs` | A `const` initializer isn't a constant expression, overflows, divides by zero, forms a cycle, or declares an unsupported type |

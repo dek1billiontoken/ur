@@ -15,6 +15,10 @@ title: Language and stdlib
 - Error propagation: `opt[T]` (`Some`/`None`), `res[T, E]` (`Ok`/`Err`), and postfix `?` (`E208_INVALID_TRY_OP`)
 - Contracts: runtime `pre <cond>` and `post (r) => <cond>` verified at execution and via `isurus fuzz`
 
+- `if` is also an expression: `let x = if a { 1 } else { 2 }`, with `else if`. `else` is required, each branch is one expression of the same type, and only the chosen branch runs
+- Compound assignment: `+=`, `-=`, `*=`, `/=`, `%=` on variables, fields and elements (`grid[r][c] += 1`), with the same checks as `a = a + b`
+- Constants: `const N: i64 = 10` and `pub const` at the top level, for integers, floats, `bool` and `str`; computed at compile time (`E270_CONST_EVAL`)
+
 ## Seeded property tests and replay
 
 Any pure function named `prop_*` (or `test_prop_*`) with scalar parameters and a `pre`/`post` contract becomes a property test:
@@ -64,7 +68,7 @@ The loader resolves `<mod>.isr` in topological order, exposes only `pub` declara
 
 ## Perceus RC collections
 
-- `vec[T]`: `vec[T]()`, `[1, 2, 3]`, `push`, `pop`, `get`, `len`, `swap(i, j)`, `sort()`, bounds-checked `v[i]` and `v[i] = x`, `for x in v`
+- `vec[T]`: `vec[T]()`, `[1, 2, 3]`, `push`, `pop`, `get`, `len`, `swap(i, j)`, `sort()`, `sort_by(|a: T, b: T| ...)`, `insert(i, x)`, `remove(i)`, slices `v[a..b]` (an independent copy), bounds-checked `v[i]` and `v[i] = x`, `for x in v`
 - `map[K, V]`: `map[K, V]()` with `i64`, `bool`, or `str` keys, plus `set`, `get`, `has`, `remove`, `len`
 - Memory behavior in `runtime/isurus_rt.h`: in-place mutation when `rc == 1`, copy-on-write when `rc > 1`, telemetry via `rc_live()` and `rc_reuses()`.
 
