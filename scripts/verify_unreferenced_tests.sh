@@ -62,6 +62,7 @@ done
 
 printf 'Test inventory: %d discovered, %d referenced by existing CI/scripts, %d selected here (max jobs %s)\n' \
   "${#DISCOVERED[@]}" "$COVERED" "${#SELECTED[@]}" "$JOBS"
+echo 'Service dependencies: none among selected tests; live PostgreSQL/Redis C fixtures use local mock sockets.'
 
 run_test() {
   local file="$1"
