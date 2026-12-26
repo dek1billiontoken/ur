@@ -154,27 +154,59 @@ ISURUS_RT_GLOBAL int64_t isurus_rc_in_place_reuses;
 ISURUS_RT_GLOBAL int isurus_str_rc_mt;
 #endif
 
+/* Counts are plain until the first thread is made and atomic after it, so a
+   value may be shared between threads: a write copies any buffer whose count is
+   above one. The release in the last decrement pairs with the acquire in
+   isurus_rc_is_unique, so whoever finds itself the only owner sees every read
+   the former owners made. Compilers without atomic builtins take a lock. */
+#if !defined(ISURUS_RC_NO_ATOMICS) && (defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__))
+#define ISURUS_RC_ATOMICS 1
+#elif !defined(_WIN32)
+static pthread_mutex_t isurus_rc_mu = PTHREAD_MUTEX_INITIALIZER;
+#else
+#error "Isurus needs atomic reference counts: build with MSVC, GCC or Clang"
+#endif
+
 static inline int64_t isurus_rc_add(int64_t* count, int64_t delta) {
     if (!isurus_str_rc_mt) return *count += delta;
-#ifdef _MSC_VER
+#if !defined(ISURUS_RC_ATOMICS)
+    pthread_mutex_lock(&isurus_rc_mu);
+    int64_t now = *count += delta;
+    pthread_mutex_unlock(&isurus_rc_mu);
+    return now;
+#elif defined(_MSC_VER)
     return InterlockedExchangeAdd64((volatile LONG64*)count, delta) + delta;
-#elif defined(__GNUC__) || defined(__clang__)
-    return __atomic_add_fetch(count, delta, __ATOMIC_ACQ_REL);
 #else
-    return *count += delta;
+    return __atomic_add_fetch(count, delta, __ATOMIC_ACQ_REL);
+#endif
+}
+
+static inline int64_t isurus_rc_load(int64_t* count) {
+    if (!isurus_str_rc_mt) return *count;
+#if !defined(ISURUS_RC_ATOMICS)
+    pthread_mutex_lock(&isurus_rc_mu);
+    int64_t now = *count;
+    pthread_mutex_unlock(&isurus_rc_mu);
+    return now;
+#elif defined(_MSC_VER)
+    return InterlockedCompareExchange64((volatile LONG64*)count, 0, 0);
+#else
+    return __atomic_load_n(count, __ATOMIC_ACQUIRE);
 #endif
 }
 
 static inline bool isurus_rc_is_unique(int64_t* count) {
-    if (!isurus_str_rc_mt) return *count == 1;
-#ifdef _MSC_VER
-    return InterlockedCompareExchange64((volatile LONG64*)count, 0, 0) == 1;
-#elif defined(__GNUC__) || defined(__clang__)
-    return __atomic_load_n(count, __ATOMIC_ACQUIRE) == 1;
-#else
-    return *count == 1;
-#endif
+    return isurus_rc_load(count) == 1;
 }
+
+/* Every write bumps the reuse counter, so once threads share its cache line it
+   costs more than the write. Generated programs that never call rc_reuses()
+   define ISURUS_NO_REUSE_COUNT. */
+#ifdef ISURUS_NO_REUSE_COUNT
+#define ISURUS_COUNT_REUSE() ((void)0)
+#else
+#define ISURUS_COUNT_REUSE() ((void)isurus_rc_add(&isurus_rc_in_place_reuses, 1))
+#endif
 
 /* isurus_str_len is defined after the Perceus RC string table below for O(1) cached length. */
 
@@ -669,11 +701,11 @@ static inline uint64_t isurus_u64_rotr(uint64_t a, int64_t n) {
 }
 
 static inline int64_t isurus_rc_live(void) {
-    return isurus_rc_live_allocs;
+    return isurus_rc_load(&isurus_rc_live_allocs);
 }
 
 static inline int64_t isurus_rc_reuses(void) {
-    return isurus_rc_in_place_reuses;
+    return isurus_rc_load(&isurus_rc_in_place_reuses);
 }
 
 /* === Perceus RC Dynamic String Table (safe for C string literals & argv) === */
@@ -2275,7 +2307,7 @@ static inline void isurus_depth_fail(const char* what, int limit) {
 #define ISURUS_VEC_OPS(NAME, ELEM_T, OPT_T, ELEM_INC, ELEM_DEC) \
     static inline NAME NAME##_ensure_unique(NAME v) { \
         if (isurus_rc_is_unique(&v->hdr.rc)) { \
-            (void)isurus_rc_add(&isurus_rc_in_place_reuses, 1); \
+            ISURUS_COUNT_REUSE(); \
             return v; \
         } \
         NAME copy = NAME##_new(); \
@@ -3501,7 +3533,7 @@ static inline void isurus_map_index_del(uint64_t* index, int64_t icap, uint64_t 
 #define ISURUS_MAP_OPS(NAME, K, V, OPT_V, EQ_FN, KEY_INC, KEY_DEC, VAL_INC, VAL_DEC) \
     static inline NAME NAME##_ensure_unique(NAME m) { \
         if (isurus_rc_is_unique(&m->hdr.rc)) { \
-            (void)isurus_rc_add(&isurus_rc_in_place_reuses, 1); \
+            ISURUS_COUNT_REUSE(); \
             return m; \
         } \
         NAME copy = NAME##_new(); \

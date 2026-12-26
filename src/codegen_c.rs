@@ -414,6 +414,9 @@ fn filter_runtime_header(rt: &str, body: &str, hook: &str) -> String {
         out.push_str("#define ISURUS_STACK_TRACE 1\n");
     }
     out.push_str("#define ISURUS_RT_SLIM 1\n");
+    if !body.contains("isurus_rc_reuses") && !hook.contains("isurus_rc_reuses") {
+        out.push_str("#define ISURUS_NO_REUSE_COUNT 1\n");
+    }
     for &sec in ALL_SECS {
         if needed.contains(sec) {
             out.push_str(&format!("#define ISURUS_RT_NEED_{sec} 1\n"));
@@ -4671,7 +4674,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                      (void)pthread_once(&__isurus_global_rt_once, __isurus_global_rt_reg_atexit);\n\
                      pthread_mutex_lock(&__isurus_global_rt_mu);\n\
                      if (!__isurus_global_rt_inited) {\n\
-                         isurus_str_rc_mt = 1;\n\
+                         if (!isurus_str_rc_mt) isurus_str_rc_mt = 1;\n\
                          if (isurus_async_runtime_init(&__isurus_global_rt, 8U, 64U) == ISURUS_ASYNC_OK) {\n\
                              __isurus_global_rt_inited = 1;\n\
                          }\n\
@@ -4688,7 +4691,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                  }\n\
                  static inline isurus_async_runtime_t* __isurus_get_global_rt(void) {\n\
                      if (!__isurus_global_rt_inited) {\n\
-                         isurus_str_rc_mt = 1;\n\
+                         if (!isurus_str_rc_mt) isurus_str_rc_mt = 1;\n\
                          if (isurus_async_runtime_init(&__isurus_global_rt, 8U, 64U) == ISURUS_ASYNC_OK) {\n\
                              __isurus_global_rt_inited = 1;\n\
                              (void)atexit(__isurus_global_rt_atexit);\n\
@@ -6264,7 +6267,18 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         tdef.push_str(&format!("    {call};\n"));
                     }
                 } else {
-                    tdef.push_str(&format!("    {call};\n"));
+                    // Nothing receives the result of a scoped spawn.
+                    let dropped = self
+                        .module
+                        .functions
+                        .iter()
+                        .find(|d| &d.name == callee && !d.is_extern)
+                        .filter(|d| self.is_managed_ty(&d.ret_ty))
+                        .map(|d| self.c_type(&d.ret_ty));
+                    match dropped {
+                        Some(ct) => tdef.push_str(&format!("    {ct}_dec({call});\n")),
+                        None => tdef.push_str(&format!("    {call};\n")),
+                    }
                 }
                 let owned_args: Vec<Option<String>> = args
                     .iter()
@@ -9406,7 +9420,11 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         pad, th, pad, tid, ap, th
                     ));
                 } else {
-                    let val = self.emit_expr(inner, f, indent, prelude);
+                    let mut val = self.emit_expr(inner, f, indent, prelude);
+                    // The awaiting side owns the result, so a read takes its own reference.
+                    if self.is_managed_ty(&inner_ty) && self.borrows(&inner.kind) {
+                        val = format!("{ret_c}_inc({val})");
+                    }
                     let mut tdef = format!("typedef struct {{ {} v; }} {};\n", if inner_ty == Type::Unit { "int" } else { &ret_c }, arg_struct);
                     tdef.push_str(&format!(
                         "static void* {}(void* __raw, isurus_cancel_token_t* __cancel) {{\n    (void)__cancel;\n",
