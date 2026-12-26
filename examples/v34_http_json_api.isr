@@ -1,0 +1,126 @@
+mod v34_http_json_api
+// A JSON API served by several worker threads, with its data in memory.
+//   isurus run examples/v34_http_json_api.isr
+//   curl -i http://127.0.0.1:8080/todos
+//   curl -i -d '{"title":"write docs"}' http://127.0.0.1:8080/todos
+//   curl -i http://127.0.0.1:8080/todos/1
+// Ctrl+C finishes the running requests and exits.
+import http_server
+
+#[derive(Json)]
+pub struct NewTodo {
+    title: str,
+}
+
+#[derive(Json)]
+pub struct Todo {
+    id: i64,
+    title: str,
+}
+
+#[derive(Json)]
+pub struct Store {
+    todos: vec[Todo],
+}
+
+// The store is kept as JSON text in a one-slot channel. Taking it out locks it:
+// other workers wait in chan_recv until it is put back.
+fn take(store: chan[str]) -> Store {
+    match chan_recv(store) {
+        Some(text) => {
+            match Store_from_json(text) {
+                Ok(data) => return data,
+                Err(_) => return empty_store(),
+            }
+        }
+        None => return empty_store(),
+    }
+}
+
+fn empty_store() -> Store {
+    let todos: vec[Todo] = vec[Todo]()
+    return Store { todos: todos }
+}
+
+fn peek(store: chan[str]) -> Store {
+    let data = take(store)
+    chan_send(store, Store_to_json(data))
+    return data
+}
+
+fn create(req: Request, store: chan[str]) -> Response {
+    match NewTodo_from_json(trust(req.body)) {
+        Ok(input) => {
+            if str_len(input.title) == 0 || str_len(input.title) > 200 {
+                return bad_request("title must be 1 to 200 bytes")
+            }
+            let data = take(store)
+            let mut todos = data.todos
+            if todos.len() >= 1000 {
+                chan_send(store, Store_to_json(data))
+                return error_response(409, "store is full")
+            }
+            let todo = Todo { id: todos.len() + 1, title: input.title }
+            todos.push(todo)
+            chan_send(store, Store_to_json(Store { todos: todos }))
+            return json_response(201, Todo_to_json(todo))
+        }
+        Err(e) => return bad_request(e),
+    }
+}
+
+fn show(id: str, store: chan[str]) -> Response {
+    let data = peek(store)
+    let mut i = 0
+    while i < data.todos.len() {
+        let todo = data.todos[i]
+        if str_eq(i64_to_str(todo.id), id) {
+            return json_response(200, Todo_to_json(todo))
+        }
+        i = i + 1
+    }
+    return error_response(404, "no such todo")
+}
+
+fn api(req: Request, store: chan[str]) -> Response {
+    let mut routes: vec[str] = vec[str]()
+    routes.push("GET /todos")
+    routes.push("POST /todos")
+    routes.push("GET /todos/:id")
+    let hit = route(req, routes)
+    if hit.index == 0 {
+        return json_response(200, Store_to_json(peek(store)))
+    }
+    if hit.index == 1 {
+        return create(req, store)
+    }
+    if hit.index == 2 {
+        match path_param(hit, "id") {
+            Some(id) => return show(trust(id), store),
+            None => return route_error(hit),
+        }
+    }
+    return route_error(hit)
+}
+
+fn main()
+    uses [IO, Net.Listen]
+{
+    let store: chan[str] = chan_new(1)
+    chan_send(store, Store_to_json(empty_store()))
+    match httpd_listen("127.0.0.1", 8080) {
+        Ok(server) => {
+            let mut config = server_config()
+            config.workers = 4
+            print(f"listening on http://127.0.0.1:{httpd_port(server)}")
+            let served = httpd_serve(server, config, fn(req: Request) -> Response {
+    return api(req, store)
+})
+            match served {
+                Ok(n) => print(f"served {n} requests"),
+                Err(e) => print(e),
+            }
+        }
+        Err(e) => print(e),
+    }
+}
