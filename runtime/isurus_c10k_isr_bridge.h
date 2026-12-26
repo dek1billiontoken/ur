@@ -30,6 +30,7 @@
 #include <pthread.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -139,8 +140,32 @@ static inline bool isurus_c10k_isr_route(int64_t h, const char *path, int64_t st
 }
 
 #if !defined(_WIN32)
+/* Sends all of p, giving up on an error or when a send stalls past the socket
+ * timeout or `deadline` (monotonic seconds) passes. */
+static inline int isurus_c10k_isr_send_all(int cfd, const char *p, size_t len, time_t deadline) {
+    struct timespec now;
+    while (len > 0) {
+        ssize_t n = send(cfd, p, len, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        p += n;
+        len -= (size_t)n;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (len > 0 && now.tv_sec > deadline) return -1;
+    }
+    return 0;
+}
+
 static inline void isurus_c10k_isr_serve_client(isurus_c10k_isr_srv_t *s, int cfd) {
     char buf[4096];
+    struct timeval tv;
+    struct timespec start;
+    /* An accepted socket is blocking: without a timeout, one idle client per
+     * worker would stop the server. */
+    tv.tv_sec = (time_t)(s->idle_timeout_ms / 1000);
+    tv.tv_usec = (suseconds_t)((s->idle_timeout_ms % 1000) * 1000);
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     ssize_t n = recv(cfd, buf, sizeof(buf) - 1, 0);
     if (n <= 0) return;
     buf[n] = '\0';
@@ -172,8 +197,10 @@ static inline void isurus_c10k_isr_serve_client(isurus_c10k_isr_srv_t *s, int cf
         "Content-Length: %zu\r\n"
         "Connection: close\r\n\r\n",
         status, reason, ctype, blen);
-    if (hlen > 0) (void)send(cfd, hdr, (size_t)hlen, MSG_NOSIGNAL);
-    if (blen > 0) (void)send(cfd, body, blen, MSG_NOSIGNAL);
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    time_t deadline = start.tv_sec + (time_t)(s->idle_timeout_ms / 1000) + 1;
+    if (hlen <= 0 || isurus_c10k_isr_send_all(cfd, hdr, (size_t)hlen, deadline) != 0) return;
+    if (isurus_c10k_isr_send_all(cfd, body, blen, deadline) != 0) return;
     __sync_add_and_fetch(&s->total_reqs, 1);
 }
 
