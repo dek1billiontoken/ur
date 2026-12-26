@@ -3,3 +3,6 @@
 *.isr        text eol=lf
 isurus.toml  text eol=lf
 isurus.lock  text eol=lf
+
+# Exclude third-party vendored C/crypto sources from GitHub Linguist language stats.
+runtime/vendor/** linguist-vendored
