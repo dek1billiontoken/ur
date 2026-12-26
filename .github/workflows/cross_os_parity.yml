@@ -21,7 +21,7 @@ env:
 jobs:
   macos-parity:
     name: macOS Parity (DB shims + Z3 + dSYM line-map)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
