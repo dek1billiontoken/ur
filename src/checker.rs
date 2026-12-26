@@ -111,6 +111,228 @@ pub(crate) fn mock_op_spec(op: &str) -> Option<(&'static str, Vec<Type>, Type)> 
     }
 }
 
+/// A spawn argument that holds closures. Which closures a `fn` type can stand for
+/// is only known once every body is checked.
+struct ThreadArg {
+    span: Span,
+    callee: String,
+    index: usize,
+    ty: Type,
+    fns: Vec<Type>,
+}
+
+/// Walks a type to decide whether its values may move to another thread.
+/// `vec` and `map` may: their counts are atomic once a second thread exists, and
+/// a write copies a buffer that anyone else still holds.
+struct SendScan<'a> {
+    structs: &'a HashMap<String, &'a StructDecl>,
+    enums: &'a HashMap<String, &'a EnumDecl>,
+    seen: HashSet<(String, bool)>,
+    /// `fn` types met on the way. Their captures are judged separately.
+    fns: Vec<Type>,
+}
+
+impl<'a> SendScan<'a> {
+    fn new(structs: &'a HashMap<String, &'a StructDecl>, enums: &'a HashMap<String, &'a EnumDecl>) -> Self {
+        SendScan { structs, enums, seen: HashSet::new(), fns: Vec::new() }
+    }
+
+    /// `shared` is set inside a `vec` or `map`, whose elements both threads can
+    /// read. `generics` names the type parameters of a generic declaration, which
+    /// are judged by the type arguments.
+    fn visit(&mut self, ty: &Type, shared: bool, generics: &[String]) -> Result<(), &'static str> {
+        match ty {
+            Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit | Type::Bytes(_) => Ok(()),
+            Type::CInt | Type::CUInt | Type::CLong | Type::CULong | Type::CShort | Type::CUShort | Type::CChar | Type::CUChar | Type::CSize | Type::CSSize | Type::CFloat | Type::CDouble => Ok(()),
+            Type::Ptr | Type::PtrT(_) | Type::MutPtrT(_) | Type::CStr | Type::CVoid => {
+                Err("a raw pointer, whose target has no owner")
+            }
+            Type::Iter(_) => Err("an iterator, which reads state it does not own"),
+            Type::DynTrait(_) => Err("a dyn value, whose concrete type is not known here"),
+            Type::Vec(inner) => self.visit(inner, true, generics),
+            Type::Map(key, val) => {
+                self.visit(key, true, generics)?;
+                self.visit(val, true, generics)
+            }
+            // A channel hands each value to one receiver.
+            Type::Chan(inner) => self.visit(inner, false, generics),
+            Type::Task(inner) => {
+                if holds_buffer(inner, self.structs, self.enums, &mut HashSet::new()) {
+                    return Err("a task handle whose result is a vec or map; await it here and pass the result");
+                }
+                self.visit(inner, shared, generics)
+            }
+            Type::Tensor(inner, _) | Type::Opt(inner) | Type::Secret(inner) | Type::Untrusted(inner) | Type::Canary(inner) | Type::Uncertain(inner) => {
+                self.visit(inner, shared, generics)
+            }
+            Type::Res(ok, err) => {
+                self.visit(ok, shared, generics)?;
+                self.visit(err, shared, generics)
+            }
+            Type::Fn(_, _, _) => {
+                self.fns.push(ty.clone());
+                Ok(())
+            }
+            Type::Named(name) if generics.contains(name) => Ok(()),
+            Type::Named(name) => self.visit_decl(name, shared),
+            Type::GenericInst(name, args) => {
+                for a in args {
+                    self.visit(a, shared, generics)?;
+                }
+                self.visit_decl(name, shared)
+            }
+        }
+    }
+
+    /// A recursive type passes unless something else it holds does not.
+    fn visit_decl(&mut self, name: &str, shared: bool) -> Result<(), &'static str> {
+        if !self.seen.insert((name.to_string(), shared)) {
+            return Ok(());
+        }
+        if let Some(sd) = self.structs.get(name).copied() {
+            if shared && sd.is_linear {
+                return Err("a linear value inside a vec or map, which both threads could use");
+            }
+            for f in &sd.fields {
+                self.visit(&f.ty, shared, &sd.type_params)?;
+            }
+            Ok(())
+        } else if let Some(ed) = self.enums.get(name).copied() {
+            for t in ed.variants.iter().filter_map(|v| v.payload.as_ref()) {
+                self.visit(t, shared, &ed.type_params)?;
+            }
+            Ok(())
+        } else {
+            Err("a value of a generic or opaque type")
+        }
+    }
+}
+
+/// Whether `ty` can reach a `vec`, `map` or iterator.
+fn holds_buffer(
+    ty: &Type,
+    structs: &HashMap<String, &StructDecl>,
+    enums: &HashMap<String, &EnumDecl>,
+    seen: &mut HashSet<String>,
+) -> bool {
+    let mut go = |t: &Type| holds_buffer(t, structs, enums, seen);
+    match ty {
+        Type::Vec(_) | Type::Map(_, _) | Type::Iter(_) => true,
+        Type::Tensor(t, _) | Type::Chan(t) | Type::Task(t) | Type::Opt(t) | Type::Secret(t) | Type::Untrusted(t) | Type::Canary(t) | Type::Uncertain(t) => go(t),
+        Type::Res(a, b) => go(a) || go(b),
+        Type::GenericInst(_, args) => args.iter().any(go),
+        Type::Named(name) => {
+            if !seen.insert(name.clone()) {
+                return false;
+            }
+            if let Some(sd) = structs.get(name) {
+                sd.fields.iter().any(|f| holds_buffer(&f.ty, structs, enums, seen))
+            } else if let Some(ed) = enums.get(name) {
+                ed.variants.iter().filter_map(|v| v.payload.as_ref()).any(|t| holds_buffer(t, structs, enums, seen))
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether a closure of type `a` could be the value of a `fn` type `b`.
+/// Capabilities are ignored, and a type parameter matches anything.
+fn may_be_same_fn(a: &Type, b: &Type, known: &dyn Fn(&str) -> bool) -> bool {
+    let go = |x: &Type, y: &Type| may_be_same_fn(x, y, known);
+    match (a, b) {
+        (Type::Named(n), _) | (_, Type::Named(n)) if !known(n) => true,
+        (Type::Fn(ap, ar, _), Type::Fn(bp, br, _)) => {
+            ap.len() == bp.len() && ap.iter().zip(bp).all(|(x, y)| go(x, y)) && go(ar, br)
+        }
+        (Type::Vec(x), Type::Vec(y))
+        | (Type::Iter(x), Type::Iter(y))
+        | (Type::Chan(x), Type::Chan(y))
+        | (Type::Task(x), Type::Task(y))
+        | (Type::Opt(x), Type::Opt(y))
+        | (Type::Secret(x), Type::Secret(y))
+        | (Type::Untrusted(x), Type::Untrusted(y))
+        | (Type::Canary(x), Type::Canary(y))
+        | (Type::Uncertain(x), Type::Uncertain(y)) => go(x, y),
+        (Type::Map(k, v), Type::Map(l, w)) | (Type::Res(k, v), Type::Res(l, w)) => go(k, l) && go(v, w),
+        (Type::GenericInst(n, x), Type::GenericInst(m, y)) => {
+            n == m && x.len() == y.len() && x.iter().zip(y).all(|(x, y)| go(x, y))
+        }
+        _ => a == b,
+    }
+}
+
+/// E215 for spawn arguments that can carry a closure whose captures must not
+/// leave the thread.
+fn check_thread_closures(
+    file: &str,
+    args: &[ThreadArg],
+    type_info: &TypeInfo,
+    structs: &HashMap<String, &StructDecl>,
+    enums: &HashMap<String, &EnumDecl>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if args.is_empty() {
+        return;
+    }
+    let known = |n: &str| structs.contains_key(n) || enums.contains_key(n);
+    // Signatures of closures that hold something that may not cross, with why.
+    let mut bad: Vec<(Type, &'static str)> = Vec::new();
+    let mut open: Vec<(Type, Vec<Type>)> = Vec::new();
+    for (span, captures) in &type_info.closure_captures {
+        let Some(sig @ Type::Fn(_, _, _)) = type_info.expr_types.get(span) else {
+            continue;
+        };
+        let mut scan = SendScan::new(structs, enums);
+        let mut why: Vec<&'static str> = captures
+            .iter()
+            .filter_map(|c| scan.visit(&c.ty, false, &[]).err())
+            .collect();
+        why.sort_unstable();
+        match why.first() {
+            Some(w) => bad.push((sig.clone(), w)),
+            None if !scan.fns.is_empty() => open.push((sig.clone(), scan.fns)),
+            None => {}
+        }
+    }
+    bad.sort_by_key(|(_, why)| *why);
+    let find = |fns: &[Type], bad: &[(Type, &'static str)]| {
+        bad.iter()
+            .find(|(sig, _)| fns.iter().any(|f| may_be_same_fn(sig, f, &known)))
+            .map(|(_, why)| *why)
+    };
+    // A closure that captured such a closure is one too.
+    while let Some((i, why)) = open
+        .iter()
+        .enumerate()
+        .find_map(|(i, (_, fns))| find(fns, &bad).map(|why| (i, why)))
+    {
+        let (sig, _) = open.swap_remove(i);
+        bad.push((sig, why));
+    }
+    for a in args {
+        if let Some(why) = find(&a.fns, &bad) {
+            diags.push(
+                Diagnostic::new(
+                    "E215_NON_SEND_SPAWN_ARG",
+                    file,
+                    a.span.line,
+                    a.span.col,
+                    format!(
+                        "arg {} of spawned '{}' has type '{}', which may hold a closure that captured {}",
+                        a.index + 1,
+                        a.callee,
+                        a.ty.display(),
+                        why
+                    ),
+                )
+                .with_patch("pass the values themselves, or a closure that captures only values that may cross threads"),
+            );
+        }
+    }
+}
+
 fn fn_types_assignable(expected: &Type, actual: &Type) -> bool {
     if expected == actual {
         return true;
@@ -2440,6 +2662,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
         }
     }
 
+    let mut thread_args = Vec::new();
     for f in &module.functions {
         let is_lure = f.uses.iter().any(|c| {
             let (base, _) = split_cap(c);
@@ -2512,6 +2735,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
             ret_ty: f.ret_ty.clone(),
             current_post: cur_post,
             non_send_closures: HashSet::new(),
+            thread_args: &mut thread_args,
             scope_depth: 0,
             loop_depth: 0,
             ai_ratchet_latched: false,
@@ -2598,6 +2822,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
                 ret_ty: f.ret_ty.clone(),
                 current_post: &[],
                 non_send_closures: HashSet::new(),
+                thread_args: &mut thread_args,
                 scope_depth: 0,
                 loop_depth: 0,
                 ai_ratchet_latched: false,
@@ -2611,6 +2836,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
             }
         }
     }
+    check_thread_closures(file, &thread_args, &type_info, &structs, &enums, &mut diags);
     let mut no_heap_fns: HashSet<String> = HashSet::new();
     for f in &module.functions {
         if f.is_no_heap {
@@ -3487,6 +3713,7 @@ struct FnChecker<'a> {
     ret_ty: Type,
     current_post: &'a [(String, Expr)],
     non_send_closures: HashSet<String>,
+    thread_args: &'a mut Vec<ThreadArg>,
     scope_depth: usize,
     loop_depth: usize,
     ai_ratchet_latched: bool,
@@ -3865,7 +4092,7 @@ impl<'a> FnChecker<'a> {
                     }
                     let has_non_send = fvs.iter().any(|fv| {
                         self.lookup_var(fv)
-                            .map(|info| !self.is_send_type(&info.ty))
+                            .map(|info| !self.spawns_by_name(&info.ty))
                             .unwrap_or(false)
                     });
                     if has_non_send {
@@ -4434,10 +4661,10 @@ impl<'a> FnChecker<'a> {
                         *span,
                         "E238_CLOSURE_NON_SEND_CAPTURE",
                         format!(
-                            "cannot spawn closure '{}' because it captures a non-Send value (vec/map)",
+                            "cannot spawn closure '{}' by name because it captures a value such as a vec or map",
                             callee
                         ),
-                        "capture only Send value types (i64, f64, bool, str, or Send structs/enums)",
+                        "pass the closure to a function and spawn that, as in 'spawn run(f)'",
                     );
                     for a in args {
                         let _ = self.check_expr(a, None);
@@ -5192,57 +5419,37 @@ impl<'a> FnChecker<'a> {
         ty
     }
 
-    /// E215: only values that do not share a mutable buffer may move to a thread.
+    /// E215: a spawn argument must be safe to use from two threads.
     fn check_spawn_arg(&mut self, callee: &str, i: usize, span: Span, ty: &Type) {
-        if self.is_send_type(ty) {
-            return;
-        }
-        self.err_patch(
-            span,
-            "E215_NON_SEND_SPAWN_ARG",
-            format!(
-                "arg {} of spawned '{}' has non-Send type '{}' (non-atomic Perceus RC cannot cross threads safely)",
-                i + 1,
-                callee,
-                ty.display()
+        let mut scan = SendScan::new(self.structs, self.enums);
+        match scan.visit(ty, false, &[]) {
+            Ok(()) if scan.fns.is_empty() => {}
+            Ok(()) => self.thread_args.push(ThreadArg {
+                span,
+                callee: callee.to_string(),
+                index: i,
+                ty: ty.clone(),
+                fns: scan.fns,
+            }),
+            Err(why) => self.err_patch(
+                span,
+                "E215_NON_SEND_SPAWN_ARG",
+                format!(
+                    "arg {} of spawned '{}' has non-Send type '{}': it holds {}",
+                    i + 1,
+                    callee,
+                    ty.display(),
+                    why
+                ),
+                "pass numbers, bool, str, vec, map, or structs and enums of them into 'spawn'",
             ),
-            "pass Send value types (i64, f64, bool, str, or Send structs/enums) into 'spawn'",
-        );
-    }
-
-    fn is_send_type(&self, ty: &Type) -> bool {
-        self.is_send_inner(ty, &mut HashSet::new())
-    }
-
-    /// `seen` holds the user types already being checked: a recursive type is
-    /// Send unless something else it holds is not.
-    fn is_send_inner(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
-        match ty {
-            Type::I64 | Type::U8 | Type::U32 | Type::U64 | Type::F32 | Type::F64 | Type::Bool | Type::Str | Type::Unit | Type::Bytes(_) => true,
-            Type::Ptr | Type::PtrT(_) | Type::MutPtrT(_) | Type::CStr | Type::CVoid => false,
-            Type::CInt | Type::CUInt | Type::CLong | Type::CULong | Type::CShort | Type::CUShort | Type::CChar | Type::CUChar | Type::CSize | Type::CSSize | Type::CFloat | Type::CDouble => true,
-            Type::Tensor(elem, _) => self.is_send_inner(elem, seen),
-            Type::Vec(_) | Type::Iter(_) | Type::Map(_, _) => false,
-            Type::Chan(inner) => self.is_send_inner(inner, seen),
-            Type::Task(inner) => self.is_send_inner(inner, seen),
-            Type::Opt(inner) | Type::Secret(inner) | Type::Untrusted(inner) | Type::Canary(inner) | Type::Uncertain(inner) => self.is_send_inner(inner, seen),
-            Type::Fn(_, _, _) => true,
-            Type::Res(ok, err) => self.is_send_inner(ok, seen) && self.is_send_inner(err, seen),
-            Type::Named(name) => {
-                if !seen.insert(name.clone()) {
-                    return true;
-                }
-                if let Some(sd) = self.structs.get(name) {
-                    sd.fields.iter().all(|fd| self.is_send_inner(&fd.ty, seen))
-                } else if let Some(ed) = self.enums.get(name) {
-                    ed.variants.iter().all(|vd| vd.payload.as_ref().map(|t| self.is_send_inner(t, seen)).unwrap_or(true))
-                } else {
-                    false
-                }
-            }
-            Type::GenericInst(_, args) => args.iter().all(|a| self.is_send_inner(a, seen)),
-            Type::DynTrait(_) => false,
         }
+    }
+
+    /// Whether a closure that captured `ty` can be spawned by its name.
+    fn spawns_by_name(&self, ty: &Type) -> bool {
+        SendScan::new(self.structs, self.enums).visit(ty, false, &[]).is_ok()
+            && !holds_buffer(ty, self.structs, self.enums, &mut HashSet::new())
     }
 
     fn check_expr_inner(&mut self, expr: &Expr, expected: Option<&Type>) -> Option<Type> {

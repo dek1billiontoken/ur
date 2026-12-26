@@ -525,8 +525,8 @@ fn writes_through_borrowed_values_are_rejected() {
 
 #[test]
 fn recursive_types_keep_their_other_checks() {
-    let send = "mod m\n\nstruct N { kids: vec[N] }\n\nfn w(n: N) {}\n\n\
-                fn main() {\n    let n = N { kids: [] }\n    scope {\n        spawn w(n)\n    }\n}\n";
+    let send = "mod m\n\nstruct N { kids: vec[N], raw: ptr }\n\nfn w(n: N) {}\n\n\
+                fn f(n: N) {\n    scope {\n        spawn w(n)\n    }\n}\n\nfn main() {}\n";
     assert_rejected("send", send, "E215_NON_SEND_SPAWN_ARG", "non-Send");
     let secret = "mod m\n\nstruct N { s: secret[str], kids: vec[N] }\n\n\
                   fn f(n: N) uses [IO] { print(n.s) }\n\nfn main() {}\n";
@@ -538,7 +538,7 @@ fn recursive_types_keep_their_other_checks() {
 
 #[test]
 fn boxed_types_keep_their_other_checks() {
-    let send = "mod m\n\nstruct N { next: opt[N], k: vec[i64] }\n\nfn w(n: N) {}\n\n\
+    let send = "mod m\n\nstruct N { next: opt[N], k: vec[ptr] }\n\nfn w(n: N) {}\n\n\
                 fn main() {\n    let n = N { next: None, k: [] }\n    scope {\n        spawn w(n)\n    }\n}\n";
     assert_rejected("boxed_send", send, "E215_NON_SEND_SPAWN_ARG", "non-Send");
     let no_heap = "mod m\n\nenum N { Z, S(N) }\n\n#[no_heap]\nfn f() -> i64 {\n    \

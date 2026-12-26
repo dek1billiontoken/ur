@@ -1044,12 +1044,12 @@ fn v12_static_data_race_safety_non_send_spawn() {
         &src,
         r#"mod race_v12
 
-pub fn worker(xs: vec[i64]) uses [IO] {
+pub fn worker(xs: vec[ptr]) uses [IO] {
   print_i64(xs.len())
 }
 
 pub fn main() uses [IO] {
-  let xs: vec[i64] = [1, 2, 3]
+  let xs: vec[ptr] = []
   scope {
     spawn worker(xs)
   }

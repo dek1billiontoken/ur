@@ -134,9 +134,9 @@ fn main() -> i64
 }
 
 #[test]
-fn spawn_expression_rejects_shared_buffers() {
+fn spawn_expression_rejects_raw_pointers() {
     let d = dir("e215");
-    for (ty, value) in [("vec[i64]", "[1]"), ("map[str, i64]", "map[str, i64]()"), ("opt[vec[i64]]", "Some([1])")] {
+    for (ty, value) in [("vec[ptr]", "[]"), ("map[str, ptr]", "map[str, ptr]()"), ("opt[vec[ptr]]", "None")] {
         let src = format!(
             "mod main\nfn w(v: {ty}) -> i64 {{\n    return 1\n}}\nfn main() -> i64 {{\n    let v: {ty} = {value}\n    let t = spawn w(v)\n    return await t\n}}\n"
         );
