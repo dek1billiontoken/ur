@@ -293,3 +293,27 @@ fn attest_signs_with_isurus_signing_key_env_and_ai_json() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn concurrent_first_use_builds_the_signing_helper_safely() {
+    // A fresh home directory, so every process has to build the helper itself.
+    let dir = tmp_dir("race");
+    let children: Vec<_> = (0..4)
+        .map(|i| {
+            Command::new(isurus_bin())
+                .args(["keygen", "--out"])
+                .arg(dir.join(format!("key{i}.toml")))
+                .env("HOME", &dir)
+                .env("USERPROFILE", &dir)
+                .stderr(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("keygen")
+        })
+        .collect();
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

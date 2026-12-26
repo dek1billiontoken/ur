@@ -175,16 +175,19 @@ fn helper_path() -> Result<PathBuf, String> {
         return Ok(exe);
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let c_path = dir.join(format!("mldsa65-{}.c", hash));
-    fs::write(&c_path, src.as_bytes())
-        .map_err(|e| format!("failed to write '{}': {}", c_path.display(), e))?;
+    // The source is private to this process: another one may be compiling its own.
     let tmp = dir.join(format!(
         "mldsa65-{}-tmp-{}-{}",
         hash,
         std::process::id(),
         seq
     ));
-    let compiled = cc::compile_c(&c_path, &tmp, OptLevel::O2).map_err(|e| {
+    let c_path = tmp.with_extension("c");
+    fs::write(&c_path, src.as_bytes())
+        .map_err(|e| format!("failed to write '{}': {}", c_path.display(), e))?;
+    let compiled = cc::compile_c(&c_path, &tmp, OptLevel::O2);
+    let _ = fs::remove_file(&c_path);
+    let compiled = compiled.map_err(|e| {
         format!(
             "failed to compile the ML-DSA-65 helper with the host C toolchain: {}",
             e
