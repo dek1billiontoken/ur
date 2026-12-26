@@ -1287,6 +1287,87 @@ static inline void isurus_assert_str_eq(isurus_str a, isurus_str b) {
 
 static inline void isurus_oom(void);
 
+/* Length of the well-formed UTF-8 sequence at `s` (RFC 3629), or 0. `s` ends with NUL. */
+static inline size_t isurus_jx_utf8_len(const unsigned char* s) {
+    unsigned char a = s[0];
+    unsigned char lo = 0x80u, hi = 0xBFu;
+    size_t n, i;
+    if (a < 0x80u) return 1u;
+    if (a >= 0xC2u && a <= 0xDFu) n = 2u;
+    else if (a >= 0xE0u && a <= 0xEFu) n = 3u;
+    else if (a >= 0xF0u && a <= 0xF4u) n = 4u;
+    else return 0u;
+    if (a == 0xE0u) lo = 0xA0u;      /* overlong */
+    else if (a == 0xEDu) hi = 0x9Fu; /* surrogates */
+    else if (a == 0xF0u) lo = 0x90u; /* overlong */
+    else if (a == 0xF4u) hi = 0x8Fu; /* above U+10FFFF */
+    if (s[1] < lo || s[1] > hi) return 0u;
+    for (i = 2u; i < n; i++) {
+        if (s[i] < 0x80u || s[i] > 0xBFu) return 0u;
+    }
+    return n;
+}
+
+/* The bytes of `s` as the inside of a JSON string: quotes, backslashes and control characters
+ * escaped, and each byte that is not part of valid UTF-8 replaced with U+FFFD, since JSON text
+ * must be UTF-8. The result is as long as `s` only if nothing changed. */
+static inline size_t isurus_jx_escape_len(const char* s) {
+    const unsigned char* p = (const unsigned char*)s;
+    size_t n = 0;
+    if (!s) return 0;
+    while (*p) {
+        unsigned char c = *p;
+        if (c >= 0x80u) {
+            size_t k = isurus_jx_utf8_len(p);
+            n += k ? k : 3u;
+            p += k ? k : 1u;
+            continue;
+        }
+        if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') n += 2u;
+        else n += (c < 0x20u) ? 6u : 1u;
+        p++;
+    }
+    return n;
+}
+
+/* Writes isurus_jx_escape_len(s) bytes and no NUL. */
+static inline size_t isurus_jx_escape_into(const char* s, char* out) {
+    static const char isurus_jx_hex[] = "0123456789abcdef";
+    const unsigned char* p = (const unsigned char*)s;
+    size_t j = 0;
+    if (!s) return 0;
+    while (*p) {
+        unsigned char c = *p;
+        if (c >= 0x80u) {
+            size_t k = isurus_jx_utf8_len(p);
+            memcpy(out + j, k ? (const char*)p : "\xEF\xBF\xBD", k ? k : 3u);
+            j += k ? k : 3u;
+            p += k ? k : 1u;
+            continue;
+        }
+        p++;
+        switch (c) {
+            case '"':  out[j++] = '\\'; out[j++] = '"';  break;
+            case '\\': out[j++] = '\\'; out[j++] = '\\'; break;
+            case '\b': out[j++] = '\\'; out[j++] = 'b';  break;
+            case '\f': out[j++] = '\\'; out[j++] = 'f';  break;
+            case '\n': out[j++] = '\\'; out[j++] = 'n';  break;
+            case '\r': out[j++] = '\\'; out[j++] = 'r';  break;
+            case '\t': out[j++] = '\\'; out[j++] = 't';  break;
+            default:
+                if (c < 0x20u) {
+                    out[j++] = '\\'; out[j++] = 'u'; out[j++] = '0'; out[j++] = '0';
+                    out[j++] = isurus_jx_hex[(c >> 4) & 0x0Fu];
+                    out[j++] = isurus_jx_hex[c & 0x0Fu];
+                } else {
+                    out[j++] = (char)c;
+                }
+                break;
+        }
+    }
+    return j;
+}
+
 /* String & JSON stdlib helpers */
 static inline char* isurus_str_own_cap(char* ptr, size_t len, size_t cap);
 static inline isurus_str isurus_str_concat(isurus_str a, isurus_str b) {
@@ -5471,76 +5552,16 @@ static inline bool isurus_str_ends_with(const char* s, const char* suffix) {
     return memcmp(s + (slen - xlen), suffix, xlen) == 0;
 }
 
-/* Strict JSON string escaping helpers (control chars -> \u00XX, quotes/backslashes escaped). */
-static inline size_t isurus_jx_escape_len(const char* s) {
-    size_t n = 0;
-    if (!s) return 0;
-    while (*s) {
-        unsigned char c = (unsigned char)*s++;
-        switch (c) {
-            case '"': case '\\': case '\b': case '\f': case '\n': case '\r': case '\t':
-                n += 2u; break;
-            default:
-                n += (c < 0x20u) ? 6u : 1u; break;
-        }
-    }
-    return n;
-}
-
-static inline size_t isurus_jx_escape_into(const char* s, char* out) {
-    static const char isurus_jx_hex[] = "0123456789abcdef";
-    size_t j = 0;
-    if (!s) return 0;
-    while (*s) {
-        unsigned char c = (unsigned char)*s++;
-        switch (c) {
-            case '"':  out[j++] = '\\'; out[j++] = '"';  break;
-            case '\\': out[j++] = '\\'; out[j++] = '\\'; break;
-            case '\b': out[j++] = '\\'; out[j++] = 'b';  break;
-            case '\f': out[j++] = '\\'; out[j++] = 'f';  break;
-            case '\n': out[j++] = '\\'; out[j++] = 'n';  break;
-            case '\r': out[j++] = '\\'; out[j++] = 'r';  break;
-            case '\t': out[j++] = '\\'; out[j++] = 't';  break;
-            default:
-                if (c < 0x20u) {
-                    out[j++] = '\\'; out[j++] = 'u'; out[j++] = '0'; out[j++] = '0';
-                    out[j++] = isurus_jx_hex[(c >> 4) & 0x0Fu];
-                    out[j++] = isurus_jx_hex[c & 0x0Fu];
-                } else {
-                    out[j++] = (char)c;
-                }
-                break;
-        }
-    }
-    return j;
-}
-
 static inline const char* isurus_json_escape(const char* s) {
+    size_t len;
+    char* out;
     if (!s || s[0] == '\0') return "";
-    size_t raw_len = 0u;
-    size_t esc_len = 0u;
-    const unsigned char* p = (const unsigned char*)s;
-    while (*p) {
-        unsigned char c = *p++;
-        raw_len++;
-        if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') {
-            esc_len += 2u;
-        } else if (c < 0x20u) {
-            esc_len += 6u;
-        } else {
-            esc_len += 1u;
-        }
-    }
-    size_t cap = esc_len + 1u;
-    char* out = (char*)malloc(cap);
+    len = isurus_jx_escape_len(s);
+    out = (char*)malloc(len + 1u);
     if (!out) isurus_oom();
-    if (esc_len == raw_len) {
-        memcpy(out, s, raw_len + 1u);
-        return isurus_str_own_cap(out, raw_len, cap);
-    }
-    size_t j = isurus_jx_escape_into(s, out);
-    out[j] = '\0';
-    return isurus_str_own_cap(out, j, cap);
+    (void)isurus_jx_escape_into(s, out);
+    out[len] = '\0';
+    return isurus_str_own_cap(out, len, len + 1u);
 }
 
 
@@ -7722,27 +7743,6 @@ static inline int isurus_jx_hexval(char ch) {
     return -1;
 }
 
-/* Length of the well-formed UTF-8 sequence at `s` (RFC 3629), or 0. `s` ends with NUL. */
-static inline size_t isurus_jx_utf8_len(const unsigned char* s) {
-    unsigned char a = s[0];
-    unsigned char lo = 0x80u, hi = 0xBFu;
-    size_t n, i;
-    if (a < 0x80u) return 1u;
-    if (a >= 0xC2u && a <= 0xDFu) n = 2u;
-    else if (a >= 0xE0u && a <= 0xEFu) n = 3u;
-    else if (a >= 0xF0u && a <= 0xF4u) n = 4u;
-    else return 0u;
-    if (a == 0xE0u) lo = 0xA0u;      /* overlong */
-    else if (a == 0xEDu) hi = 0x9Fu; /* surrogates */
-    else if (a == 0xF0u) lo = 0x90u; /* overlong */
-    else if (a == 0xF4u) hi = 0x8Fu; /* above U+10FFFF */
-    if (s[1] < lo || s[1] > hi) return 0u;
-    for (i = 2u; i < n; i++) {
-        if (s[i] < 0x80u || s[i] > 0xBFu) return 0u;
-    }
-    return n;
-}
-
 static inline int isurus_jx_string(isurus_jx_cur* c) {
     if (*c->p != '"') { c->err = 1; return 0; }
     c->p++;
@@ -8266,35 +8266,17 @@ static inline char* isurus_raw_json_array_at(const char* json, int64_t idx) {
 }
 
 static inline char* isurus_raw_json_quote(const char* s) {
+    size_t len;
+    char* out;
     if (!s || s[0] == '\0') return (char*)"\"\"";
-    size_t raw_len = 0u;
-    size_t esc_len = 0u;
-    const unsigned char* p = (const unsigned char*)s;
-    while (*p) {
-        unsigned char c = *p++;
-        raw_len++;
-        if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') {
-            esc_len += 2u;
-        } else if (c < 0x20u) {
-            esc_len += 6u;
-        } else {
-            esc_len += 1u;
-        }
-    }
-    size_t cap = esc_len + 3u;
-    char* out = (char*)malloc(cap);
+    len = isurus_jx_escape_len(s);
+    out = (char*)malloc(len + 3u);
     if (!out) isurus_oom();
     out[0] = '"';
-    size_t j;
-    if (esc_len == raw_len) {
-        memcpy(out + 1u, s, raw_len);
-        j = 1u + raw_len;
-    } else {
-        j = 1u + isurus_jx_escape_into(s, out + 1u);
-    }
-    out[j++] = '"';
-    out[j] = '\0';
-    return isurus_str_own_cap(out, j, cap);
+    (void)isurus_jx_escape_into(s, out + 1u);
+    out[len + 1u] = '"';
+    out[len + 2u] = '\0';
+    return isurus_str_own_cap(out, len + 2u, len + 3u);
 }
 
 static inline const char* isurus_raw_json_encode_bool(bool b) {
@@ -10769,52 +10751,10 @@ static inline int isurus_strbuf_push_u64(isurus_strbuf* sb, uint64_t v) {
 }
 
 static inline int isurus_strbuf_push_json_str(isurus_strbuf* sb, const char* s) {
-    const char* src = s ? s : "";
-    size_t raw_len = 0u;
-    size_t esc_len = 0u;
-    const unsigned char* p = (const unsigned char*)src;
-    while (*p) {
-        unsigned char c = *p++;
-        raw_len++;
-        if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') {
-            esc_len += 2u;
-        } else if (c < 0x20u) {
-            esc_len += 6u;
-        } else {
-            esc_len += 1u;
-        }
-    }
-    if (isurus_strbuf_reserve(sb, esc_len + 2u) != 0) return -1;
+    size_t len = isurus_jx_escape_len(s);
+    if (isurus_strbuf_reserve(sb, len + 2u) != 0) return -1;
     sb->data[sb->len++] = '"';
-    if (esc_len == raw_len) {
-        if (raw_len > 0u) memcpy(sb->data + sb->len, src, raw_len);
-        sb->len += raw_len;
-    } else {
-        static const char hex[] = "0123456789abcdef";
-        p = (const unsigned char*)src;
-        while (*p) {
-            unsigned char c = *p++;
-            switch (c) {
-                case '"':  sb->data[sb->len++] = '\\'; sb->data[sb->len++] = '"';  break;
-                case '\\': sb->data[sb->len++] = '\\'; sb->data[sb->len++] = '\\'; break;
-                case '\b': sb->data[sb->len++] = '\\'; sb->data[sb->len++] = 'b';  break;
-                case '\f': sb->data[sb->len++] = '\\'; sb->data[sb->len++] = 'f';  break;
-                case '\n': sb->data[sb->len++] = '\\'; sb->data[sb->len++] = 'n';  break;
-                case '\r': sb->data[sb->len++] = '\\'; sb->data[sb->len++] = 'r';  break;
-                case '\t': sb->data[sb->len++] = '\\'; sb->data[sb->len++] = 't';  break;
-                default:
-                    if (c < 0x20u) {
-                        sb->data[sb->len++] = '\\'; sb->data[sb->len++] = 'u';
-                        sb->data[sb->len++] = '0'; sb->data[sb->len++] = '0';
-                        sb->data[sb->len++] = hex[(c >> 4) & 0x0Fu];
-                        sb->data[sb->len++] = hex[c & 0x0Fu];
-                    } else {
-                        sb->data[sb->len++] = (char)c;
-                    }
-                    break;
-            }
-        }
-    }
+    sb->len += isurus_jx_escape_into(s, sb->data + sb->len);
     sb->data[sb->len++] = '"';
     sb->data[sb->len] = '\0';
     return 0;

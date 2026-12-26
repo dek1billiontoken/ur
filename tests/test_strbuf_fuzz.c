@@ -122,6 +122,17 @@ static void ref_push_json_str(ref_buf* r, const char* s) {
                     esc[4] = hex[(c >> 4) & 0x0Fu];
                     esc[5] = hex[c & 0x0Fu];
                     ref_push(r, esc, 6u);
+                } else if (c >= 0x80u) {
+                    /* Whole UTF-8 sequences as they are, any other byte as U+FFFD. The regex
+                     * code's decoder is separate from the one the JSON writer uses. */
+                    uint32_t cp = 0;
+                    size_t n = 0;
+                    if (isurus_utf8_decode_strict(p - 1, strlen((const char*)p - 1), &cp, &n)) {
+                        ref_push(r, (const char*)p - 1, n);
+                        p += n - 1u;
+                    } else {
+                        ref_push(r, "\xEF\xBF\xBD", 3u);
+                    }
                 } else {
                     char ch = (char)c;
                     ref_push(r, &ch, 1u);

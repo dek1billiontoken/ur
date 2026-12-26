@@ -26,6 +26,7 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 - `reactor_server_*` sockets had no timeouts, so as many silent clients as workers stopped the server, and large replies could be cut off.
 - JSON text with an escaped U+0000 (`"a\u0000b"`) is no longer cut short at that point. A derived `_from_json` returns an error for such a value, `json_get_str` returns `None`, and such a key matches nothing.
 - `json_is_valid` and derived `_from_json` now reject invalid UTF-8, as RFC 8259 requires.
+- `json_escape`, `json_quote` and derived `_to_json` now write U+FFFD for each byte that is not valid UTF-8. Before, they passed it through and the result was not valid JSON.
 - The build cache now takes `CC` and the `ISURUS_*` build variables into account. Before, a build with `ISURUS_CC_FLAGS` set, for example for TLS or a sanitizer, could return an older binary built without those flags.
 - `let t = spawn x` for a variable, field or element now takes its own reference to the value.
 - The result of a `spawn f(x)` statement is now released.

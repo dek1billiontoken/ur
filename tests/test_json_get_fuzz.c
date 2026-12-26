@@ -323,14 +323,8 @@ static void test_json_quote(void) {
     hi[2] = (char)0xA9;
     hi[3] = (char)0xFF;
     hi[4] = '\0';
-    char exp_hi[16];
-    exp_hi[0] = '"';
-    exp_hi[1] = (char)0x80;
-    exp_hi[2] = (char)0xC3;
-    exp_hi[3] = (char)0xA9;
-    exp_hi[4] = (char)0xFF;
-    exp_hi[5] = '"';
-    exp_hi[6] = '\0';
+    /* Bytes that are not UTF-8 become U+FFFD: JSON text must be UTF-8. */
+    const char* exp_hi = "\"\xEF\xBF\xBD\xC3\xA9\xEF\xBF\xBD\"";
     check_eq("quote_high_bytes", isurus_raw_json_quote(hi), exp_hi);
 
     /* Round-trip: quote -> wrap in JSON object -> get back inner escaped content */
