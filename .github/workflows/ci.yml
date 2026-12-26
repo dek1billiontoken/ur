@@ -87,7 +87,7 @@ jobs:
       - name: Install minimal Linux system deps (z3)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends -qq z3
+          sudo apt-get install -y --no-install-recommends -qq z3 libssl-dev
 
       - name: Build isurus compiler (single shared build)
         run: cargo build --locked --bin isurus
@@ -221,6 +221,15 @@ jobs:
           cc -std=c99 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -pthread -Iruntime tests/test_async_runtime_c99.c -o /tmp/test_async_runtime && /tmp/test_async_runtime
           cc -std=c99 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -pthread -Iruntime tests/test_conn_pool_and_https_c99.c -o /tmp/test_conn_pool_https && /tmp/test_conn_pool_https
           CMDS
+
+      - name: Run discovered standalone tests not covered elsewhere
+        shell: bash
+        timeout-minutes: 5
+        env:
+          TEST_JOBS: "3"
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:allocator_may_return_null=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: bash scripts/verify_unreferenced_tests.sh
 
       - name: Upload compiled isurus binary for downstream jobs
         if: github.event_name == 'push' || inputs.run_db_integration == true
