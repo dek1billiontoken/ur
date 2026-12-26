@@ -85,7 +85,18 @@ scope {
 }
 ```
 
-คำสั่ง `spawn` ใช้ได้เฉพาะภายในบล็อก `scope { ... }` (`E209_SPAWN_OUTSIDE_SCOPE`) และปฏิเสธการส่ง Perceus RC handle ที่ไม่ `Send` (`vec[T]`, `map[K, V]`) ข้ามเธรดตั้งแต่ตอนคอมไพล์ (`E215_NON_SEND_SPAWN_ARG`) โดยเธรดทั้งหมด (POSIX pthreads / Win32 threads) จะถูก join อัตโนมัติก่อนออกจากบล็อก
+คำสั่ง `spawn f(x)` ใช้ได้เฉพาะภายในบล็อก `scope { ... }` (`E209_SPAWN_OUTSIDE_SCOPE`) โดยเธรดทั้งหมด (POSIX pthreads / Win32 threads) จะถูก join อัตโนมัติก่อนออกจากบล็อก ส่วน `let t = spawn f(x)` จะรัน `f` บน thread pool และ `await t` จะคืนผลลัพธ์
+
+ทั้งสองรูปแบบรับ `vec`, `map`, `str` รวมถึง struct, enum, `opt`, `res` และ channel ที่บรรจุค่าเหล่านี้ เธรดจะได้ค่าเป็นของตัวเอง การเขียนของฝั่งใดหลัง `spawn` อีกฝั่งจะไม่เห็น และจะไม่มีการคัดลอกข้อมูลจนกว่าจะมีฝั่งหนึ่งเขียน
+
+```isurus
+let mut v: vec[i64] = [1, 2, 3]
+let t = spawn total(v)
+v.push(4)              // total ยังเห็น 3 ตัว
+print_i64(await t)     // 6
+```
+
+`E215_NON_SEND_SPAWN_ARG` จะปฏิเสธ iterator, ค่า `dyn`, raw pointer, ค่า `linear` ที่อยู่ใน `vec` หรือ `map`, task handle ที่ให้ผลเป็น `vec` หรือ `map` และ closure ที่อาจจับค่าเหล่านี้ไว้
 
 ## ไลบรารีมาตรฐานที่ควบคุมด้วย Capability
 
@@ -128,7 +139,7 @@ scope {
 | `E212_IMPORT_NOT_FOUND` | ไม่พบไฟล์โมดูลที่อ้างถึง |
 | `E213_INVALID_MANIFEST` | ไม่พบหรือรูปแบบไฟล์ `isurus.toml` ไม่ถูกต้อง |
 | `E214_DEPENDENCY_CAP_EXCEEDED` | Dependency ใช้ Capability เกินโควต้าที่กำหนดใน `[dep_caps]` |
-| `E215_NON_SEND_SPAWN_ARG` | ส่ง Perceus RC handle ที่ไม่ `Send` (`vec`/`map`) เข้า `spawn` |
+| `E215_NON_SEND_SPAWN_ARG` | ส่งค่าที่ข้ามเธรดไม่ได้ (iterator, `dyn`, raw pointer, ค่า `linear` ที่ถูกใช้ร่วม) เข้า `spawn` |
 | `E216_SECRET_LEAK` | ส่ง `secret[T]` เข้าฟังก์ชันพิมพ์, เครือข่าย, ไฟล์, โปรเซส หรือ prompt AI |
 | `E217_SECRET_IN_CONTROL_FLOW` | ใช้ `secret[T]` ในเงื่อนไข `if`/`while`, การเรียงลำดับ หรือ index |
 | `E219_USE_AFTER_MOVE` | ใช้ค่า `linear struct` ซ้ำหลังถูกใช้ไปแล้ว |

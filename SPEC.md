@@ -71,7 +71,11 @@ isurus run [--allow <caps>] [--deny <caps>] <file.isr>
 - **User-Defined Generic Functions (`fn id[T](x: T) -> T`)**:
   - Zero-cost compile-time monomorphization (`src/mono.rs`) inferring type arguments at call sites and emitting specialized C99 functions with full type & capability checking
 - **Compile-Time Data-Race Safety (`E215_NON_SEND_SPAWN_ARG`)**:
-  - Static `Send` check on `spawn` arguments rejects non-atomic Perceus RC handles (`vec[T]`, `map[K, V]`, or structs/enums containing them) from crossing native thread boundaries
+  - Numbers, `bool`, `str`, `bytes`, `vec`, `map`, `chan`, tensors, and `opt`, `res`, structs, enums and closures holding only these may cross threads: as `spawn` arguments in both forms, through channels, as task results and as closure captures. Values keep value semantics, so neither side sees the other's later writes. Nothing is copied at the boundary; reference counts are atomic once a second thread exists, and a write copies a buffer that is still shared
+  - Rejected: iterators, `dyn` values, raw pointers, a `linear` value inside a `vec` or `map`, and a `Task` whose result holds a `vec` or `map`
+  - `secret`, `untrusted` and `canary` follow the type they wrap
+  - A closure's `fn` type does not say what it captured. A `fn` argument is rejected when any closure in the module with the same parameter and return types captures a rejected value
+  - `spawn f()`, where `f` is a local closure, is not supported. Pass the closure to a function: `spawn run(f)`
 - **Production Networking (`https://` TLS & Multi-Request Server)**:
   - `http_get` / `http_post` support `https://` TLS via zero-shell `fork`/`execvp` (`curl`), strictly gated by `allow_hosts`
   - `http_serve_n(port: i64, max_reqs: i64, body: str) -> res[i64, str]` (`Net.Listen`) serves `max_reqs` sequential HTTP/1.1 requests with `SO_REUSEADDR`
@@ -371,7 +375,7 @@ Implemented `E2xx_*` diagnostic codes present in `src/` that were not yet named 
 | `E235_POSTCONDITION_VIOLATED` | `src/checker.rs` | Return value interval statically violates the function's `post` contract |
 | `E236_CONTRADICTORY_PRE` | `src/checker.rs` | Function `pre` contract is statically contradictory (always false) |
 | `E237_CLOSURE_CAPTURE_MOVE` | `src/checker.rs` | Closure captures an already-moved `linear` variable |
-| `E238_CLOSURE_NON_SEND_CAPTURE` | `src/checker.rs` | `spawn` invokes a closure that captures a non-`Send` value (`vec`/`map`) |
+| `E238_CLOSURE_NON_SEND_CAPTURE` | `src/checker.rs` | `spawn` calls a local closure by name, and it captures a `vec`, `map` or a value that may not cross threads |
 | `E239_CLOSURE_CAP_ESCAPE` | `src/checker.rs` | Closure declares a capability that exceeds the enclosing function's `uses [...]` scope |
 | `E241_PKG_CHECKSUM_MISMATCH` | `src/lockfile.rs` | Legacy `fnv1a64` dependency `hash` mismatch during lockfile verification (SHA-256 `checksum` uses `E249_PKG_CHECKSUM_MISMATCH`) |
 | `E243_PKG_INVALID_LOCKFILE` | `src/lockfile.rs` | Malformed or incomplete `[[dependency]]` entry in `isurus.lock` |

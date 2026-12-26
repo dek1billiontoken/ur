@@ -119,7 +119,18 @@ scope {
 }
 ```
 
-`spawn` is valid only inside a lexical `scope { ... }` (`E209_SPAWN_OUTSIDE_SCOPE`) and rejects non-`Send` Perceus RC handles (`vec[T]`, `map[K, V]`) at compile time (`E215_NON_SEND_SPAWN_ARG`). All spawned native threads (POSIX pthreads / Win32 threads) join before exiting the scope.
+The `spawn f(x)` statement is valid only inside a lexical `scope { ... }` (`E209_SPAWN_OUTSIDE_SCOPE`). All spawned native threads (POSIX pthreads / Win32 threads) join before exiting the scope. `let t = spawn f(x)` runs `f` on a thread pool, and `await t` returns its result.
+
+Both forms accept `vec`, `map`, `str`, and structs, enums, `opt`, `res` and channels of them. The thread gets its own value: a write on either side after `spawn` is not seen by the other. No data is copied until one side writes.
+
+```isurus
+let mut v: vec[i64] = [1, 2, 3]
+let t = spawn total(v)
+v.push(4)              // total still sees 3 elements
+print_i64(await t)     // 6
+```
+
+`E215_NON_SEND_SPAWN_ARG` rejects iterators, `dyn` values, raw pointers, `linear` values inside a `vec` or `map`, task handles whose result is a `vec` or `map`, and closures that may have captured one of these.
 
 Channels (`chan[T]`) support timeout and cancel-aware operations in addition to `chan_send`, `chan_try_send`, `chan_recv`, `chan_try_recv`, `chan_close`, and `chan_len`:
 
@@ -187,7 +198,7 @@ Every invariant must have type `bool` (`E202_TYPE_MISMATCH`) and must not depend
 | `E212_IMPORT_NOT_FOUND` | Referenced module file does not exist |
 | `E213_INVALID_MANIFEST` | Missing or malformed `isurus.toml` |
 | `E214_DEPENDENCY_CAP_EXCEEDED` | Dependency declares a capability outside its `[dep_caps]` budget |
-| `E215_NON_SEND_SPAWN_ARG` | Non-`Send` Perceus RC handle (`vec`/`map`) passed to `spawn` |
+| `E215_NON_SEND_SPAWN_ARG` | A value that may not cross threads (iterator, `dyn`, raw pointer, shared `linear` value) passed to `spawn` |
 | `E216_SECRET_LEAK` | `secret[T]` passed to an I/O, network, filesystem, process, or AI prompt sink |
 | `E217_SECRET_IN_CONTROL_FLOW` | `secret[T]` used in branch, loop, ordering comparison, or index |
 | `E219_USE_AFTER_MOVE` | Reusing a consumed `linear struct` value |

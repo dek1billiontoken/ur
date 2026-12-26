@@ -5,6 +5,15 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 
 ## [Unreleased]
 
+### Changed
+- `vec`, `map`, and structs, enums, `opt`, `res` and channels holding them may now be passed to `spawn` (both forms). Nothing is copied at the boundary; a write copies a buffer that is still shared (`tests/cross_thread_values.rs`).
+- `E215_NON_SEND_SPAWN_ARG` now says which value may not cross, and why. It now also rejects a `fn` argument whose closure may have captured an iterator, a `dyn` value, a raw pointer or a `linear` value in a `vec` or `map`.
+- Programs that do not call `rc_reuses()` no longer count in-place reuses. With several threads writing vectors, that shared counter took most of the run time.
+
+### Fixed
+- `let t = spawn x` for a variable, field or element now takes its own reference to the value.
+- The result of a `spawn f(x)` statement is now released.
+
 ### Added
 - Recursion through `opt[...]`, `res[...]` and enum payloads, with no new syntax: `struct Tree { left: opt[Tree] }`, `enum Expr { Neg(Expr) }`. The compiler boxes what needs a box (`tests/recursive_types.rs`). `E228_CYCLIC_TYPE` is now for types with no finite value and for cycles through shared handles.
 

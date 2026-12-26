@@ -16,7 +16,7 @@
 5. **Security, taint, and capability boundaries**:
    - All side effects must remain statically capability-gated: `IO`, `FS.Read`, `FS.Write`, `Net.Http`, `Net.Https`, `Net.Listen`, `Env`, `Clock`, `Proc`, `FFI`, `Crypto.Rng`, `Crypto.KeyStore`, `Crypto.HardwareKey`, `Deception.Alert`, `Deception.Tarpit`.
    - All runtime policy guards (`allow_hosts`, `allow_paths`, `allow_cmds`, `allow_env`) must enforce allowlists without shell injection.
-   - Non-`Send` Perceus RC handles (`vec[T]`, `map[K, V]`, dynamic `str`, or composites containing them) must remain statically rejected across `spawn` (`E215_NON_SEND_SPAWN_ARG`).
+   - `vec[T]`, `map[K, V]`, `str` and composites of them may cross threads: once a thread exists, reference counts are atomic and a write copies any buffer whose count is above one. A new kind of handle must keep both properties. `iter`, `dyn`, raw pointers, `linear` values inside a `vec` or `map`, task handles that yield a `vec` or `map`, and closures that may capture any of these must remain statically rejected across `spawn` (`E215_NON_SEND_SPAWN_ARG`).
    - Checked `i64` arithmetic traps with exit code `106`; use `wrapping_add` / `wrapping_sub` / `wrapping_mul` / `wrapping_neg` only when wrapping is explicit.
    - Preserve taint and isolation checks: `secret[T]` (`E216`–`E217`, `E220`, constant-time `ct_eq`, auto `isurus_zeroize`, `isurus_secret_barrier`), `untrusted[T]` (`E223`), raw-Env guard (`E222`), `linear struct` (`E219`), `canary[T]` (`E224`), and lure isolation (`E225`, `E226`).
    - `extern fn` declarations must require `uses [FFI]` (`E204_MISSING_CAPABILITY`).
