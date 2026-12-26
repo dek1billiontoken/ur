@@ -88,6 +88,7 @@ pub fn emit_with_hook_options(
         emits_pqc_bridge_xwing: false,
         emits_http_server_live: false,
         emits_structured_async: false,
+        emits_c10k_net: false,
         pending_stdlib_wrappers: Vec::new(),
         pending_opt_res_rc_defs: Vec::new(),
         hardened,
@@ -522,6 +523,7 @@ struct CGen<'a> {
     emits_pqc_bridge_xwing: bool,
     emits_http_server_live: bool,
     emits_structured_async: bool,
+    emits_c10k_net: bool,
     pending_stdlib_wrappers: Vec<(&'static str, &'static str)>,
     pending_opt_res_rc_defs: Vec<String>,
     hardened: bool,
@@ -4159,6 +4161,20 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 );
             }
         }
+        if self.emits_c10k_net {
+            pqc_sources.push_str(include_str!("../runtime/isurus_c10k_isr_bridge.h"));
+            pqc_sources.push_str(
+                "static inline int64_t isurus_stdlib_reactor_server_new(int64_t workers, int64_t idle_ms) { return isurus_c10k_isr_new(workers, idle_ms); }\n\
+                 static inline bool isurus_stdlib_reactor_server_route(int64_t h, isurus_str path, int64_t status, isurus_str ctype, isurus_str body) { return isurus_c10k_isr_route(h, path, status, ctype, body); }\n\
+                 static inline int64_t isurus_stdlib_reactor_server_start(int64_t h, isurus_str host, int64_t port) { return isurus_c10k_isr_start(h, host, port); }\n\
+                 static inline int64_t isurus_stdlib_reactor_server_active_conns(int64_t h) { return isurus_c10k_isr_active_conns(h); }\n\
+                 static inline int64_t isurus_stdlib_reactor_server_total_reqs(int64_t h) { return isurus_c10k_isr_total_reqs(h); }\n\
+                 static inline bool isurus_stdlib_reactor_server_is_draining(int64_t h) { return isurus_c10k_isr_is_draining(h); }\n\
+                 static inline int64_t isurus_stdlib_reactor_server_drain(int64_t h, int64_t timeout_ms) { return isurus_c10k_isr_drain(h, timeout_ms); }\n\
+                 static inline void isurus_stdlib_reactor_server_close(int64_t h) { isurus_c10k_isr_close(h); }\n\
+                 static inline isurus_str isurus_stdlib_reactor_backend_name(void) { return isurus_c10k_isr_backend(); }\n"
+            );
+        }
         self.out.insert_str(pqc_insert_pos, &pqc_sources);
         if !self.pending_stdlib_wrappers.is_empty() {
             let mut stdlib_defs = String::new();
@@ -7159,6 +7175,42 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         self.emits_async_runtime = true;
                         self.emits_structured_async = true;
                         "isurus_stdlib_async_race_2".to_string()
+                    }
+                    "reactor_server_new" => {
+                        self.emits_c10k_net = true;
+                        "isurus_stdlib_reactor_server_new".to_string()
+                    }
+                    "reactor_server_route" => {
+                        self.emits_c10k_net = true;
+                        "isurus_stdlib_reactor_server_route".to_string()
+                    }
+                    "reactor_server_start" => {
+                        self.emits_c10k_net = true;
+                        "isurus_stdlib_reactor_server_start".to_string()
+                    }
+                    "reactor_server_active_conns" => {
+                        self.emits_c10k_net = true;
+                        "isurus_stdlib_reactor_server_active_conns".to_string()
+                    }
+                    "reactor_server_total_reqs" => {
+                        self.emits_c10k_net = true;
+                        "isurus_stdlib_reactor_server_total_reqs".to_string()
+                    }
+                    "reactor_server_is_draining" => {
+                        self.emits_c10k_net = true;
+                        "isurus_stdlib_reactor_server_is_draining".to_string()
+                    }
+                    "reactor_server_drain" => {
+                        self.emits_c10k_net = true;
+                        "isurus_stdlib_reactor_server_drain".to_string()
+                    }
+                    "reactor_server_close" => {
+                        self.emits_c10k_net = true;
+                        "isurus_stdlib_reactor_server_close".to_string()
+                    }
+                    "reactor_backend_name" => {
+                        self.emits_c10k_net = true;
+                        "isurus_stdlib_reactor_backend_name".to_string()
                     }
                     "http_serve_once" => "isurus_stdlib_http_serve_once".to_string(),
                     "http_serve_n" => "isurus_stdlib_http_serve_n".to_string(),

@@ -1,0 +1,38 @@
+mod c10k_reactor_isr_test
+
+fn test_reactor_backend_name() {
+    let b: str = reactor_backend_name()
+    assert(str_eq(b, "epoll") || str_eq(b, "kqueue") || str_eq(b, "wsapoll") || str_eq(b, "poll"))
+}
+
+fn test_reactor_http_live_and_drain() uses [Net] {
+    let srv: i64 = reactor_server_new(2, 5000)
+    assert(srv > 0)
+    assert(reactor_server_route(srv, "/healthz", 200, "text/plain", "ok"))
+    assert(reactor_server_route(srv, "/api/v1/ping", 200, "application/json", "{\"pong\":true}"))
+
+    let port: i64 = reactor_server_start(srv, "127.0.0.1", 0)
+    assert(port > 0)
+    assert(!reactor_server_is_draining(srv))
+
+    let r1: str = http_live_request("127.0.0.1", port, "GET", "/healthz", "").unwrap_or("")
+    assert(str_contains(r1, "ok"))
+
+    let r2: str = http_live_request("127.0.0.1", port, "GET", "/api/v1/ping", "").unwrap_or("")
+    assert(str_contains(r2, "\"pong\":true"))
+
+    assert(reactor_server_total_reqs(srv) >= 2)
+    assert(reactor_server_active_conns(srv) >= 0)
+
+    let drained: i64 = reactor_server_drain(srv, 1000)
+    assert(drained >= 2)
+    assert(reactor_server_is_draining(srv))
+
+    reactor_server_close(srv)
+}
+
+fn main() uses [Net, IO] {
+    test_reactor_backend_name()
+    test_reactor_http_live_and_drain()
+    print("C10K reactor .isr live test passed")
+}

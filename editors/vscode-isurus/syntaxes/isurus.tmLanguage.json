@@ -195,7 +195,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.isurus",
-          "match": "\\b(pqc_mldsa_[a-zA-Z0-9_]*|pqc_mlkem_[a-zA-Z0-9_]*|pqc_xwing_[a-zA-Z0-9_]*|http_server_[a-zA-Z0-9_]*|cancel_token_[a-zA-Z0-9_]*|async_chan_[a-zA-Z0-9_]*|async_timeout_task|async_race_2|async_sleep_ms|backtrace_capture|backtrace_depth|iter|ok_or|and_then|map_err|context)\\b"
+          "match": "\\b(pqc_mldsa_[a-zA-Z0-9_]*|pqc_mlkem_[a-zA-Z0-9_]*|pqc_xwing_[a-zA-Z0-9_]*|http_server_[a-zA-Z0-9_]*|reactor_server_[a-zA-Z0-9_]*|reactor_backend_name|cancel_token_[a-zA-Z0-9_]*|async_chan_[a-zA-Z0-9_]*|async_timeout_task|async_race_2|async_sleep_ms|backtrace_capture|backtrace_depth|iter|ok_or|and_then|map_err|context)\\b"
         }
       ]
     },

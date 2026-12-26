@@ -1743,6 +1743,78 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
         },
     );
     fns.insert(
+        "reactor_server_new".to_string(),
+        FnSig {
+            params: vec![Type::I64, Type::I64],
+            ret: Type::I64,
+            uses: vec!["Net".to_string()],
+        },
+    );
+    fns.insert(
+        "reactor_server_route".to_string(),
+        FnSig {
+            params: vec![Type::I64, Type::Str, Type::I64, Type::Str, Type::Str],
+            ret: Type::Bool,
+            uses: vec!["Net".to_string()],
+        },
+    );
+    fns.insert(
+        "reactor_server_start".to_string(),
+        FnSig {
+            params: vec![Type::I64, Type::Str, Type::I64],
+            ret: Type::I64,
+            uses: vec!["Net".to_string()],
+        },
+    );
+    fns.insert(
+        "reactor_server_active_conns".to_string(),
+        FnSig {
+            params: vec![Type::I64],
+            ret: Type::I64,
+            uses: vec!["Net".to_string()],
+        },
+    );
+    fns.insert(
+        "reactor_server_total_reqs".to_string(),
+        FnSig {
+            params: vec![Type::I64],
+            ret: Type::I64,
+            uses: vec!["Net".to_string()],
+        },
+    );
+    fns.insert(
+        "reactor_server_is_draining".to_string(),
+        FnSig {
+            params: vec![Type::I64],
+            ret: Type::Bool,
+            uses: vec!["Net".to_string()],
+        },
+    );
+    fns.insert(
+        "reactor_server_drain".to_string(),
+        FnSig {
+            params: vec![Type::I64, Type::I64],
+            ret: Type::I64,
+            uses: vec!["Net".to_string()],
+        },
+    );
+    fns.insert(
+        "reactor_server_close".to_string(),
+        FnSig {
+            params: vec![Type::I64],
+            ret: Type::Unit,
+            uses: vec!["Net".to_string()],
+        },
+    );
+    fns.insert(
+        "reactor_backend_name".to_string(),
+        FnSig {
+            params: vec![],
+            ret: Type::Str,
+            uses: vec![],
+        },
+    );
+    fns.insert(
         "http_serve_once".to_string(),
         FnSig {
             params: vec![Type::I64, Type::Str],

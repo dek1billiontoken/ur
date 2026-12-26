@@ -1,0 +1,6 @@
+[package]
+name = "isurus_h2_tls"
+version = "0.1.0"
+entry = "src/lib.isr"
+edition = "2026"
+description = "TLS 1.3 ALPN negotiation policy, SNI routing table, HTTP/2 flow-control window state machine, and GOAWAY drain planner."
