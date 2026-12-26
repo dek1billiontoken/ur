@@ -4,7 +4,7 @@
 name = "health_probe"
 path = "../../packages/health_probe/lib.isr"
 version = "0.1.0"
-checksum = "sha256:7f652c248660b4dd88aebb5acc1a9c375bba3bc37d471e16e7fe6628780146c3"
+checksum = "sha256:0c4c56957f93f7660f92f907a9730361ceba1d8ba3cbd86175d45a56ca01da6e"
 hash = "fnv1a64:23e23079dce0cfe2"
 capabilities = []
 
@@ -12,7 +12,7 @@ capabilities = []
 name = "jwt_policy"
 path = "../../packages/jwt_policy/lib.isr"
 version = "0.1.0"
-checksum = "sha256:f364c7854f4958188d51e087280b9e14f836856c46ecd0840101ee4d735862d1"
+checksum = "sha256:e14d211c13ec2a75b00742d982996b5d68caa4b6a0c165b74b447f512e4313c3"
 hash = "fnv1a64:d17abfe45d0069a2"
 capabilities = []
 
@@ -20,7 +20,7 @@ capabilities = []
 name = "rate_limit"
 path = "../../packages/rate_limit/lib.isr"
 version = "0.1.0"
-checksum = "sha256:fca263d849eaaef76ab0f2b12c15d7aac7af79eb409837b0f869ccd3025b661d"
+checksum = "sha256:41357a945f57722102b0acde61e4789a32cc201560539ec7a947c8d4a138da2b"
 hash = "fnv1a64:eb9a90e8b35711e8"
 capabilities = []
 
@@ -28,6 +28,6 @@ capabilities = []
 name = "structured_log"
 path = "../../packages/structured_log/lib.isr"
 version = "0.1.0"
-checksum = "sha256:4787ba8254715ec8d9112dcad1a066ea0f1aee9923652fc9652968641cf4e01e"
+checksum = "sha256:a4029537db285ec1082f9fbcfe46f45592e5bf34183c21c8a135c455324cca5f"
 hash = "fnv1a64:a00d72be81bb85f7"
 capabilities = []
