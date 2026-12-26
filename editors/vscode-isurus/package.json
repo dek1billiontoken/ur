@@ -2,7 +2,7 @@
   "name": "vscode-isurus",
   "displayName": "Isurus Language Support",
   "description": "Syntax highlighting, snippets, zero-dependency LSP integration, native DAP debugging, docs, benchmarks, and Wasm build commands for the Isurus systems language.",
-  "version": "3.3.0",
+  "version": "3.3.1",
   "publisher": "benthica",
   "license": "MIT",
   "engines": {

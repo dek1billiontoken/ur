@@ -3,7 +3,7 @@
   "displayName": "Isurus Language",
   "description": "Isurus syntax highlighting, snippets, diagnostics, definitions, hover, formatting, docs, benchmarks, Wasm build, and native DAP debugging.",
   "publisher": "Bitx",
-  "version": "3.3.0",
+  "version": "3.3.1",
   "license": "MIT",
   "engines": {
     "vscode": "^1.82.0"

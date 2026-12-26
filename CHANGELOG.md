@@ -5,6 +5,8 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 
 ## [Unreleased]
 
+## [3.3.1] - 2026-12-26
+
 ### Added
 - Recursive data types. A `struct` or `enum` may refer to itself, directly or through other types, when every such cycle passes through `vec[...]` or `map[K, ...]` values, generic types included (`tests/recursive_types.rs`). Releasing a deep value does not use the call stack. `==`, `debug` and `to_json` on recursive types stop with `ISURUS DEPTH FAILURE` (exit `108`) past 1000 levels (64 for JSON). `push`, `pop`, `set` and `remove` on a recursive value need a `let mut` variable that owns it (`E203_IMMUTABLE_ASSIGN`). The WebAssembly, WGSL and Cranelift backends do not support these types, and `isurus prove` reports `UNSUPPORTED`. `E228_CYCLIC_TYPE` now says which cycles are rejected and why.
 - `vec[T]` element mutation: `v[i] = x` (including `grid[r][c] = x`, `s.items[i] = x` and `v[i].field = x`), `v.swap(i, j)` and a stable `v.sort()` for integers, floats and `str` (`tests/vec_mutation.rs`).
