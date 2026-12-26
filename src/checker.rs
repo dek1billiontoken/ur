@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::typegraph::TypeGraph;
 use crate::diag::Diagnostic;
 use std::collections::{HashMap, HashSet};
 
@@ -415,6 +416,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
     }
 
     check_type_cycles(file, module, &mut diags);
+    let type_graph = TypeGraph::new(module);
 
     // Builtins
     for name in crate::pqc::BUILTINS {
@@ -2486,6 +2488,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
             .map(|c| c.post.as_slice())
             .unwrap_or(&[]);
         let mut checker = FnChecker {
+            type_graph: &type_graph,
             file,
             const_pins: &module.const_pins,
             current_fn: f.name.clone(),
@@ -2571,6 +2574,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
     for im in &module.impls {
         for f in &im.methods {
             let mut fc = FnChecker {
+                type_graph: &type_graph,
                 file,
                 const_pins: &module.const_pins,
                 current_fn: format!("__trait_{}_{}_{}", im.trait_name, im.target_ty.c_mangled(), f.name),
@@ -3485,9 +3489,35 @@ struct FnChecker<'a> {
     loop_depth: usize,
     ai_ratchet_latched: bool,
     mocked_ops: HashSet<String>,
+    type_graph: &'a TypeGraph,
 }
 
 impl<'a> FnChecker<'a> {
+    /// `push`, `pop`, `set` and `remove` write through their receiver. When the
+    /// receiver can hold a recursive type, it must be a `let mut` variable or a
+    /// field or element of one, as for `swap` and `insert`: a parameter or a
+    /// loop or `match` binding holds no reference of its own, so writing through
+    /// it could put a value inside itself.
+    fn check_recursive_receiver(&mut self, receiver: &Expr, ty: &Type, method: &str) {
+        // A plain variable is already held to `let mut` by the method itself.
+        if matches!(receiver.kind, ExprKind::Ident(_)) {
+            return;
+        }
+        let mut root = receiver;
+        while let ExprKind::FieldAccess { object, .. } | ExprKind::Index { object, .. } = &root.kind {
+            root = object;
+        }
+        let deep_root = match &root.kind {
+            ExprKind::Ident(name) => self
+                .lookup_var(name)
+                .is_some_and(|v| self.type_graph.is_deep(&v.ty)),
+            _ => false,
+        };
+        if deep_root || self.type_graph.is_deep(ty) {
+            self.check_place(receiver, &format!("call {method}() on"));
+        }
+    }
+
     fn can_coerce_to_dyn(&self, expected: &Type, actual: &Type) -> bool {
         if let Type::DynTrait(tr_name) = expected {
             if *actual == *expected {
@@ -6841,6 +6871,7 @@ impl<'a> FnChecker<'a> {
                         Some(Type::I64)
                     }
                     (Type::Vec(elem), "push") => {
+                        self.check_recursive_receiver(receiver, &recv_ty, "push");
                         if let ExprKind::Ident(vname) = &receiver.kind {
                             if let Some(info) = self.lookup_var(vname) {
                                 if !info.mutable {
@@ -6875,6 +6906,7 @@ impl<'a> FnChecker<'a> {
                         Some(Type::Unit)
                     }
                     (Type::Vec(elem), "pop") => {
+                        self.check_recursive_receiver(receiver, &recv_ty, "pop");
                         if let ExprKind::Ident(vname) = &receiver.kind {
                             if let Some(info) = self.lookup_var(vname) {
                                 if !info.mutable {
@@ -7055,6 +7087,7 @@ impl<'a> FnChecker<'a> {
                         Some(Type::I64)
                     }
                     (Type::Map(kt, vt), "set") => {
+                        self.check_recursive_receiver(receiver, &recv_ty, "set");
                         if let ExprKind::Ident(mname) = &receiver.kind {
                             if let Some(info) = self.lookup_var(mname) {
                                 if !info.mutable {
@@ -7104,6 +7137,7 @@ impl<'a> FnChecker<'a> {
                         Some(Type::Bool)
                     }
                     (Type::Map(kt, vt), "remove") => {
+                        self.check_recursive_receiver(receiver, &recv_ty, "remove");
                         if let ExprKind::Ident(mname) = &receiver.kind {
                             if let Some(info) = self.lookup_var(mname) {
                                 if !info.mutable {
@@ -9098,86 +9132,30 @@ impl<'a> FnChecker<'a> {
 }
 
 
-fn collect_named_deps(ty: &Type, out: &mut Vec<String>) {
-    match ty {
-        Type::Named(n) => out.push(n.clone()),
-        Type::Opt(i) | Type::Vec(i) | Type::Iter(i) | Type::Chan(i) | Type::Task(i) | Type::Secret(i) | Type::Untrusted(i) | Type::Canary(i) | Type::Uncertain(i) => {
-            collect_named_deps(i, out);
-        }
-        Type::Res(a, b) | Type::Map(a, b) => {
-            collect_named_deps(a, out);
-            collect_named_deps(b, out);
-        }
-        _ => {}
-    }
-}
-
+/// E228: a type may refer to itself only through `vec` elements or `map` values.
 fn check_type_cycles(
     file: &str,
     module: &Module,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
-    let mut spans: HashMap<String, Span> = HashMap::new();
-    for s in &module.structs {
-        let mut deps = Vec::new();
-        for f in &s.fields {
-            collect_named_deps(&f.ty, &mut deps);
-        }
-        edges.insert(s.name.clone(), deps);
-        spans.insert(s.name.clone(), s.span);
-    }
-    for e in &module.enums {
-        let mut deps = Vec::new();
-        for v in &e.variants {
-            if let Some(ty) = &v.payload {
-                collect_named_deps(ty, &mut deps);
-            }
-        }
-        edges.insert(e.name.clone(), deps);
-        spans.insert(e.name.clone(), e.span);
-    }
-
-    let mut color: HashMap<String, u8> = HashMap::new();
-    fn dfs(
-        node: &str,
-        edges: &HashMap<String, Vec<String>>,
-        spans: &HashMap<String, Span>,
-        color: &mut HashMap<String, u8>,
-        file: &str,
-        diags: &mut Vec<Diagnostic>,
-    ) {
-        color.insert(node.to_string(), 1);
-        if let Some(deps) = edges.get(node) {
-            for d in deps {
-                if !edges.contains_key(d) {
-                    continue;
-                }
-                match color.get(d).copied().unwrap_or(0) {
-                    1 => {
-                        let sp = spans.get(node).copied().unwrap_or(Span { file_id: 0, line: 1, col: 1 });
-                        diags.push(Diagnostic::new(
-                            "E228_CYCLIC_TYPE",
-                            file,
-                            sp.line,
-                            sp.col,
-                            format!("cyclic type reference involving '{}' and '{}' prevents deterministic RC reclamation", node, d),
-                        ));
-                    }
-                    0 => dfs(d, edges, spans, color, file, diags),
-                    _ => {}
-                }
-            }
-        }
-        color.insert(node.to_string(), 2);
-    }
-
-    let mut names: Vec<String> = edges.keys().cloned().collect();
-    names.sort();
-    for name in names {
-        if color.get(&name).copied().unwrap_or(0) == 0 {
-            dfs(&name, &edges, &spans, &mut color, file, diags);
-        }
+    for c in crate::typegraph::bad_cycles(module) {
+        let (name, next) = (&c.name, &c.next);
+        let why = match c.handle {
+            Some(h) => format!(
+                "passes through {h}; a type may refer to itself only through vec[...] or map[K, ...] values"
+            ),
+            None => "has no finite size, because no vec or map breaks it".to_string(),
+        };
+        diags.push(
+            Diagnostic::new(
+                "E228_CYCLIC_TYPE",
+                file,
+                c.span.line,
+                c.span.col,
+                format!("cyclic type reference involving '{name}' and '{next}' {why}"),
+            )
+            .with_patch(format!("put the reference in a vec, for example `vec[{next}]`")),
+        );
     }
 }
 

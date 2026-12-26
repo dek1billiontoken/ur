@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::typegraph::TypeGraph;
 use crate::ast::{
     BinOp, Expr, ExprKind, FStrPart, FnDecl, Module, Pattern, Stmt, Type, UnaryOp,
 };
@@ -65,8 +66,11 @@ impl std::fmt::Display for YdirError {
 /// Static fallback scanner required by the Cranelift backend spec.
 ///
 /// Returns `Some(reason)` when `module` must be compiled by the C99 backend
-/// (`is_extern`, `uses [FFI]`, `Type::Secret`, or `Type::Canary`).
+/// (a recursive type, `is_extern`, `uses [FFI]`, `Type::Secret`, or `Type::Canary`).
 pub fn needs_c99_fallback(module: &Module) -> Option<String> {
+    if let Some(name) = TypeGraph::new(module).first_recursive() {
+        return Some(format!("recursive type '{name}'"));
+    }
     for s in &module.structs {
         for field in &s.fields {
             if let Some(kind) = type_fallback_reason(&field.ty) {

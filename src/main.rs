@@ -47,6 +47,7 @@ mod term;
 #[allow(dead_code)]
 mod simd;
 mod tester;
+mod typegraph;
 mod workspace;
 
 use std::env;

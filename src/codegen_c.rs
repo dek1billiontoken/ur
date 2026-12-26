@@ -1,6 +1,7 @@
 use crate::perceus_opt::{self, PerceusPlan};
 use crate::range_opt::{self, RangePlan};
 use crate::ast::*;
+use crate::typegraph::TypeGraph;
 use crate::checker::TypeInfo;
 use crate::line_map::{LineEmitter, SourceMap};
 use crate::pqc;
@@ -59,6 +60,9 @@ pub fn emit_with_hook_options(
         range_plan,
         structs: HashMap::new(),
         enums: HashMap::new(),
+        type_graph: TypeGraph::new(module),
+        depth_aware: false,
+        json_containers: 0,
         out: String::new(),
         tmp_id: 0,
         rc_scopes: Vec::new(),
@@ -503,6 +507,12 @@ struct CGen<'a> {
     range_plan: RangePlan,
     structs: HashMap<String, &'a StructDecl>,
     enums: HashMap<String, &'a EnumDecl>,
+    type_graph: TypeGraph,
+    /// Set while emitting an `==`, `debug` or `to_json` body that has a `depth`
+    /// parameter, which calls into other recursive types pass on.
+    depth_aware: bool,
+    /// Containers the current `to_json` body has open at the value being written.
+    json_containers: usize,
     out: String,
     tmp_id: usize,
     rc_scopes: Vec<Vec<(String, String)>>,
@@ -1325,6 +1335,185 @@ impl<'a> CGen<'a> {
         }
     }
 
+    /// The statement that releases the field or payload `value` of a deep type.
+    fn release_stmt(&self, ty: &Type, value: &str) -> Option<String> {
+        if self.type_graph.is_deep(ty) {
+            Some(format!("{}_release({value}, list);", self.c_type(ty)))
+        } else if self.ty_needs_rc(ty) {
+            Some(format!("{}_dec({value});", self.c_type(ty)))
+        } else {
+            None
+        }
+    }
+
+    /// Declares `name_release`, which queues the buffers of a value instead of
+    /// releasing them by recursion.
+    fn emit_release_decl(&mut self, name: &str) {
+        self.out.push_str(&format!(
+            "static inline void {name}_release({name} v, isurus_drop_node** list);\n"
+        ));
+    }
+
+    /// True when writing through `receiver` goes through a vector index, so every
+    /// vector on the way has to be made unique first. Only done for variables that
+    /// own their value; others keep writing to the element they read.
+    fn writes_through_index(&self, receiver: &Expr) -> bool {
+        let mut cur = receiver;
+        let mut indexed = false;
+        loop {
+            match &cur.kind {
+                ExprKind::FieldAccess { object, .. } => cur = object,
+                ExprKind::Index { object, .. } => {
+                    if !matches!(self.type_info.expr_types.get(&object.span), Some(Type::Vec(_))) {
+                        return false;
+                    }
+                    indexed = true;
+                    cur = object;
+                }
+                ExprKind::Ident(name) => return indexed && self.owns_local(name),
+                _ => return false,
+            }
+        }
+    }
+
+    fn owns_local(&self, name: &str) -> bool {
+        !self.is_borrowed_binding(name)
+            && self
+                .rc_scopes
+                .iter()
+                .rev()
+                .flat_map(|sc| sc.iter().rev())
+                .find(|(vn, _)| vn == name)
+                .is_some_and(|(_, tag)| !Self::is_non_owning_rc_tag(tag))
+    }
+
+    /// True when `push`, `pop`, `set` or `remove` on `receiver` has to be written
+    /// through the place itself.
+    fn mutates_place(&self, f: &FnDecl, expr: &Expr, receiver: &Expr, method: &str) -> bool {
+        let through_place = match self.type_info.expr_types.get(&receiver.span) {
+            Some(ty @ Type::Vec(_)) if matches!(method, "push" | "pop") => {
+                self.type_graph.is_deep(ty) || self.writes_through_index(receiver)
+            }
+            Some(ty @ Type::Map(_, _)) if matches!(method, "set" | "remove") => {
+                self.type_graph.is_deep(ty) || self.writes_through_index(receiver)
+            }
+            _ => false,
+        };
+        through_place
+            && !self
+                .type_info
+                .resolved_methods
+                .contains_key(&(f.name.clone(), expr.span))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_place_mutation(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        f: &FnDecl,
+        indent: usize,
+        prelude: &mut String,
+    ) -> String {
+        let pad = "    ".repeat(indent);
+        let recv_ty = self.type_info.expr_types[&receiver.span].clone();
+        let ct = self.c_type(&recv_ty);
+        let mut indices = Vec::new();
+        self.emit_place_indices(receiver, f, indent, prelude, &mut indices);
+        // Each argument gets its own reference before anything is made unique, so
+        // that a value holding the receiver's vector forces a copy of it.
+        let mut call_args = Vec::new();
+        let mut owned = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let want = match &recv_ty {
+                Type::Vec(elem) if method == "push" => (**elem).clone(),
+                Type::Map(k, v) => (if i == 0 { &**k } else { &**v }).clone(),
+                _ => Type::Unit,
+            };
+            let value = self.emit_expr(a, f, indent, prelude);
+            let have = self
+                .type_info
+                .expr_types
+                .get(&a.span)
+                .cloned()
+                .unwrap_or_else(|| want.clone());
+            let immortal = self.is_immortal_str_expr(&a.kind);
+            let managed = self.is_managed_ty(&have) && !immortal;
+            let have_c = self.c_type(&have);
+            let mut value = if managed && self.borrows(&a.kind) {
+                format!("{have_c}_inc({value})")
+            } else {
+                value
+            };
+            let mut held = have_c;
+            if let Type::DynTrait(tr) = &want {
+                if !matches!(have, Type::DynTrait(_)) {
+                    value = format!("IsurusDyn_{tr}_from_{}({value})", have.c_mangled());
+                    held = format!("IsurusDyn_{tr}");
+                }
+            }
+            let tmp = self.fresh_tmp("marg");
+            let ty_c = if managed { held.clone() } else { self.c_type(&want) };
+            prelude.push_str(&format!("{pad}{ty_c} {tmp} = {value};\n"));
+            if managed {
+                owned.push((tmp.clone(), held));
+            }
+            call_args.push(tmp);
+        }
+        let place = self.emit_place(receiver, &mut indices.into_iter(), indent, prelude);
+        let result = match method {
+            "push" | "set" => {
+                prelude.push_str(&format!(
+                    "{pad}{place} = {ct}_{method}({place}, {});\n",
+                    call_args.join(", ")
+                ));
+                "((void)0)".to_string()
+            }
+            _ => {
+                let out_ty = match &recv_ty {
+                    Type::Vec(elem) => Type::Opt(elem.clone()),
+                    Type::Map(_, v) => Type::Opt(v.clone()),
+                    other => other.clone(),
+                };
+                let out_c = self.c_type(&out_ty);
+                let tmp = self.fresh_tmp("taken");
+                call_args.insert(0, format!("&({place})"));
+                prelude.push_str(&format!(
+                    "{pad}{out_c} {tmp} = {ct}_{method}({});\n",
+                    call_args.join(", ")
+                ));
+                tmp
+            }
+        };
+        for (tmp, ty_c) in owned {
+            prelude.push_str(&format!("{pad}{ty_c}_dec({tmp});\n"));
+        }
+        result
+    }
+
+    /// The extra argument a call into the `==`, `debug` or `to_json` function of
+    /// `name` needs, if that type is recursive: one level deeper than here.
+    fn depth_arg(&self, name: &str, containers: usize) -> Option<String> {
+        if !self.type_graph.is_recursive(name) {
+            None
+        } else if self.depth_aware {
+            Some(format!(", depth + {containers}"))
+        } else {
+            Some(", 0".to_string())
+        }
+    }
+
+    /// Stops a `to_json` of a recursive type where `from_json` would refuse it.
+    fn emit_json_depth_check(&mut self) {
+        if self.depth_aware {
+            self.out.push_str(&format!(
+                "    if (depth + {} > ISURUS_MAX_JSON_DEPTH) isurus_depth_fail(\"to_json\", ISURUS_MAX_JSON_DEPTH);\n",
+                self.json_containers
+            ));
+        }
+    }
+
     fn is_json_derive_mvp_struct(&self, s: &StructDecl) -> bool {
         let mut visited = HashSet::new();
         self.is_json_derive_mvp_struct_inner(s, &mut visited)
@@ -1456,13 +1645,14 @@ impl<'a> CGen<'a> {
                 );
             }
             Type::Named(sub) => {
+                let depth = self.depth_arg(sub, self.json_containers).unwrap_or_default();
                 if self.enums.contains_key(sub) {
                     self.out.push_str(&format!(
-                        "    if (isurus_enum_{sub}_write_json(sb, {expr}) != 0) return -1;\n"
+                        "    if (isurus_enum_{sub}_write_json(sb, {expr}{depth}) != 0) return -1;\n"
                     ));
                 } else {
                     self.out.push_str(&format!(
-                        "    if (isurus_struct_{sub}_write_json(sb, {expr}) != 0) return -1;\n"
+                        "    if (isurus_struct_{sub}_write_json(sb, {expr}{depth}) != 0) return -1;\n"
                     ));
                 }
             }
@@ -1475,6 +1665,8 @@ impl<'a> CGen<'a> {
             }
             Type::Vec(inner) => {
                 let idx = self.fresh_tmp("i");
+                self.json_containers += 1;
+                self.emit_json_depth_check();
                 self.out.push_str(
                     "    if (isurus_strbuf_push(sb, \"[\", 1u) != 0) return -1;\n",
                 );
@@ -1488,9 +1680,12 @@ impl<'a> CGen<'a> {
                 self.out.push_str(
                     "    }\n    if (isurus_strbuf_push(sb, \"]\", 1u) != 0) return -1;\n",
                 );
+                self.json_containers -= 1;
             }
             Type::Map(key, val) if matches!(key.as_ref(), Type::Str) => {
                 let idx = self.fresh_tmp("i");
+                self.json_containers += 1;
+                self.emit_json_depth_check();
                 self.out.push_str(
                     "    if (isurus_strbuf_push(sb, \"{\", 1u) != 0) return -1;\n",
                 );
@@ -1510,6 +1705,7 @@ impl<'a> CGen<'a> {
                 self.out.push_str(
                     "    }\n    if (isurus_strbuf_push(sb, \"}\", 1u) != 0) return -1;\n",
                 );
+                self.json_containers -= 1;
             }
             _ => unreachable!("filtered by is_json_derive_mvp_struct/enum"),
         }
@@ -1862,8 +2058,12 @@ impl<'a> CGen<'a> {
                 ));
             }
             Type::Named(sub) => {
+                let call = match self.depth_arg(sub, 1) {
+                    Some(depth) => format!("isurus_eqd_{sub}({a}, {b}{depth})"),
+                    None => format!("isurus_fn_{sub}_eq({a}, {b})"),
+                };
                 self.out.push_str(&format!(
-                    "{indent}if (!isurus_fn_{sub}_eq({a}, {b})) {{ {ok_var} = false; }}\n"
+                    "{indent}if (!{call}) {{ {ok_var} = false; }}\n"
                 ));
             }
             Type::Opt(inner) => {
@@ -1969,6 +2169,23 @@ impl<'a> CGen<'a> {
         }
     }
 
+    /// Opens the `==` function of a type. A recursive one does its work in a
+    /// second function that counts how deep it is.
+    fn emit_eq_header(&mut self, name: &str, ct: &str) {
+        self.depth_aware = self.type_graph.is_recursive(name);
+        if self.depth_aware {
+            self.out.push_str(&format!(
+                "static inline bool isurus_fn_{name}_eq({ct} a, {ct} b) {{\n    return isurus_eqd_{name}(a, b, 0);\n}}\n\
+                 static inline bool isurus_eqd_{name}({ct} a, {ct} b, int depth) {{\n    \
+                 if (depth >= ISURUS_MAX_VALUE_DEPTH) isurus_depth_fail(\"==\", ISURUS_MAX_VALUE_DEPTH);\n"
+            ));
+        } else {
+            self.out.push_str(&format!(
+                "static inline bool isurus_fn_{name}_eq({ct} a, {ct} b) {{\n"
+            ));
+        }
+    }
+
     fn emit_debug_write(&mut self, ty: &Type, expr: &str) {
         match ty {
             Type::I64 => self.out.push_str(&format!(
@@ -2025,13 +2242,14 @@ impl<'a> CGen<'a> {
                 self.out.push_str("        if (isurus_strbuf_push(sb, \"NaN\", 3u) != 0) return -1;\n    }\n");
             }
             Type::Named(sub) => {
+                let depth = self.depth_arg(sub, 1).unwrap_or_default();
                 if self.enums.contains_key(sub) {
                     self.out.push_str(&format!(
-                        "    if (isurus_enum_{sub}_write_debug(sb, {expr}) != 0) return -1;\n"
+                        "    if (isurus_enum_{sub}_write_debug(sb, {expr}{depth}) != 0) return -1;\n"
                     ));
                 } else {
                     self.out.push_str(&format!(
-                        "    if (isurus_struct_{sub}_write_debug(sb, {expr}) != 0) return -1;\n"
+                        "    if (isurus_struct_{sub}_write_debug(sb, {expr}{depth}) != 0) return -1;\n"
                     ));
                 }
             }
@@ -2156,6 +2374,12 @@ impl<'a> CGen<'a> {
                 "static inline bool isurus_fn_{name}_eq({ct} a, {ct} b);\n",
                 name = s.name,
             ));
+            if self.type_graph.is_recursive(&s.name) {
+                self.out.push_str(&format!(
+                    "static inline bool isurus_eqd_{name}({ct} a, {ct} b, int depth);\n",
+                    name = s.name,
+                ));
+            }
         }
         for e in &eq_enums {
             let ct = format!("isurus_enum_{}", e.name);
@@ -2163,11 +2387,18 @@ impl<'a> CGen<'a> {
                 "static inline bool isurus_fn_{name}_eq({ct} a, {ct} b);\n",
                 name = e.name,
             ));
+            if self.type_graph.is_recursive(&e.name) {
+                self.out.push_str(&format!(
+                    "static inline bool isurus_eqd_{name}({ct} a, {ct} b, int depth);\n",
+                    name = e.name,
+                ));
+            }
         }
         for s in &debug_structs {
             let ct = format!("isurus_struct_{}", s.name);
+            let depth = if self.type_graph.is_recursive(&s.name) { ", int depth" } else { "" };
             self.out.push_str(&format!(
-                "static inline int {ct}_write_debug(isurus_strbuf* sb, {ct} v);\n",
+                "static inline int {ct}_write_debug(isurus_strbuf* sb, {ct} v{depth});\n",
             ));
             self.out.push_str(&format!(
                 "static inline isurus_str isurus_fn_{name}_debug({ct} v);\n",
@@ -2176,8 +2407,9 @@ impl<'a> CGen<'a> {
         }
         for e in &debug_enums {
             let ct = format!("isurus_enum_{}", e.name);
+            let depth = if self.type_graph.is_recursive(&e.name) { ", int depth" } else { "" };
             self.out.push_str(&format!(
-                "static inline int {ct}_write_debug(isurus_strbuf* sb, {ct} v);\n",
+                "static inline int {ct}_write_debug(isurus_strbuf* sb, {ct} v{depth});\n",
             ));
             self.out.push_str(&format!(
                 "static inline isurus_str isurus_fn_{name}_debug({ct} v);\n",
@@ -2188,10 +2420,7 @@ impl<'a> CGen<'a> {
         // Eq implementations
         for s in &eq_structs {
             let ct = format!("isurus_struct_{}", s.name);
-            self.out.push_str(&format!(
-                "static inline bool isurus_fn_{name}_eq({ct} a, {ct} b) {{\n",
-                name = s.name,
-            ));
+            self.emit_eq_header(&s.name, &ct);
             if s.fields.is_empty() {
                 self.out.push_str("    (void)a;\n    (void)b;\n    return true;\n}\n");
             } else {
@@ -2212,10 +2441,7 @@ impl<'a> CGen<'a> {
         }
         for e in &eq_enums {
             let ct = format!("isurus_enum_{}", e.name);
-            self.out.push_str(&format!(
-                "static inline bool isurus_fn_{name}_eq({ct} a, {ct} b) {{\n",
-                name = e.name,
-            ));
+            self.emit_eq_header(&e.name, &ct);
             self.out.push_str("    if (a.tag != b.tag) return false;\n");
             let has_payload = e.variants.iter().any(|v| v.payload.is_some());
             if !has_payload {
@@ -2241,6 +2467,8 @@ impl<'a> CGen<'a> {
                 self.out.push_str("    default: return true;\n    }\n}\n");
             }
         }
+
+        self.depth_aware = false;
 
         // Clone implementations
         for s in &clone_structs {
@@ -2271,9 +2499,17 @@ impl<'a> CGen<'a> {
         // Debug implementations
         for s in &debug_structs {
             let ct = format!("isurus_struct_{}", s.name);
+            self.depth_aware = self.type_graph.is_recursive(&s.name);
+            let depth = if self.depth_aware { ", int depth" } else { "" };
+            let top = if self.depth_aware { ", 0" } else { "" };
             self.out.push_str(&format!(
-                "static inline int {ct}_write_debug(isurus_strbuf* sb, {ct} v) {{\n"
+                "static inline int {ct}_write_debug(isurus_strbuf* sb, {ct} v{depth}) {{\n"
             ));
+            if self.depth_aware {
+                self.out.push_str(
+                    "    if (depth >= ISURUS_MAX_VALUE_DEPTH) isurus_depth_fail(\"debug\", ISURUS_MAX_VALUE_DEPTH);\n",
+                );
+            }
             if s.fields.is_empty() {
                 let lit = format!("{} {{}}", s.name);
                 self.out.push_str(&format!(
@@ -2309,7 +2545,7 @@ impl<'a> CGen<'a> {
             ));
             self.out.push_str("    isurus_strbuf sb = isurus_strbuf_new();\n");
             self.out.push_str(&format!(
-                "    if ({ct}_write_debug(&sb, v) != 0) {{\n"
+                "    if ({ct}_write_debug(&sb, v{top}) != 0) {{\n"
             ));
             self.out.push_str("        isurus_strbuf_free(&sb);\n");
             self.out.push_str("        isurus_oom();\n");
@@ -2320,9 +2556,17 @@ impl<'a> CGen<'a> {
         }
         for e in &debug_enums {
             let ct = format!("isurus_enum_{}", e.name);
+            self.depth_aware = self.type_graph.is_recursive(&e.name);
+            let depth = if self.depth_aware { ", int depth" } else { "" };
+            let top = if self.depth_aware { ", 0" } else { "" };
             self.out.push_str(&format!(
-                "static inline int {ct}_write_debug(isurus_strbuf* sb, {ct} v) {{\n"
+                "static inline int {ct}_write_debug(isurus_strbuf* sb, {ct} v{depth}) {{\n"
             ));
+            if self.depth_aware {
+                self.out.push_str(
+                    "    if (depth >= ISURUS_MAX_VALUE_DEPTH) isurus_depth_fail(\"debug\", ISURUS_MAX_VALUE_DEPTH);\n",
+                );
+            }
             self.out.push_str("    switch (v.tag) {\n");
             for v in &e.variants {
                 self.out.push_str(&format!(
@@ -2357,7 +2601,7 @@ impl<'a> CGen<'a> {
             ));
             self.out.push_str("    isurus_strbuf sb = isurus_strbuf_new();\n");
             self.out.push_str(&format!(
-                "    if ({ct}_write_debug(&sb, v) != 0) {{\n"
+                "    if ({ct}_write_debug(&sb, v{top}) != 0) {{\n"
             ));
             self.out.push_str("        isurus_strbuf_free(&sb);\n");
             self.out.push_str("        isurus_oom();\n");
@@ -2366,6 +2610,7 @@ impl<'a> CGen<'a> {
             self.out.push_str("    isurus_strbuf_free(&sb);\n");
             self.out.push_str("    return out;\n}\n");
         }
+        self.depth_aware = false;
         if !eq_structs.is_empty()
             || !eq_enums.is_empty()
             || !clone_structs.is_empty()
@@ -2428,8 +2673,9 @@ impl<'a> CGen<'a> {
         for s in &json_structs {
             let ct = format!("isurus_struct_{}", s.name);
             let res_ct = format!("isurus_res_{}_str", s.name);
+            let depth = if self.type_graph.is_recursive(&s.name) { ", int depth" } else { "" };
             self.out.push_str(&format!(
-                "static inline int {ct}_write_json(isurus_strbuf* sb, {ct} v);\n",
+                "static inline int {ct}_write_json(isurus_strbuf* sb, {ct} v{depth});\n",
             ));
             self.out.push_str(&format!(
                 "static inline isurus_str isurus_fn_{name}_to_json({ct} v);\n",
@@ -2446,8 +2692,9 @@ impl<'a> CGen<'a> {
         for e in &json_enums {
             let ct = format!("isurus_enum_{}", e.name);
             let res_ct = format!("isurus_res_{}_str", e.name);
+            let depth = if self.type_graph.is_recursive(&e.name) { ", int depth" } else { "" };
             self.out.push_str(&format!(
-                "static inline int {ct}_write_json(isurus_strbuf* sb, {ct} v);\n",
+                "static inline int {ct}_write_json(isurus_strbuf* sb, {ct} v{depth});\n",
             ));
             self.out.push_str(&format!(
                 "static inline isurus_str isurus_fn_{name}_to_json({ct} v);\n",
@@ -2468,9 +2715,14 @@ impl<'a> CGen<'a> {
             let res_ct = format!("isurus_res_{}_str", s.name);
 
             // Encoder: isurus_struct_<S>_write_json
+            self.depth_aware = self.type_graph.is_recursive(&s.name);
+            let depth = if self.depth_aware { ", int depth" } else { "" };
+            let top = if self.depth_aware { ", 0" } else { "" };
             self.out.push_str(&format!(
-                "static inline int {ct}_write_json(isurus_strbuf* sb, {ct} v) {{\n"
+                "static inline int {ct}_write_json(isurus_strbuf* sb, {ct} v{depth}) {{\n"
             ));
+            self.json_containers = 1;
+            self.emit_json_depth_check();
             self.out.push_str(
                 "    if (isurus_strbuf_push(sb, \"{\", 1u) != 0) return -1;\n",
             );
@@ -2493,6 +2745,7 @@ impl<'a> CGen<'a> {
             self.out.push_str(
                 "    return isurus_strbuf_push(sb, \"}\", 1u);\n}\n",
             );
+            self.depth_aware = false;
 
             // Top-level encoder: isurus_fn_<S>_to_json
             self.out.push_str(&format!(
@@ -2501,7 +2754,7 @@ impl<'a> CGen<'a> {
             ));
             self.out.push_str("    isurus_strbuf sb = isurus_strbuf_new();\n");
             self.out.push_str(&format!(
-                "    if ({ct}_write_json(&sb, v) != 0) {{\n"
+                "    if ({ct}_write_json(&sb, v{top}) != 0) {{\n"
             ));
             self.out.push_str("        isurus_strbuf_free(&sb);\n");
             self.out.push_str("        isurus_oom();\n");
@@ -2588,9 +2841,15 @@ impl<'a> CGen<'a> {
             let has_payload_variants = e.variants.iter().any(|v| v.payload.is_some());
 
             // Encoder: isurus_enum_<E>_write_json
+            self.depth_aware = self.type_graph.is_recursive(&e.name);
+            let depth = if self.depth_aware { ", int depth" } else { "" };
+            let top = if self.depth_aware { ", 0" } else { "" };
             self.out.push_str(&format!(
-                "static inline int {ct}_write_json(isurus_strbuf* sb, {ct} v) {{\n"
+                "static inline int {ct}_write_json(isurus_strbuf* sb, {ct} v{depth}) {{\n"
             ));
+            if self.depth_aware {
+                self.out.push_str("    (void)depth;\n");
+            }
             self.out.push_str("    switch (v.tag) {\n");
             for v in &e.variants {
                 let vname = &v.name;
@@ -2599,6 +2858,8 @@ impl<'a> CGen<'a> {
                     e.name
                 ));
                 if let Some(pty) = &v.payload {
+                    self.json_containers = 1;
+                    self.emit_json_depth_check();
                     self.out.push_str(
                         "            if (isurus_strbuf_push(sb, \"{\", 1u) != 0) return -1;\n",
                     );
@@ -2621,6 +2882,7 @@ impl<'a> CGen<'a> {
             }
             self.out.push_str("        default: return -1;\n");
             self.out.push_str("    }\n}\n");
+            self.depth_aware = false;
 
             // Top-level encoder: isurus_fn_<E>_to_json
             self.out.push_str(&format!(
@@ -2629,7 +2891,7 @@ impl<'a> CGen<'a> {
             ));
             self.out.push_str("    isurus_strbuf sb = isurus_strbuf_new();\n");
             self.out.push_str(&format!(
-                "    if ({ct}_write_json(&sb, v) != 0) {{\n"
+                "    if ({ct}_write_json(&sb, v{top}) != 0) {{\n"
             ));
             self.out.push_str("        isurus_strbuf_free(&sb);\n");
             self.out.push_str("        isurus_oom();\n");
@@ -2932,6 +3194,12 @@ impl<'a> CGen<'a> {
             "static inline {name} {name}_inc({name} w) {{ {ic}_inc(w.value); return w; }}\n\
              static inline void {name}_dec({name} w) {{ {release}(w.value); }}\n"
         ));
+        if self.type_graph.is_deep(inner) {
+            self.emit_release_decl(name);
+            self.pending_opt_res_rc_defs.push(format!(
+                "static inline void {name}_release({name} w, isurus_drop_node** list) {{ {ic}_release(w.value, list); }}\n"
+            ));
+        }
     }
 
     fn emit_generic_def(&mut self, ty: &Type) {
@@ -2948,6 +3216,12 @@ impl<'a> CGen<'a> {
                         "ISURUS_DEFINE_OPT_RC({}, {}_inc, {}_dec)\n",
                         name, inner_c, inner_c
                     ));
+                    if self.type_graph.is_deep(ty) {
+                        self.emit_release_decl(&name);
+                        self.pending_opt_res_rc_defs.push(format!(
+                            "static inline void {name}_release({name} o, isurus_drop_node** list) {{\n    if (o.is_some) {{ {inner_c}_release(o.value, list); }}\n}}\n"
+                        ));
+                    }
                 }
             
                 if name == "isurus_opt_str" {
@@ -3001,6 +3275,14 @@ impl<'a> CGen<'a> {
                         "ISURUS_DEFINE_RES_RC({}, {}, {}, {}, {})\n",
                         name, ok_inc, ok_dec, err_inc, err_dec
                     ));
+                    if self.type_graph.is_deep(ty) {
+                        self.emit_release_decl(&name);
+                        let ok_r = self.release_stmt(ok, "r.data.ok").unwrap_or_default();
+                        let err_r = self.release_stmt(err, "r.data.err").unwrap_or_default();
+                        self.pending_opt_res_rc_defs.push(format!(
+                            "static inline void {name}_release({name} r, isurus_drop_node** list) {{\n    (void)list;\n    if (r.is_ok) {{ {ok_r} }} else {{ {err_r} }}\n}}\n"
+                        ));
+                    }
                 }
             
                 if name == "isurus_res_str_str" {
@@ -3035,10 +3317,16 @@ impl<'a> CGen<'a> {
                 } else {
                     ("ISURUS_NOOP_RC".to_string(), "ISURUS_NOOP_RC".to_string())
                 };
-                self.out.push_str(&format!(
-                    "ISURUS_DEFINE_VEC({}, {}, {}, {}, {})\n",
-                    name, inner_c, opt_c, e_inc, e_dec
-                ));
+                if self.type_graph.is_deep(ty) {
+                    self.out.push_str(&format!(
+                        "ISURUS_DEFINE_VEC_REC({name}, {inner_c}, {opt_c}, {e_inc}, {inner_c}_release)\n"
+                    ));
+                } else {
+                    self.out.push_str(&format!(
+                        "ISURUS_DEFINE_VEC({}, {}, {}, {}, {})\n",
+                        name, inner_c, opt_c, e_inc, e_dec
+                    ));
+                }
                 self.out
                     .push_str(&format!("ISURUS_DEFINE_VEC_SORT_BY({name}, {inner_c})\n"));
                 if inner.is_sortable() {
@@ -3278,10 +3566,16 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 } else {
                     ("ISURUS_NOOP_RC".to_string(), "ISURUS_NOOP_RC".to_string())
                 };
-                self.out.push_str(&format!(
-                    "ISURUS_DEFINE_MAP({}, {}, {}, {}, {}, {}, {}, {}, {})\n",
-                    name, kc, vc, opt_c, eq_fn, k_inc, k_dec, v_inc, v_dec
-                ));
+                if self.type_graph.is_deep(ty) {
+                    self.out.push_str(&format!(
+                        "ISURUS_DEFINE_MAP_REC({name}, {kc}, {vc}, {opt_c}, {eq_fn}, {k_inc}, {k_dec}, {v_inc}, {v_dec}, {vc}_release)\n"
+                    ));
+                } else {
+                    self.out.push_str(&format!(
+                        "ISURUS_DEFINE_MAP({}, {}, {}, {}, {}, {}, {}, {}, {})\n",
+                        name, kc, vc, opt_c, eq_fn, k_inc, k_dec, v_inc, v_dec
+                    ));
+                }
             }
             _ => {}
         }
@@ -3346,6 +3640,21 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             self.out.push('\n');
         }
 
+        // 1b. Handles of vec/map over recursive types. A type that holds one needs
+        // only the pointer, which is what lets a type refer to itself.
+        for t in &compound_generics {
+            let kind = match t {
+                Type::Vec(_) => "VEC",
+                Type::Map(_, _) => "MAP",
+                _ => continue,
+            };
+            if self.type_graph.is_deep(t) {
+                let name = self.c_type(t);
+                self.out
+                    .push_str(&format!("ISURUS_DECLARE_{kind}_HANDLE({name})\n"));
+            }
+        }
+
         // 2. User structs (defer structs with Fn fields referencing user types until 3c)
         for s in self.pqc_structs {
             self.out.push_str("typedef struct {\n");
@@ -3375,7 +3684,13 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             Compound(usize),
         }
 
-        fn is_deferred_ty(ty: &Type, deferred_names: &HashSet<&str>) -> bool {
+        fn is_deferred_ty(cg: &CGen, ty: &Type, deferred_names: &HashSet<&str>) -> bool {
+            // A type that only holds the handle of a recursive vec/map does not have
+            // to wait for the element type, whose handle is declared early.
+            let inner = |i: &Type| {
+                !(matches!(i, Type::Vec(_) | Type::Map(_, _)) && cg.type_graph.is_deep(i))
+                    && is_deferred_ty(cg, i, deferred_names)
+            };
             match ty {
                 Type::Named(n) => deferred_names.contains(n.as_str()),
                 Type::GenericInst(_, _) => deferred_names.contains(ty.c_mangled().as_str()),
@@ -3389,10 +3704,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 | Type::Secret(i)
                 | Type::Untrusted(i)
                 | Type::Canary(i)
-                | Type::Uncertain(i) => is_deferred_ty(i, deferred_names),
-                Type::Res(a, b) | Type::Map(a, b) => {
-                    is_deferred_ty(a, deferred_names) || is_deferred_ty(b, deferred_names)
-                }
+                | Type::Uncertain(i) => inner(i),
+                Type::Res(a, b) | Type::Map(a, b) => inner(a) || inner(b),
                 _ => false,
             }
         }
@@ -3404,6 +3717,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 | Type::Untrusted(inner)
                 | Type::Canary(inner)
                 | Type::Uncertain(inner) => collect_direct_c_deps(cg, inner, out),
+                Type::Vec(_) | Type::Map(_, _) if cg.type_graph.is_deep(ty) => {}
                 Type::Vec(_) | Type::Chan(_) | Type::Opt(_) | Type::Res(_, _) | Type::Map(_, _)
                     if CGen::uses_user_type(ty) =>
                 {
@@ -3449,7 +3763,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
             if matches!(t, Type::Fn(_, _, _)) {
                 continue;
             }
-            if is_deferred_ty(t, &deferred_names) {
+            if is_deferred_ty(self, t, &deferred_names) {
                 deferred_compound_indices.push(c_idx);
                 continue;
             }
@@ -3586,6 +3900,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             "static inline {} {}_inc({} s);\nstatic inline void {}_dec({} s);\n",
                             ct, ct, ct, ct, ct
                         ));
+                        if self.type_graph.is_deep(&Type::Named(s.name.clone())) {
+                            self.emit_release_decl(&ct);
+                        }
                     }
                     self.out.push('\n');
                 }
@@ -3628,6 +3945,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         self.out.push_str(&format!(
                             "static inline {ct} {ct}_inc({ct} e);\nstatic inline void {ct}_dec({ct} e);\n"
                         ));
+                        if self.type_graph.is_deep(&Type::Named(e.name.clone())) {
+                            self.emit_release_decl(&ct);
+                        }
                     }
                     self.out.push('\n');
                 }
@@ -3665,6 +3985,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     "static inline {} {}_inc({} s);\nstatic inline void {}_dec({} s);\n",
                     ct, ct, ct, ct, ct
                 ));
+                if self.type_graph.is_deep(&Type::Named(s.name.clone())) {
+                    self.emit_release_decl(&ct);
+                }
             }
             self.out.push('\n');
         }
@@ -3790,6 +4113,17 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 }
             }
             self.out.push_str("}\n");
+            if self.type_graph.is_deep(&Type::Named(s.name.clone())) {
+                self.out.push_str(&format!(
+                    "static inline void {ct}_release({ct} s, isurus_drop_node** list) {{\n"
+                ));
+                for field in &s.fields {
+                    if let Some(stmt) = self.release_stmt(&field.ty, &format!("s.{}", field.name)) {
+                        self.out.push_str(&format!("    {stmt}\n"));
+                    }
+                }
+                self.out.push_str("}\n");
+            }
         }
         if !rc_structs.is_empty() {
             self.out.push('\n');
@@ -3818,6 +4152,21 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     }
                 }
                 self.out.push_str(&format!("    default: break;\n    }}\n{tail}}}\n"));
+            }
+            if self.type_graph.is_deep(&Type::Named(e.name.clone())) {
+                self.out.push_str(&format!(
+                    "static inline void {ct}_release({ct} e, isurus_drop_node** list) {{\n    switch (e.tag) {{\n"
+                ));
+                for v in &e.variants {
+                    let value = format!("e.data.{}", v.name);
+                    if let Some(stmt) = v.payload.as_ref().and_then(|ty| self.release_stmt(ty, &value)) {
+                        self.out.push_str(&format!(
+                            "    case ISURUS_TAG_{}_{}: {stmt} break;\n",
+                            e.name, v.name
+                        ));
+                    }
+                }
+                self.out.push_str("    default: break;\n    }\n}\n");
             }
         }
 
@@ -4414,7 +4763,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
         match owned_ty {
             Some(ty)
                 if !self.temp_drops.is_empty()
-                    && !Self::is_borrowed_alias(&expr.kind)
+                    && !self.borrows(&expr.kind)
                     && !self.is_immortal_str_expr(&expr.kind) =>
             {
                 let pad = "    ".repeat(indent);
@@ -4503,12 +4852,27 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
         pad: &str,
         out: &mut String,
     ) {
-        if Self::is_borrowed_alias(&scrutinee.kind) {
+        if self.borrows(&scrutinee.kind) {
             return;
         }
         if self.is_managed_ty(ty) {
             let ct = self.c_type(ty);
             out.push_str(&format!("{pad}{ct}_dec({tmp});\n"));
+        }
+    }
+
+    /// True when the value of `kind` is read out of something that still owns it,
+    /// so whoever keeps it must take a reference of its own.
+    fn borrows(&self, kind: &ExprKind) -> bool {
+        match kind {
+            // `vec.first()` and `vec.last()` hand out the element itself, like `get`.
+            ExprKind::MethodCall { receiver, method, .. }
+                if matches!(method.as_str(), "first" | "last") =>
+            {
+                matches!(self.type_info.expr_types.get(&receiver.span), Some(Type::Vec(_)))
+            }
+            ExprKind::Try(inner) => self.borrows(&inner.kind),
+            _ => Self::is_borrowed_alias(kind),
         }
     }
 
@@ -4570,7 +4934,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     Some(_) => !returned || !self.moved_locals.insert(name.clone()),
                 }
             }
-            _ => Self::is_borrowed_alias(kind),
+            _ => self.borrows(kind),
         }
     }
 
@@ -4818,7 +5182,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     (Type::DynTrait(tr_name), Some(src_ty)) if *src_ty != resolved_ty => {
                         let src_m = src_ty.c_mangled();
                         let src_c = self.c_type(src_ty);
-                        let inner_arg = if self.is_managed_ty(src_ty) && Self::is_borrowed_alias(&value.kind) {
+                        let inner_arg = if self.is_managed_ty(src_ty) && self.borrows(&value.kind) {
                             format!("{src_c}_inc({val_c})")
                         } else {
                             val_c.clone()
@@ -4833,7 +5197,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     && self.perceus.can_skip_rc_inc(&f.name, &val_c);
                 let needs_inc = dyn_coerce.is_none()
                     && is_managed
-                    && Self::is_borrowed_alias(&value.kind)
+                    && self.borrows(&value.kind)
                     && !is_immortal_str
                     && !skip_for_borrow;
                 if let Some(coerced) = dyn_coerce {
@@ -4892,7 +5256,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             self.out.push_str(&format!("{}{} = {};\n", pad, name, take_c));
                         } else {
                             let skip_immortal = self.is_immortal_str_expr(&value.kind);
-                            let rhs_c = if Self::is_borrowed_alias(&value.kind) && !skip_immortal {
+                            let rhs_c = if self.borrows(&value.kind) && !skip_immortal {
                                 format!("{}_inc({})", ct, val_c)
                             } else {
                                 val_c
@@ -4909,7 +5273,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     } else {
                         let skip_immortal =
                             ct == "isurus_str" && self.is_immortal_str_expr(&value.kind);
-                        let rhs_c = if Self::is_borrowed_alias(&value.kind) && !skip_immortal {
+                        let rhs_c = if self.borrows(&value.kind) && !skip_immortal {
                             format!("{}_inc({})", ct, val_c)
                         } else {
                             val_c
@@ -4944,7 +5308,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                 if let Some(ct) = rc_ct {
                     let skip_immortal =
                         ct == "isurus_str" && self.is_immortal_str_expr(&value.kind);
-                    let rhs_c = if Self::is_borrowed_alias(&value.kind) && !skip_immortal {
+                    let rhs_c = if self.borrows(&value.kind) && !skip_immortal {
                         format!("{}_inc({})", ct, val_c)
                     } else {
                         val_c
@@ -4985,7 +5349,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     .cloned()
                     .unwrap_or_else(|| place_ty.clone());
                 let owned_c = if self.is_managed_ty(&val_ty)
-                    && Self::is_borrowed_alias(&value.kind)
+                    && self.borrows(&value.kind)
                     && !self.is_immortal_str_expr(&value.kind)
                 {
                     format!("{}_inc({})", self.c_type(&val_ty), val_c)
@@ -5272,7 +5636,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             let idx_tmp = self.fresh_tmp("idx");
                             self.out.push_str(&format!("{}{{\n", pad));
                             // Hold a reference for the loop: the body may write to the same map.
-                            let iter_c = if Self::is_borrowed_alias(&iter.kind) {
+                            let iter_c = if self.borrows(&iter.kind) {
                                 format!("{map_c}_inc({iter_c})")
                             } else {
                                 iter_c
@@ -5342,7 +5706,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             self.out.push_str(&format!("{}{{\n", pad));
                             // Hold a reference for the loop: the body may write to the same vector.
                             let iter_managed = self.is_managed_ty(&iter_ty);
-                            let iter_c = if iter_managed && Self::is_borrowed_alias(&iter.kind) {
+                            let iter_c = if iter_managed && self.borrows(&iter.kind) {
                                 format!("{vec_c}_inc({iter_c})")
                             } else {
                                 iter_c
@@ -5413,7 +5777,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     scrut_c
                 } else {
                     scrut_scope.push((stmp.clone(), scrut_ct.clone()));
-                    if Self::is_borrowed_alias(&scrutinee.kind) {
+                    if self.borrows(&scrutinee.kind) {
                         format!("{scrut_ct}_inc({scrut_c})")
                     } else {
                         scrut_c
@@ -5588,7 +5952,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     self.begin_temp_drops();
                     let hc = self.emit_expr(&h.handler, f, indent + 1, &mut prelude);
                     self.out.push_str(&prelude);
-                    let h_init = if Self::is_borrowed_alias(&h.handler.kind) {
+                    let h_init = if self.borrows(&h.handler.kind) {
                         format!("{}_inc({})", fn_ct, hc)
                     } else {
                         hc
@@ -5734,7 +6098,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     let val = self.emit_expr(a, f, indent, &mut prelude);
                     // The spawner may reassign its variable while the thread runs.
                     eval_args.push(match owned {
-                        Some(ct) if Self::is_borrowed_alias(&a.kind) => format!("{ct}_inc({val})"),
+                        Some(ct) if self.borrows(&a.kind) => format!("{ct}_inc({val})"),
                         _ => val,
                     });
                 }
@@ -5836,14 +6200,14 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             let ct = self.c_type(&f.ret_ty);
                             format!("{}_inc({})", ct, raw_val_c)
                         }
-                        ExprKind::MethodCall { method, .. }
-                            if ret_is_managed && matches!(method.as_str(), "get" | "at") =>
+                        ExprKind::MethodCall { .. }
+                            if ret_is_managed && self.borrows(&expr.kind) =>
                         {
                             let ct = self.c_type(&f.ret_ty);
                             format!("{}_inc({})", ct, raw_val_c)
                         }
                         ExprKind::Try(inner)
-                            if ret_is_managed && Self::is_borrowed_alias(&inner.kind) =>
+                            if ret_is_managed && self.borrows(&inner.kind) =>
                         {
                             let ct = self.c_type(&f.ret_ty);
                             format!("{}_inc({})", ct, raw_val_c)
@@ -5919,7 +6283,8 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     args,
                 } = &expr.kind
                 {
-                    if method == "set" {
+                    let through_place = self.writes_through_index(receiver);
+                    if method == "set" && !through_place {
                         let map_ty = self
                             .type_info
                             .expr_types
@@ -5950,14 +6315,14 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             let k_dec = k_ty
                                 .filter(|t| {
                                     self.is_managed_ty(t)
-                                        && !Self::is_borrowed_alias(&args[0].kind)
+                                        && !self.borrows(&args[0].kind)
                                         && !self.is_immortal_str_expr(&args[0].kind)
                                 })
                                 .map(|t| (self.fresh_tmp("mkey"), self.c_type(&t)));
                             let v_dec = v_ty
                                 .filter(|t| {
                                     self.is_managed_ty(t)
-                                        && !Self::is_borrowed_alias(&args[1].kind)
+                                        && !self.borrows(&args[1].kind)
                                         && !self.is_immortal_str_expr(&args[1].kind)
                                 })
                                 .map(|t| (self.fresh_tmp("mval"), self.c_type(&t)));
@@ -5988,7 +6353,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             return;
                         }
                     }
-                    if method == "push" {
+                    if method == "push" && !through_place {
                         if matches!(
                             &receiver.kind,
                             ExprKind::Ident(_) | ExprKind::FieldAccess { .. }
@@ -6023,7 +6388,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 if !matches!(src_ty, Type::DynTrait(_)) {
                                     let src_m = src_ty.c_mangled();
                                     let src_c = self.c_type(src_ty);
-                                    let inner_arg = if self.is_managed_ty(src_ty) && Self::is_borrowed_alias(&args[0].kind) {
+                                    let inner_arg = if self.is_managed_ty(src_ty) && self.borrows(&args[0].kind) {
                                         format!("{src_c}_inc({arg_c})")
                                     } else {
                                         arg_c
@@ -6042,7 +6407,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 let d = arg_ty_opt
                                     .filter(|t| {
                                         self.is_managed_ty(t)
-                                            && !Self::is_borrowed_alias(&args[0].kind)
+                                            && !self.borrows(&args[0].kind)
                                             && !self.is_immortal_str_expr(&args[0].kind)
                                     })
                                     .map(|t| (self.fresh_tmp("varg"), self.c_type(&t)));
@@ -6074,7 +6439,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             .expr_types
                             .get(&arg.span)
                             .is_some_and(|t| *t == Type::Str)
-                            && !Self::is_borrowed_alias(&arg.kind)
+                            && !self.borrows(&arg.kind)
                             && !self.is_immortal_str_expr(&arg.kind);
                         if is_owned_str {
                             let mut prelude = String::new();
@@ -6124,7 +6489,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     .expr_types
                     .get(&expr.span)
                     .is_some_and(|t| *t == Type::Str)
-                    && !Self::is_borrowed_alias(&expr.kind)
+                    && !self.borrows(&expr.kind)
                     && !self.is_immortal_str_expr(&expr.kind);
                 if is_discarded_owned_str {
                     let tmp = self.fresh_tmp("dtmp");
@@ -6647,7 +7012,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         if !matches!(src_ty, Type::DynTrait(_)) {
                             let src_m = src_ty.c_mangled();
                             let src_c = self.c_type(&src_ty);
-                            let inner_arg = if self.is_managed_ty(&src_ty) && Self::is_borrowed_alias(&a.kind) {
+                            let inner_arg = if self.is_managed_ty(&src_ty) && self.borrows(&a.kind) {
                                 format!("{src_c}_inc({raw})")
                             } else {
                                 raw
@@ -7622,7 +7987,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         .map(|sf| sf.ty.clone())
                         .or_else(|| self.type_info.expr_types.get(&fval.span).cloned());
                     let init_c = match fty {
-                        Some(ref t) if self.is_managed_ty(t) && Self::is_borrowed_alias(&fval.kind) => {
+                        Some(ref t) if self.is_managed_ty(t) && self.borrows(&fval.kind) => {
                             let fct = self.c_type(t);
                             format!("{}_inc({})", fct, vc)
                         }
@@ -7684,6 +8049,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         expr, receiver, method, args, f, indent, prelude,
                     );
                 }
+                if self.mutates_place(f, expr, receiver, method) {
+                    return self.emit_place_mutation(receiver, method, args, f, indent, prelude);
+                }
                 if matches!(&recv_ty, Type::Vec(_))
                     && matches!(method.as_str(), "swap" | "sort" | "sort_by" | "insert" | "remove")
                     && !self
@@ -7707,7 +8075,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         let tmp = self.fresh_tmp("cmp");
                         prelude.push_str(&format!("{pad}{fn_ct} {tmp} = {cc};\n"));
                         call_args.push_str(&format!(", {tmp}.env, {tmp}.fn"));
-                        if !Self::is_borrowed_alias(&a.kind) {
+                        if !self.borrows(&a.kind) {
                             if let Some(top) = self.temp_drops.last_mut() {
                                 top.push((tmp, fn_ct));
                             }
@@ -7730,7 +8098,15 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             Type::Vec(elem) if i == 1 => self.c_type(elem),
                             _ => "int64_t".to_string(),
                         };
-                        let ac = self.maybe_materialize_temp(a, ac, indent, prelude);
+                        let mut ac = self.maybe_materialize_temp(a, ac, indent, prelude);
+                        if i == 1 && self.type_graph.is_deep(&recv_ty) && self.borrows(&a.kind) {
+                            let held = self.fresh_tmp("held");
+                            prelude.push_str(&format!("{pad}{ct} {held} = {ct}_inc({ac});\n"));
+                            if let Some(top) = self.temp_drops.last_mut() {
+                                top.push((held.clone(), ct.clone()));
+                            }
+                            ac = held;
+                        }
                         let tmp = self.fresh_tmp("edit_arg");
                         prelude.push_str(&format!("{pad}{ct} {tmp} = {ac};\n"));
                         call_args.push_str(&format!(", {tmp}"));
@@ -7999,7 +8375,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             .cloned()
                             .filter(|t| {
                                 (t.is_rc() || *t == Type::Str)
-                                    && !Self::is_borrowed_alias(&args[0].kind)
+                                    && !self.borrows(&args[0].kind)
                                     && !self.is_immortal_str_expr(&args[0].kind)
                             })
                             .map(|t| (self.fresh_tmp("mkey"), self.c_type(&t)));
@@ -8010,7 +8386,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             .cloned()
                             .filter(|t| {
                                 (t.is_rc() || *t == Type::Str)
-                                    && !Self::is_borrowed_alias(&args[1].kind)
+                                    && !self.borrows(&args[1].kind)
                                     && !self.is_immortal_str_expr(&args[1].kind)
                             })
                             .map(|t| (self.fresh_tmp("mval"), self.c_type(&t)));
@@ -8053,7 +8429,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                             .cloned()
                             .filter(|t| {
                                 (t.is_rc() || *t == Type::Str)
-                                    && !Self::is_borrowed_alias(&args[0].kind)
+                                    && !self.borrows(&args[0].kind)
                                     && !self.is_immortal_str_expr(&args[0].kind)
                             })
                             .map(|t| (self.fresh_tmp("varg"), self.c_type(&t)));
@@ -8072,7 +8448,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     }
                     (Type::Opt(_), "is_some") | (Type::Opt(_), "is_none") => {
                         let neg = if method == "is_none" { "!" } else { "" };
-                        if self.is_managed_ty(&recv_ty) && !Self::is_borrowed_alias(&receiver.kind) {
+                        if self.is_managed_ty(&recv_ty) && !self.borrows(&receiver.kind) {
                             let recv_c = self.c_type(&recv_ty);
                             let ttmp = self.fresh_tmp("opt_chk");
                             let rtmp = self.fresh_tmp("opt_b");
@@ -8086,7 +8462,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     }
                     (Type::Res(_, _), "is_ok") | (Type::Res(_, _), "is_err") => {
                         let neg = if method == "is_err" { "!" } else { "" };
-                        if self.is_managed_ty(&recv_ty) && !Self::is_borrowed_alias(&receiver.kind) {
+                        if self.is_managed_ty(&recv_ty) && !self.borrows(&receiver.kind) {
                             let recv_c = self.c_type(&recv_ty);
                             let ttmp = self.fresh_tmp("res_chk");
                             let rtmp = self.fresh_tmp("res_b");
@@ -8109,7 +8485,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 if matches!(m.as_str(), "get" | "first" | "last")
                         );
                         let recv_owned = recv_managed
-                            && !Self::is_borrowed_alias(&receiver.kind)
+                            && !self.borrows(&receiver.kind)
                             && !is_borrowed_container_get;
                         let ttmp = self.fresh_tmp("opt_uwo");
                         let rtmp = self.fresh_tmp("opt_val");
@@ -8125,7 +8501,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         self.temp_drops.push(Vec::new());
                         let mut def_c = self.emit_expr(&args[0], f, indent + 1, &mut def_prelude);
                         let else_drops = self.temp_drops.pop().unwrap_or_default();
-                        if elem_managed && Self::is_borrowed_alias(&args[0].kind) {
+                        if elem_managed && self.borrows(&args[0].kind) {
                             def_c = format!("{elem_c}_inc({def_c})");
                         }
                         prelude.push_str(&def_prelude);
@@ -8150,7 +8526,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 if matches!(m.as_str(), "get" | "first" | "last")
                         );
                         let recv_owned = recv_managed
-                            && !Self::is_borrowed_alias(&receiver.kind)
+                            && !self.borrows(&receiver.kind)
                             && !is_borrowed_container_get;
                         let ttmp = self.fresh_tmp("res_uwo");
                         let rtmp = self.fresh_tmp("res_val");
@@ -8166,7 +8542,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         self.temp_drops.push(Vec::new());
                         let mut def_c = self.emit_expr(&args[0], f, indent + 1, &mut def_prelude);
                         let else_drops = self.temp_drops.pop().unwrap_or_default();
-                        if ok_managed && Self::is_borrowed_alias(&args[0].kind) {
+                        if ok_managed && self.borrows(&args[0].kind) {
                             def_c = format!("{ok_c}_inc({def_c})");
                         }
                         prelude.push_str(&def_prelude);
@@ -8201,7 +8577,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 if matches!(m.as_str(), "get" | "first" | "last")
                         );
                         let recv_owned = recv_managed
-                            && !Self::is_borrowed_alias(&receiver.kind)
+                            && !self.borrows(&receiver.kind)
                             && !is_borrowed_container_get;
                         let fn_arg = &args[0];
                         let fn_ty = self
@@ -8226,7 +8602,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         prelude.push_str(&format!("{pad}    {fn_ct} {fn_tmp} = {fn_c};\n"));
                         prelude.push_str(&format!("{pad}    {out_elem_c} {mv} = {fn_tmp}.fn({fn_tmp}.env, {ttmp}.value);\n"));
                         prelude.push_str(&format!("{pad}    {rtmp} = {out_c}_some({mv});\n"));
-                        if !Self::is_borrowed_alias(&fn_arg.kind) {
+                        if !self.borrows(&fn_arg.kind) {
                             prelude.push_str(&format!("{pad}    {fn_ct}_dec({fn_tmp});\n"));
                         }
                         for (dtmp, dct) in br_drops.into_iter().rev() {
@@ -8254,7 +8630,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 if matches!(m.as_str(), "get" | "first" | "last")
                         );
                         let recv_owned = recv_managed
-                            && !Self::is_borrowed_alias(&receiver.kind)
+                            && !self.borrows(&receiver.kind)
                             && !is_borrowed_container_get;
                         let fn_arg = &args[0];
                         let fn_ty = self
@@ -8277,7 +8653,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         prelude.push_str(&br_prelude);
                         prelude.push_str(&format!("{pad}    {fn_ct} {fn_tmp} = {fn_c};\n"));
                         prelude.push_str(&format!("{pad}    {rtmp} = {fn_tmp}.fn({fn_tmp}.env, {ttmp}.value);\n"));
-                        if !Self::is_borrowed_alias(&fn_arg.kind) {
+                        if !self.borrows(&fn_arg.kind) {
                             prelude.push_str(&format!("{pad}    {fn_ct}_dec({fn_tmp});\n"));
                         }
                         for (dtmp, dct) in br_drops.into_iter().rev() {
@@ -8313,7 +8689,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                                 if matches!(m.as_str(), "get" | "first" | "last")
                         );
                         let recv_owned = recv_managed
-                            && !Self::is_borrowed_alias(&receiver.kind)
+                            && !self.borrows(&receiver.kind)
                             && !is_borrowed_container_get;
                         let ttmp = self.fresh_tmp("opt_oko");
                         let rtmp = self.fresh_tmp("opt_okores");
@@ -8330,7 +8706,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         let mut err_expr = self.emit_expr(&args[0], f, indent + 1, &mut err_prelude);
                         let else_drops = self.temp_drops.pop().unwrap_or_default();
                         if err_managed
-                            && (Self::is_borrowed_alias(&args[0].kind)
+                            && (self.borrows(&args[0].kind)
                                 || self.is_immortal_str_expr(&args[0].kind))
                         {
                             err_expr = format!("{err_c}_inc({err_expr})");
@@ -8363,7 +8739,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         let err_c = self.c_type(err_ty);
                         let recv_managed = self.is_managed_ty(&recv_ty);
                         let err_managed = self.is_managed_ty(err_ty);
-                        let recv_owned = recv_managed && !Self::is_borrowed_alias(&receiver.kind);
+                        let recv_owned = recv_managed && !self.borrows(&receiver.kind);
                         let fn_arg = &args[0];
                         let fn_ty = self
                             .type_info
@@ -8387,7 +8763,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         prelude.push_str(&format!("{pad}    {fn_ct} {fn_tmp} = {fn_c};\n"));
                         prelude.push_str(&format!("{pad}    {out_ok_c} {mv} = {fn_tmp}.fn({fn_tmp}.env, {ttmp}.data.ok);\n"));
                         prelude.push_str(&format!("{pad}    {rtmp} = {out_c}_ok({mv});\n"));
-                        if !Self::is_borrowed_alias(&fn_arg.kind) {
+                        if !self.borrows(&fn_arg.kind) {
                             prelude.push_str(&format!("{pad}    {fn_ct}_dec({fn_tmp});\n"));
                         }
                         for (dtmp, dct) in br_drops.into_iter().rev() {
@@ -8421,7 +8797,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         let out_err_c = self.c_type(&out_err_ty);
                         let recv_managed = self.is_managed_ty(&recv_ty);
                         let ok_managed = self.is_managed_ty(ok_ty);
-                        let recv_owned = recv_managed && !Self::is_borrowed_alias(&receiver.kind);
+                        let recv_owned = recv_managed && !self.borrows(&receiver.kind);
                         let fn_arg = &args[0];
                         let fn_ty = self
                             .type_info
@@ -8450,7 +8826,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         prelude.push_str(&format!("{pad}    {fn_ct} {fn_tmp} = {fn_c};\n"));
                         prelude.push_str(&format!("{pad}    {out_err_c} {mv} = {fn_tmp}.fn({fn_tmp}.env, {ttmp}.data.err);\n"));
                         prelude.push_str(&format!("{pad}    {rtmp} = {out_c}_err({mv});\n"));
-                        if !Self::is_borrowed_alias(&fn_arg.kind) {
+                        if !self.borrows(&fn_arg.kind) {
                             prelude.push_str(&format!("{pad}    {fn_ct}_dec({fn_tmp});\n"));
                         }
                         for (dtmp, dct) in br_drops.into_iter().rev() {
@@ -8474,7 +8850,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         let err_c = self.c_type(err_ty);
                         let recv_managed = self.is_managed_ty(&recv_ty);
                         let err_managed = self.is_managed_ty(err_ty);
-                        let recv_owned = recv_managed && !Self::is_borrowed_alias(&receiver.kind);
+                        let recv_owned = recv_managed && !self.borrows(&receiver.kind);
                         let fn_arg = &args[0];
                         let fn_ty = self
                             .type_info
@@ -8496,7 +8872,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         prelude.push_str(&br_prelude);
                         prelude.push_str(&format!("{pad}    {fn_ct} {fn_tmp} = {fn_c};\n"));
                         prelude.push_str(&format!("{pad}    {rtmp} = {fn_tmp}.fn({fn_tmp}.env, {ttmp}.data.ok);\n"));
-                        if !Self::is_borrowed_alias(&fn_arg.kind) {
+                        if !self.borrows(&fn_arg.kind) {
                             prelude.push_str(&format!("{pad}    {fn_ct}_dec({fn_tmp});\n"));
                         }
                         for (dtmp, dct) in br_drops.into_iter().rev() {
@@ -8518,7 +8894,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         let ok_c = self.c_type(ok_ty);
                         let recv_managed = self.is_managed_ty(&recv_ty);
                         let ok_managed = self.is_managed_ty(ok_ty);
-                        let recv_owned = recv_managed && !Self::is_borrowed_alias(&receiver.kind);
+                        let recv_owned = recv_managed && !self.borrows(&receiver.kind);
                         let ttmp = self.fresh_tmp("res_ctx");
                         let rtmp = self.fresh_tmp("res_ctxres");
                         let ctx_str = self.fresh_tmp("ctx_s");
@@ -8550,7 +8926,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     _ => {
                         if let Type::DynTrait(tr_name) = &recv_ty {
                             let mut call_args = Vec::new();
-                            let dyn_recv_owned = !Self::is_borrowed_alias(&receiver.kind);
+                            let dyn_recv_owned = !self.borrows(&receiver.kind);
                             let recv_expr = if dyn_recv_owned {
                                 let dtmp = self.fresh_tmp("dynr");
                                 let dct = format!("IsurusDyn_{tr_name}");
@@ -8623,7 +8999,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         .get(&e.span)
                         .cloned()
                         .filter(|t| {
-                            self.is_managed_ty(t) && !Self::is_borrowed_alias(&e.kind)
+                            self.is_managed_ty(t) && !self.borrows(&e.kind)
                         })
                         .map(|t| (self.fresh_tmp("velem"), self.c_type(&t)));
                     if let Some((etmp, ect)) = e_dec {
@@ -8793,7 +9169,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     for (a, owned) in args.iter().zip(&owned_args) {
                         let val = self.emit_expr(a, f, indent, prelude);
                         eval_args.push(match owned {
-                            Some(ct) if Self::is_borrowed_alias(&a.kind) => format!("{ct}_inc({val})"),
+                            Some(ct) if self.borrows(&a.kind) => format!("{ct}_inc({val})"),
                             _ => val,
                         });
                     }
@@ -8952,7 +9328,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     }
                     Type::Res(_, _) => {
                         // The error outlives the local result it came from.
-                        if self.is_managed_ty(&inner_ty) && Self::is_borrowed_alias(&inner.kind) {
+                        if self.is_managed_ty(&inner_ty) && self.borrows(&inner.kind) {
                             dec_lines.insert_str(0, &format!("{pad}    {inner_c}_inc({ttmp});\n"));
                         }
                         prelude.push_str(&format!(
@@ -9267,7 +9643,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     let skip_immortal =
                         res_ty == Type::Str && self.is_immortal_str_expr(&arm.expr.kind);
                     let retain_arm = self.is_managed_ty(&res_ty)
-                        && Self::is_borrowed_alias(&arm.expr.kind)
+                        && self.borrows(&arm.expr.kind)
                         && !skip_immortal;
                     if retain_arm {
                         prelude.push_str(&format!(
@@ -9358,7 +9734,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
         let value = self.emit_expr(branch, f, indent, &mut branch_pre);
         prelude.push_str(&branch_pre);
         let immortal = *ty == Type::Str && self.is_immortal_str_expr(&branch.kind);
-        if self.is_managed_ty(ty) && Self::is_borrowed_alias(&branch.kind) && !immortal {
+        if self.is_managed_ty(ty) && self.borrows(&branch.kind) && !immortal {
             let ct = self.c_type(ty);
             prelude.push_str(&format!("{pad}{result} = {ct}_inc({value});\n"));
         } else {
@@ -9631,7 +10007,7 @@ impl<'a> CGen<'a> {
                     prelude.push_str(&format!("{pad}    {out_elem_ct}_dec({mv});\n"));
                 }
                 prelude.push_str(&format!("{pad}}}\n"));
-                if !Self::is_borrowed_alias(&fn_arg.kind) {
+                if !self.borrows(&fn_arg.kind) {
                     prelude.push_str(&format!("{pad}{fn_ct}_dec({fn_tmp});\n"));
                 }
                 out
@@ -9661,7 +10037,7 @@ impl<'a> CGen<'a> {
                     "{pad}    if ({fn_tmp}.fn({fn_tmp}.env, {ev})) {{ {out} = {vc}_push({out}, {ev}); }}\n"
                 ));
                 prelude.push_str(&format!("{pad}}}\n"));
-                if !Self::is_borrowed_alias(&fn_arg.kind) {
+                if !self.borrows(&fn_arg.kind) {
                     prelude.push_str(&format!("{pad}{fn_ct}_dec({fn_tmp});\n"));
                 }
                 out
@@ -9700,7 +10076,7 @@ impl<'a> CGen<'a> {
                 let acc = self.fresh_tmp("hacc");
                 prelude.push_str(&format!("{pad}{acc_ct} {acc} = {init_c};\n"));
                 if self.is_managed_ty(&acc_ty)
-                    && (Self::is_borrowed_alias(&init_arg.kind)
+                    && (self.borrows(&init_arg.kind)
                         || self.is_immortal_str_expr(&init_arg.kind))
                 {
                     prelude.push_str(&format!("{pad}{acc} = {acc_ct}_inc({acc});\n"));
@@ -9723,7 +10099,7 @@ impl<'a> CGen<'a> {
                 }
                 prelude.push_str(&format!("{pad}    {acc} = {next};\n"));
                 prelude.push_str(&format!("{pad}}}\n"));
-                if !Self::is_borrowed_alias(&fn_arg.kind) {
+                if !self.borrows(&fn_arg.kind) {
                     prelude.push_str(&format!("{pad}{fn_ct}_dec({fn_tmp});\n"));
                 }
                 acc
@@ -9763,7 +10139,7 @@ impl<'a> CGen<'a> {
                     ));
                 }
                 prelude.push_str(&format!("{pad}}}\n"));
-                if !Self::is_borrowed_alias(&fn_arg.kind) {
+                if !self.borrows(&fn_arg.kind) {
                     prelude.push_str(&format!("{pad}{fn_ct}_dec({fn_tmp});\n"));
                 }
                 res
@@ -9802,7 +10178,7 @@ impl<'a> CGen<'a> {
                     "{pad}    if ({fn_tmp}.fn({fn_tmp}.env, {ev})) {{ {res} = {opt_ct}_some({some_val}); break; }}\n"
                 ));
                 prelude.push_str(&format!("{pad}}}\n"));
-                if !Self::is_borrowed_alias(&fn_arg.kind) {
+                if !self.borrows(&fn_arg.kind) {
                     prelude.push_str(&format!("{pad}{fn_ct}_dec({fn_tmp});\n"));
                 }
                 res
@@ -9834,7 +10210,7 @@ impl<'a> CGen<'a> {
                     "{pad}    if ({fn_tmp}.fn({fn_tmp}.env, {ev})) {{ {res}++; }}\n"
                 ));
                 prelude.push_str(&format!("{pad}}}\n"));
-                if !Self::is_borrowed_alias(&fn_arg.kind) {
+                if !self.borrows(&fn_arg.kind) {
                     prelude.push_str(&format!("{pad}{fn_ct}_dec({fn_tmp});\n"));
                 }
                 res
@@ -9892,7 +10268,7 @@ impl<'a> CGen<'a> {
                 prelude.push_str(&format!("{pad}    }}\n"));
                 prelude.push_str(&format!("{pad}    {out_vc}_dec({mv});\n"));
                 prelude.push_str(&format!("{pad}}}\n"));
-                if !Self::is_borrowed_alias(&fn_arg.kind) {
+                if !self.borrows(&fn_arg.kind) {
                     prelude.push_str(&format!("{pad}{fn_ct}_dec({fn_tmp});\n"));
                 }
                 out
@@ -10044,7 +10420,7 @@ impl<'a> CGen<'a> {
                     let fn_c = self.emit_expr(fn_arg, f, indent, prelude);
                     let fn_tmp = self.fresh_tmp("ifn");
                     prelude.push_str(&format!("{pad}{fn_ct} {fn_tmp} = {fn_c};\n"));
-                    if !Self::is_borrowed_alias(&fn_arg.kind) {
+                    if !self.borrows(&fn_arg.kind) {
                         owned_closures.push((fn_ct, fn_tmp.clone()));
                     }
                     prepared_stages.push(PreparedStage {
@@ -10068,7 +10444,7 @@ impl<'a> CGen<'a> {
                     let fn_c = self.emit_expr(fn_arg, f, indent, prelude);
                     let fn_tmp = self.fresh_tmp("ifn");
                     prelude.push_str(&format!("{pad}{fn_ct} {fn_tmp} = {fn_c};\n"));
-                    if !Self::is_borrowed_alias(&fn_arg.kind) {
+                    if !self.borrows(&fn_arg.kind) {
                         owned_closures.push((fn_ct, fn_tmp.clone()));
                     }
                     let out_ct = self.c_type(out_ty);
@@ -10177,7 +10553,7 @@ impl<'a> CGen<'a> {
                 res_var = self.fresh_tmp("iacc");
                 prelude.push_str(&format!("{pad}{acc_ct} {res_var} = {init_c};\n"));
                 if self.is_managed_ty(&acc_ty)
-                    && (Self::is_borrowed_alias(&init_arg.kind)
+                    && (self.borrows(&init_arg.kind)
                         || self.is_immortal_str_expr(&init_arg.kind))
                 {
                     prelude.push_str(&format!("{pad}{res_var} = {acc_ct}_inc({res_var});\n"));
@@ -10185,7 +10561,7 @@ impl<'a> CGen<'a> {
                 let fn_c = self.emit_expr(fn_arg, f, indent, prelude);
                 term_fn_tmp = self.fresh_tmp("ifn");
                 prelude.push_str(&format!("{pad}{fn_ct} {term_fn_tmp} = {fn_c};\n"));
-                if !Self::is_borrowed_alias(&fn_arg.kind) {
+                if !self.borrows(&fn_arg.kind) {
                     owned_closures.push((fn_ct, term_fn_tmp.clone()));
                 }
                 acc_ty_opt = Some(acc_ty);
@@ -10209,7 +10585,7 @@ impl<'a> CGen<'a> {
                 let fn_c = self.emit_expr(fn_arg, f, indent, prelude);
                 term_fn_tmp = self.fresh_tmp("ifn");
                 prelude.push_str(&format!("{pad}{fn_ct} {term_fn_tmp} = {fn_c};\n"));
-                if !Self::is_borrowed_alias(&fn_arg.kind) {
+                if !self.borrows(&fn_arg.kind) {
                     owned_closures.push((fn_ct, term_fn_tmp.clone()));
                 }
                 res_var = self.fresh_tmp("ibool");
@@ -10236,7 +10612,7 @@ impl<'a> CGen<'a> {
                 let fn_c = self.emit_expr(fn_arg, f, indent, prelude);
                 term_fn_tmp = self.fresh_tmp("ifn");
                 prelude.push_str(&format!("{pad}{fn_ct} {term_fn_tmp} = {fn_c};\n"));
-                if !Self::is_borrowed_alias(&fn_arg.kind) {
+                if !self.borrows(&fn_arg.kind) {
                     owned_closures.push((fn_ct, term_fn_tmp.clone()));
                 }
                 let opt_ty = Type::Opt(Box::new(final_elem_ty.clone()));

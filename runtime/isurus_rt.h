@@ -2108,6 +2108,32 @@ static inline void isurus_closure_env_dec(void* env) {
     }
 }
 
+/* Release of recursive types. A buffer whose count reaches zero is linked into
+   the releasing thread's list through its own header, so dropping allocates
+   nothing and a tree of any depth uses a constant amount of C stack. */
+typedef struct isurus_drop_node {
+    struct isurus_drop_node* next;
+    void (*destroy)(struct isurus_drop_node*, struct isurus_drop_node**);
+} isurus_drop_node;
+
+static inline void isurus_drop_drain(isurus_drop_node** list) {
+    while (*list) {
+        isurus_drop_node* node = *list;
+        *list = node->next;
+        node->destroy(node, list);
+    }
+}
+
+/* ==, debug() and to_json() on recursive values recurse, so they stop here. */
+#ifndef ISURUS_MAX_VALUE_DEPTH
+#define ISURUS_MAX_VALUE_DEPTH 1000
+#endif
+
+static inline void isurus_depth_fail(const char* what, int limit) {
+    fprintf(stderr, "ISURUS DEPTH FAILURE: %s: value nests deeper than %d levels\n", what, limit);
+    exit(108);
+}
+
 /* Optional value template: opt[T] */
 #define ISURUS_DEFINE_OPT(NAME, T) \
     typedef struct { \
@@ -2167,14 +2193,7 @@ static inline void isurus_closure_env_dec(void* env) {
 
 /* Perceus-RC Vec template: vec[T] with unique in-place reuse & COW on shared rc > 1 */
 #define ISURUS_NOOP_RC(x) ((void)(x))
-#define ISURUS_DEFINE_VEC(NAME, ELEM_T, OPT_T, ELEM_INC, ELEM_DEC) \
-    typedef struct { \
-        isurus_rc_hdr hdr; \
-        int64_t len; \
-        int64_t cap; \
-        ELEM_T* data; \
-    } NAME##_buf; \
-    typedef NAME##_buf* NAME; \
+#define ISURUS_VEC_NEW_INC(NAME) \
     static inline NAME NAME##_new(void) { \
         NAME b = (NAME)malloc(sizeof(NAME##_buf)); \
         if (!b) isurus_oom(); \
@@ -2188,16 +2207,9 @@ static inline void isurus_closure_env_dec(void* env) {
     static inline NAME NAME##_inc(NAME v) { \
         if (v) (void)isurus_rc_add(&v->hdr.rc, 1); \
         return v; \
-    } \
-    static inline void NAME##_dec(NAME v) { \
-        if (!v) return; \
-        if (isurus_rc_add(&v->hdr.rc, -1) == 0) { \
-            for (int64_t i = 0; i < v->len; i++) { ELEM_DEC(v->data[i]); } \
-            free(v->data); \
-            free(v); \
-            (void)isurus_rc_add(&isurus_rc_live_allocs, -1); \
-        } \
-    } \
+    }
+
+#define ISURUS_VEC_OPS(NAME, ELEM_T, OPT_T, ELEM_INC, ELEM_DEC) \
     static inline NAME NAME##_ensure_unique(NAME v) { \
         if (isurus_rc_is_unique(&v->hdr.rc)) { \
             (void)isurus_rc_add(&isurus_rc_in_place_reuses, 1); \
@@ -2216,6 +2228,8 @@ static inline void isurus_closure_env_dec(void* env) {
         return copy; \
     } \
     static inline NAME NAME##_push(NAME v, ELEM_T elem) { \
+        /* Retained first: if elem reaches v, v is then shared and gets copied. */ \
+        ELEM_INC(elem); \
         v = NAME##_ensure_unique(v); \
         if (v->len >= v->cap) { \
             int64_t ncap = v->cap == 0 ? 4 : v->cap * 2; \
@@ -2224,7 +2238,6 @@ static inline void isurus_closure_env_dec(void* env) {
             v->data = ndata; \
             v->cap = ncap; \
         } \
-        ELEM_INC(elem); \
         v->data[v->len++] = elem; \
         return v; \
     } \
@@ -2308,6 +2321,64 @@ static inline void isurus_closure_env_dec(void* env) {
         } \
         return out; \
     }
+
+#define ISURUS_DEFINE_VEC(NAME, ELEM_T, OPT_T, ELEM_INC, ELEM_DEC) \
+    typedef struct { \
+        isurus_rc_hdr hdr; \
+        int64_t len; \
+        int64_t cap; \
+        ELEM_T* data; \
+    } NAME##_buf; \
+    typedef NAME##_buf* NAME; \
+    ISURUS_VEC_NEW_INC(NAME) \
+    static inline void NAME##_dec(NAME v) { \
+        if (!v) return; \
+        if (isurus_rc_add(&v->hdr.rc, -1) == 0) { \
+            for (int64_t i = 0; i < v->len; i++) { ELEM_DEC(v->data[i]); } \
+            free(v->data); \
+            free(v); \
+            (void)isurus_rc_add(&isurus_rc_live_allocs, -1); \
+        } \
+    } \
+    ISURUS_VEC_OPS(NAME, ELEM_T, OPT_T, ELEM_INC, ELEM_DEC)
+
+/* vec[...] of a recursive type: the handle is declared before the types that
+   hold it, and release goes through a work list so depth uses no C stack. */
+#define ISURUS_DECLARE_VEC_HANDLE(NAME) \
+    typedef struct NAME##_buf NAME##_buf; \
+    typedef NAME##_buf* NAME; \
+    static inline NAME NAME##_inc(NAME h); \
+    static inline void NAME##_release(NAME h, isurus_drop_node** list); \
+    static inline void NAME##_dec(NAME h);
+
+#define ISURUS_DEFINE_VEC_REC(NAME, ELEM_T, OPT_T, ELEM_INC, ELEM_RELEASE) \
+    struct NAME##_buf { \
+        isurus_drop_node drop; \
+        isurus_rc_hdr hdr; \
+        int64_t len; \
+        int64_t cap; \
+        ELEM_T* data; \
+    }; \
+    ISURUS_VEC_NEW_INC(NAME) \
+    static inline void NAME##_destroy(isurus_drop_node* node, isurus_drop_node** list) { \
+        NAME v = (NAME)(void*)node; \
+        for (int64_t i = 0; i < v->len; i++) { ELEM_RELEASE(v->data[i], list); } \
+        free(v->data); \
+        free(v); \
+        (void)isurus_rc_add(&isurus_rc_live_allocs, -1); \
+    } \
+    static inline void NAME##_release(NAME v, isurus_drop_node** list) { \
+        if (!v || isurus_rc_add(&v->hdr.rc, -1) != 0) return; \
+        v->drop.destroy = NAME##_destroy; \
+        v->drop.next = *list; \
+        *list = &v->drop; \
+    } \
+    static inline void NAME##_dec(NAME v) { \
+        isurus_drop_node* list = NULL; \
+        NAME##_release(v, &list); \
+        isurus_drop_drain(&list); \
+    } \
+    ISURUS_VEC_OPS(NAME, ELEM_T, OPT_T, ELEM_INC, ELEM_RELEASE)
 
 /* Ascending order for vec.sort(). NaN sorts after every other float; str compares bytes. */
 #define ISURUS_LESS_INT(a, b) ((a) < (b))
@@ -3218,18 +3289,7 @@ static inline bool isurus_eq_str(isurus_str a, isurus_str b) {
 }
 
 /* Perceus-RC Map template: map[K, V] with unique in-place reuse & COW on shared rc > 1 */
-#define ISURUS_DEFINE_MAP(NAME, K, V, OPT_V, EQ_FN, KEY_INC, KEY_DEC, VAL_INC, VAL_DEC) \
-    typedef struct { \
-        K key; \
-        V val; \
-    } NAME##_entry; \
-    typedef struct { \
-        isurus_rc_hdr hdr; \
-        int64_t len; \
-        int64_t cap; \
-        NAME##_entry* entries; \
-    } NAME##_buf; \
-    typedef NAME##_buf* NAME; \
+#define ISURUS_MAP_NEW_INC(NAME) \
     static inline NAME NAME##_new(void) { \
         NAME m = (NAME)malloc(sizeof(NAME##_buf)); \
         if (!m) isurus_oom(); \
@@ -3243,16 +3303,9 @@ static inline bool isurus_eq_str(isurus_str a, isurus_str b) {
     static inline NAME NAME##_inc(NAME m) { \
         if (m) (void)isurus_rc_add(&m->hdr.rc, 1); \
         return m; \
-    } \
-    static inline void NAME##_dec(NAME m) { \
-        if (!m) return; \
-        if (isurus_rc_add(&m->hdr.rc, -1) == 0) { \
-            for (int64_t i = 0; i < m->len; i++) { KEY_DEC(m->entries[i].key); VAL_DEC(m->entries[i].val); } \
-            free(m->entries); \
-            free(m); \
-            (void)isurus_rc_add(&isurus_rc_live_allocs, -1); \
-        } \
-    } \
+    }
+
+#define ISURUS_MAP_OPS(NAME, K, V, OPT_V, EQ_FN, KEY_INC, KEY_DEC, VAL_INC, VAL_DEC) \
     static inline NAME NAME##_ensure_unique(NAME m) { \
         if (isurus_rc_is_unique(&m->hdr.rc)) { \
             (void)isurus_rc_add(&isurus_rc_in_place_reuses, 1); \
@@ -3271,11 +3324,12 @@ static inline bool isurus_eq_str(isurus_str a, isurus_str b) {
         return copy; \
     } \
     static inline NAME NAME##_set(NAME m, K key, V val) { \
+        /* Retained first: if val reaches m, m is then shared and gets copied. */ \
+        VAL_INC(val); \
         m = NAME##_ensure_unique(m); \
         for (int64_t i = 0; i < m->len; i++) { \
             if (EQ_FN(m->entries[i].key, key)) { \
                 V old = m->entries[i].val; \
-                VAL_INC(val); \
                 m->entries[i].val = val; \
                 VAL_DEC(old); \
                 return m; \
@@ -3289,7 +3343,6 @@ static inline bool isurus_eq_str(isurus_str a, isurus_str b) {
             m->cap = ncap; \
         } \
         KEY_INC(key); \
-        VAL_INC(val); \
         m->entries[m->len].key = key; \
         m->entries[m->len].val = val; \
         m->len++; \
@@ -3331,6 +3384,71 @@ static inline bool isurus_eq_str(isurus_str a, isurus_str b) {
         return m ? m->len : 0; \
     }
 
+#define ISURUS_DEFINE_MAP(NAME, K, V, OPT_V, EQ_FN, KEY_INC, KEY_DEC, VAL_INC, VAL_DEC) \
+    typedef struct { \
+        K key; \
+        V val; \
+    } NAME##_entry; \
+    typedef struct { \
+        isurus_rc_hdr hdr; \
+        int64_t len; \
+        int64_t cap; \
+        NAME##_entry* entries; \
+    } NAME##_buf; \
+    typedef NAME##_buf* NAME; \
+    ISURUS_MAP_NEW_INC(NAME) \
+    static inline void NAME##_dec(NAME m) { \
+        if (!m) return; \
+        if (isurus_rc_add(&m->hdr.rc, -1) == 0) { \
+            for (int64_t i = 0; i < m->len; i++) { KEY_DEC(m->entries[i].key); VAL_DEC(m->entries[i].val); } \
+            free(m->entries); \
+            free(m); \
+            (void)isurus_rc_add(&isurus_rc_live_allocs, -1); \
+        } \
+    } \
+    ISURUS_MAP_OPS(NAME, K, V, OPT_V, EQ_FN, KEY_INC, KEY_DEC, VAL_INC, VAL_DEC)
+
+/* map[...] of a recursive type: the handle is declared before the types that
+   hold it, and release goes through a work list so depth uses no C stack. */
+#define ISURUS_DECLARE_MAP_HANDLE(NAME) \
+    typedef struct NAME##_buf NAME##_buf; \
+    typedef NAME##_buf* NAME; \
+    static inline NAME NAME##_inc(NAME h); \
+    static inline void NAME##_release(NAME h, isurus_drop_node** list); \
+    static inline void NAME##_dec(NAME h);
+
+#define ISURUS_DEFINE_MAP_REC(NAME, K, V, OPT_V, EQ_FN, KEY_INC, KEY_DEC, VAL_INC, VAL_DEC, VAL_RELEASE) \
+    typedef struct { \
+        K key; \
+        V val; \
+    } NAME##_entry; \
+    struct NAME##_buf { \
+        isurus_drop_node drop; \
+        isurus_rc_hdr hdr; \
+        int64_t len; \
+        int64_t cap; \
+        NAME##_entry* entries; \
+    }; \
+    ISURUS_MAP_NEW_INC(NAME) \
+    static inline void NAME##_destroy(isurus_drop_node* node, isurus_drop_node** list) { \
+        NAME m = (NAME)(void*)node; \
+        for (int64_t i = 0; i < m->len; i++) { KEY_DEC(m->entries[i].key); VAL_RELEASE(m->entries[i].val, list); } \
+        free(m->entries); \
+        free(m); \
+        (void)isurus_rc_add(&isurus_rc_live_allocs, -1); \
+    } \
+    static inline void NAME##_release(NAME m, isurus_drop_node** list) { \
+        if (!m || isurus_rc_add(&m->hdr.rc, -1) != 0) return; \
+        m->drop.destroy = NAME##_destroy; \
+        m->drop.next = *list; \
+        *list = &m->drop; \
+    } \
+    static inline void NAME##_dec(NAME m) { \
+        isurus_drop_node* list = NULL; \
+        NAME##_release(m, &list); \
+        isurus_drop_drain(&list); \
+    } \
+    ISURUS_MAP_OPS(NAME, K, V, OPT_V, EQ_FN, KEY_INC, KEY_DEC, VAL_INC, VAL_DEC)
 
 /* === ISURUS_RT_SEC:DECEPTION_BEGIN === */
 #if !defined(ISURUS_RT_SLIM) || defined(ISURUS_RT_NEED_DECEPTION)

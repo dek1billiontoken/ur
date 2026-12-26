@@ -2309,14 +2309,15 @@ fn main() -> unit {}
     let d = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(d.contains("E228_CYCLIC_TYPE"), "expected E228, got:\n{d}");
 
-    // Mutual cycle A -> B -> A
+    // Mutual cycle A -> B -> A with no vec or map on it. A cycle that passes
+    // through one is allowed; see tests/recursive_types.rs.
     let f_mut = tmp.join("mut.isr");
     fs::write(
         &f_mut,
         r#"
 mod mut_bad
 struct A { b: opt[B] }
-struct B { a: vec[A] }
+struct B { a: opt[A] }
 fn main() -> unit {}
 "#,
     ).unwrap();
