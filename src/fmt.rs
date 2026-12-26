@@ -1389,7 +1389,11 @@ fn fmt_expr(expr: &Expr) -> String {
             args,
         } => {
             let a: Vec<String> = args.iter().map(fmt_expr).collect();
-            format!("{}.{}({})", fmt_postfix_base(receiver), method, a.join(", "))
+            if method == SLICE_METHOD {
+                format!("{}[{}]", fmt_postfix_base(receiver), a.join(".."))
+            } else {
+                format!("{}.{}({})", fmt_postfix_base(receiver), method, a.join(", "))
+            }
         }
         ExprKind::Index { object, index } => {
             format!("{}[{}]", fmt_postfix_base(object), fmt_expr(index))

@@ -4655,6 +4655,24 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Checks an element position: an `i64` that is not secret.
+    fn check_position(&mut self, index: &Expr) {
+        match self.check_expr(index, Some(&Type::I64)) {
+            Some(Type::I64) | None => {}
+            Some(t @ Type::Secret(_)) => self.err_patch(
+                index.span,
+                "E217_SECRET_IN_CONTROL_FLOW",
+                format!("secret value of type {} cannot be used as an index (cache timing side-channel)", t.display()),
+                "avoid secret-dependent indexing or explicitly call declassify(...)",
+            ),
+            Some(t) => self.err(
+                index.span,
+                "E202_TYPE_MISMATCH",
+                format!("vec index must be i64, got {}", t.display()),
+            ),
+        }
+    }
+
     /// Checks the `fn(T, T) -> bool` given to `vec.sort_by`. It is called here,
     /// so the caller needs whatever capabilities it uses.
     fn check_comparator(&mut self, elem: &Type, before: &Expr) {
@@ -6957,6 +6975,78 @@ impl<'a> FnChecker<'a> {
                         }
                         self.check_comparator(elem, &args[0]);
                         Some(Type::Unit)
+                    }
+                    (Type::Vec(elem), "insert") if !self.has_user_method(&recv_ty, "insert") => {
+                        self.check_place(receiver, "call insert() on");
+                        if args.len() != 2 {
+                            self.err(
+                                expr.span,
+                                "E205_ARITY_MISMATCH",
+                                "vec.insert(i, x) expects 2 arguments",
+                            );
+                            for a in args {
+                                let _ = self.check_expr(a, None);
+                            }
+                            return Some(Type::Unit);
+                        }
+                        self.check_position(&args[0]);
+                        if let Some(at) = self.check_expr(&args[1], Some(elem)) {
+                            let boxes_into_dyn =
+                                matches!(**elem, Type::DynTrait(_)) && at != **elem;
+                            if boxes_into_dyn || !self.can_assign(elem, &at) {
+                                self.err(
+                                    args[1].span,
+                                    "E202_TYPE_MISMATCH",
+                                    format!(
+                                        "vec.insert() expects {}, got {}",
+                                        elem.display(),
+                                        at.display()
+                                    ),
+                                );
+                            }
+                        }
+                        Some(Type::Unit)
+                    }
+                    (Type::Vec(elem), "remove") if !self.has_user_method(&recv_ty, "remove") => {
+                        self.check_place(receiver, "call remove() on");
+                        if args.len() != 1 {
+                            self.err(
+                                expr.span,
+                                "E205_ARITY_MISMATCH",
+                                "vec.remove(i) expects 1 argument",
+                            );
+                        }
+                        for a in args {
+                            self.check_position(a);
+                        }
+                        Some((**elem).clone())
+                    }
+                    (Type::Vec(elem), SLICE_METHOD) => {
+                        for a in args {
+                            self.check_position(a);
+                        }
+                        if self.is_linear_type(elem) {
+                            self.err(
+                                expr.span,
+                                "E202_TYPE_MISMATCH",
+                                format!(
+                                    "a slice copies its elements, which linear {} does not allow",
+                                    elem.display()
+                                ),
+                            );
+                        }
+                        Some(recv_ty.clone())
+                    }
+                    (_, SLICE_METHOD) => {
+                        for a in args {
+                            self.check_position(a);
+                        }
+                        self.err(
+                            expr.span,
+                            "E202_TYPE_MISMATCH",
+                            format!("only a vec can be sliced, got {}", recv_ty.display()),
+                        );
+                        None
                     }
                     (Type::Map(_, _), "len") => {
                         if !args.is_empty() {

@@ -845,7 +845,7 @@ fn mutated_receivers(expr: &Expr, out: &mut HashSet<String>) {
             args,
         } => {
             if let ExprKind::Ident(name) = &receiver.kind {
-                if !matches!(method.as_str(), "len" | "at" | "get" | "push" | "swap" | "sort" | "sort_by") {
+                if !matches!(method.as_str(), "len" | "at" | "get" | "push" | "insert" | "[..]" | "swap" | "sort" | "sort_by") {
                     out.insert(name.clone());
                 }
             }

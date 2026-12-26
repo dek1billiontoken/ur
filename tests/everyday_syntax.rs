@@ -28,6 +28,11 @@ const SORT_BY: (&str, &str) = (
     include_str!("fixtures/everyday_sort_by.expected"),
 );
 
+const VEC_EDIT: (&str, &str) = (
+    include_str!("fixtures/everyday_vec_edit.isr"),
+    include_str!("fixtures/everyday_vec_edit.expected"),
+);
+
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("isurus_everyday_{}_{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -355,6 +360,7 @@ fn generated_c_is_strict_c99() {
     assert_strict_c99("consts", &consts_files());
     assert_strict_c99("if_expr", &[("main.isr", IF_EXPR.0)]);
     assert_strict_c99("sort_by", &[("main.isr", SORT_BY.0)]);
+    assert_strict_c99("vec_edit", &[("main.isr", VEC_EDIT.0)]);
 }
 
 #[test]
@@ -474,4 +480,85 @@ fn prover_does_not_ignore_sort_by() {
     let src = "mod m\n\npub fn f() -> i64\n    post (r) => r == 2\n{\n    let mut v = [2, 1]\n    v.sort_by(|a: i64, b: i64| a < b)\n    return v[0]\n}\n";
     let out = isurus("sort_by_prove", &["prove"], src);
     assert!(text(&out).contains("[UNSUPPORTED] f"), "{}", text(&out));
+}
+
+#[test]
+fn insert_remove_and_slice_run() {
+    assert_runs("vec_edit", &[("main.isr", VEC_EDIT.0)], VEC_EDIT.1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn insert_remove_and_slice_are_clean_under_sanitizers() {
+    assert_sanitized("vec_edit", &[("main.isr", VEC_EDIT.0)], VEC_EDIT.1);
+}
+
+#[test]
+fn insert_remove_and_slice_bounds_trap() {
+    for (name, stmt) in [
+        ("insert_past_end", "v.insert(3, 1)"),
+        ("insert_negative", "v.insert(0 - 1, 1)"),
+        ("remove_at_len", "let x = v.remove(2)"),
+        ("remove_negative", "v.remove(0 - 1)"),
+        ("slice_past_end", "let x = v[0..3]"),
+        ("slice_backwards", "let x = v[2..1]"),
+        ("slice_negative", "let x = v[0 - 1..1]"),
+        ("slice_starts_past_end", "let x = v[3..3]"),
+        // The bounds check on `v[1]` must survive the removal before it.
+        ("index_after_remove", "if 1 < v.len() {\n        v.remove(0)\n        let x = v[1]\n    }"),
+    ] {
+        assert_traps(&format!("edit_{name}"), &main_body(&format!("let mut v = [1, 2]\n    {stmt}")), 102);
+    }
+}
+
+#[test]
+fn insert_remove_and_slice_are_checked() {
+    let mismatch = "E202_TYPE_MISMATCH";
+    let linear = "linear struct L { x: i64 }\nfn eat(l: L) {}\n";
+    let body = |b: &str| format!("mod m\n\n{linear}\nfn f(s: secret[i64], u: untrusted[str]) {{\n    {b}\n}}\n");
+    for (name, stmts, code) in [
+        ("insert_immutable", "let v = [1]\n    v.insert(0, 1)", "E203"),
+        ("remove_immutable", "let v = [1]\n    let x = v.remove(0)", "E203"),
+        ("insert_arity", "let mut v = [1]\n    v.insert(0)", "E205"),
+        ("insert_type", "let mut v = [1]\n    v.insert(0, \"a\")", mismatch),
+        ("insert_untrusted", "let mut v = [\"a\"]\n    v.insert(0, u)", mismatch),
+        ("insert_secret", "let mut v = [1]\n    v.insert(0, s)", mismatch),
+        ("insert_at_secret", "let mut v = [1]\n    v.insert(s, 1)", "E217"),
+        ("remove_at_secret", "let mut v = [1]\n    let x = v.remove(s)", "E217"),
+        ("slice_at_secret", "let v = [1]\n    let x = v[0..s]", "E217"),
+        ("slice_str", "let v = \"abc\"\n    let x = v[0..1]", "only a vec can be sliced"),
+        ("slice_inclusive", "let v = [1]\n    let x = v[0..=1]", "range expressions"),
+        ("slice_assign", "let mut v = [1]\n    v[0..1] = [2]", "E102"),
+        ("slice_compound", "let mut v = [1]\n    v[0..1] += 2", "E102"),
+        ("slice_element_assign", "let mut v = [1]\n    v[0..1][0] = 2", "E203"),
+        ("slice_insert", "let mut v = [1]\n    v[0..1].insert(0, 2)", "E203"),
+        ("slice_linear", "let v = vec[L]()\n    let x = v[0..0]", "linear"),
+        ("insert_moves", "let mut v = vec[L]()\n    let l = L { x: 1 }\n    v.insert(0, l)\n    eat(l)", "E219"),
+    ] {
+        assert_rejected(&format!("edit_{name}"), &body(stmts), code);
+    }
+}
+
+#[test]
+fn user_defined_insert_and_remove_win() {
+    let src = "mod m\n\ntrait S {\n    fn insert(self: Self, k: i64) -> i64\n    fn remove(self: Self) -> i64\n}\n\nimpl S for vec[i64] {\n    fn insert(self: vec[i64], k: i64) -> i64 {\n        return self.len() + k\n    }\n    fn remove(self: vec[i64]) -> i64 {\n        return 7\n    }\n}\n\npub fn main()\n    uses [IO]\n{\n    let v = [1, 2]\n    print_i64(v.insert(10))\n    print_i64(v.remove())\n}\n";
+    assert_runs("user_insert", &[("main.isr", src)], "12\n7\n");
+}
+
+#[test]
+fn prover_does_not_ignore_insert_or_remove() {
+    let src = "mod m\n\npub fn f() -> i64\n    post (r) => r == 1\n{\n    let mut v = [1, 2]\n    let x = v.remove(0)\n    return v[0]\n}\n\npub fn g() -> i64\n    post (r) => r == 1\n{\n    let mut v = [1, 2]\n    if true { v.insert(0, 5) }\n    return v[0]\n}\n";
+    let out = isurus("edit_prove", &["prove"], src);
+    for name in ["f", "g"] {
+        assert!(text(&out).contains(&format!("[UNSUPPORTED] {name}")), "{}", text(&out));
+    }
+}
+
+#[test]
+fn formatter_keeps_slices() {
+    assert_formats(
+        "fmt_slice",
+        "mod m\n\nfn f(a: vec[i64]) {\n  let mut v=a\n  v.insert( 0,1 )\n  let x = v.remove(0)+v[ 1 .. v.len() - 1 ].len()\n}\n",
+        "mod m\n\nfn f(a: vec[i64]) {\n    let mut v = a\n    v.insert(0, 1)\n    let x = v.remove(0) + v[1..v.len() - 1].len()\n}\n",
+    );
 }

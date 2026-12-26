@@ -7661,7 +7661,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                     );
                 }
                 if matches!(&recv_ty, Type::Vec(_))
-                    && matches!(method.as_str(), "swap" | "sort" | "sort_by")
+                    && matches!(method.as_str(), "swap" | "sort" | "sort_by" | "insert" | "remove")
                     && !self
                         .type_info
                         .resolved_methods
@@ -7695,10 +7695,44 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                         prelude.push_str(&format!("{pad}int64_t {tmp} = {ac};\n"));
                         call_args.push_str(&format!(", {tmp}"));
                     }
+                    // Arguments are held in variables, so that they are read before
+                    // the place is made writable.
+                    for (i, a) in args.iter().enumerate() {
+                        if method != "insert" && method != "remove" {
+                            break;
+                        }
+                        let ac = self.emit_expr(a, f, indent, prelude);
+                        let ct = match &recv_ty {
+                            Type::Vec(elem) if i == 1 => self.c_type(elem),
+                            _ => "int64_t".to_string(),
+                        };
+                        let ac = self.maybe_materialize_temp(a, ac, indent, prelude);
+                        let tmp = self.fresh_tmp("edit_arg");
+                        prelude.push_str(&format!("{pad}{ct} {tmp} = {ac};\n"));
+                        call_args.push_str(&format!(", {tmp}"));
+                    }
                     let place = self.emit_place(receiver, &mut indices.into_iter(), indent, prelude);
-                    return format!("{}_{}(&({}){})", self.c_type(&recv_ty), method, place, call_args);
+                    let call = format!("{}_{}(&({}){})", self.c_type(&recv_ty), method, place, call_args);
+                    return match &recv_ty {
+                        Type::Vec(elem) if method == "remove" => {
+                            let ct = self.c_type(elem);
+                            let tmp = self.fresh_tmp("removed");
+                            prelude.push_str(&format!("{pad}{ct} {tmp} = {call};\n"));
+                            tmp
+                        }
+                        _ => call,
+                    };
                 }
                 let rc = self.emit_expr(receiver, f, indent, prelude);
+                if matches!(recv_ty, Type::Vec(_)) && method == SLICE_METHOD {
+                    let rc = self.maybe_materialize_temp(receiver, rc, indent, prelude);
+                    let start = self.emit_expr(&args[0], f, indent, prelude);
+                    let end = self.emit_expr(&args[1], f, indent, prelude);
+                    let ct = self.c_type(&recv_ty);
+                    let tmp = self.fresh_tmp("slice");
+                    prelude.push_str(&format!("{pad}{ct} {tmp} = {ct}_slice({rc}, {start}, {end});\n"));
+                    return tmp;
+                }
                 match (&recv_ty, method.as_str()) {
                     (Type::Tensor(_, dims), "rank") => format!("((void)({rc}), (int64_t){})", dims.len()),
                     (Type::Tensor(_, dims), "len") => {
@@ -9255,9 +9289,9 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
         }
     }
 
-    /// Indexing the vector an `if` expression made must release it afterwards.
-    /// Only for elements that are copied out: a counted element borrowed from
-    /// the vector has to stay valid for as long as its consumer needs it.
+    /// Indexing a vector that an `if` expression or a slice made must release it,
+    /// at the end of the statement: the element read from it is borrowed until
+    /// its consumer has taken a reference of its own.
     fn release_indexed_temporary(
         &mut self,
         object: &Expr,
@@ -9266,8 +9300,12 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
         pad: &str,
         prelude: &mut String,
     ) -> String {
-        let copied = matches!(ty, Type::Vec(elem) if !self.is_managed_ty(elem));
-        if !copied || !matches!(object.kind, ExprKind::If { .. }) {
+        let made_here = match &object.kind {
+            ExprKind::If { .. } => true,
+            ExprKind::MethodCall { method, .. } => method == SLICE_METHOD,
+            _ => false,
+        };
+        if !matches!(ty, Type::Vec(_)) || !made_here {
             return value;
         }
         let ct = self.c_type(ty);

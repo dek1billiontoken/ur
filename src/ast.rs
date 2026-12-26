@@ -667,6 +667,9 @@ pub enum UnaryOp {
     BitNot,
 }
 
+/// The method name the parser gives `v[a..b]`. No source method can have it.
+pub const SLICE_METHOD: &str = "[..]";
+
 #[derive(Debug, Clone)]
 pub struct Expr {
     pub kind: ExprKind,

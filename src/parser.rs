@@ -2081,13 +2081,23 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let index = self.parse_expr()?;
                     self.expect(TokenKind::RBracket, "']'");
-                    expr = Expr {
-                        kind: ExprKind::Index {
-                            object: Box::new(expr),
-                            index: Box::new(index),
+                    let object = Box::new(expr);
+                    let kind = match index.kind {
+                        ExprKind::Range {
+                            start,
+                            end,
+                            inclusive: false,
+                        } => ExprKind::MethodCall {
+                            receiver: object,
+                            method: SLICE_METHOD.to_string(),
+                            args: vec![*start, *end],
                         },
-                        span: sp,
+                        kind => ExprKind::Index {
+                            object,
+                            index: Box::new(Expr { kind, ..index }),
+                        },
                     };
+                    expr = Expr { kind, span: sp };
                 }
                 TokenKind::Question => {
                     let sp = self.peek().span;
@@ -2884,7 +2894,11 @@ pub fn expr_to_string(expr: &Expr) -> String {
             args,
         } => {
             let a: Vec<String> = args.iter().map(expr_to_string).collect();
-            format!("{}.{}({})", postfix_base_to_string(receiver), method, a.join(", "))
+            if method == SLICE_METHOD {
+                format!("{}[{}]", postfix_base_to_string(receiver), a.join(".."))
+            } else {
+                format!("{}.{}({})", postfix_base_to_string(receiver), method, a.join(", "))
+            }
         }
         ExprKind::Index { object, index } => {
             format!("{}[{}]", postfix_base_to_string(object), expr_to_string(index))
