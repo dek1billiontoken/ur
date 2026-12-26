@@ -2294,13 +2294,14 @@ fn v21_cycle_check_and_arena_reclaim() {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
 
-    // Direct self-cycle via opt[Node]
+    // Direct self-cycle with no finite value. Through opt it is allowed; see
+    // tests/recursive_types.rs.
     let f_cyc = tmp.join("cyc.isr");
     fs::write(
         &f_cyc,
         r#"
 mod cyc_bad
-struct Node { val: i64, next: opt[Node] }
+struct Node { val: i64, next: Node }
 fn main() -> unit {}
 "#,
     ).unwrap();
@@ -2309,15 +2310,14 @@ fn main() -> unit {}
     let d = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(d.contains("E228_CYCLIC_TYPE"), "expected E228, got:\n{d}");
 
-    // Mutual cycle A -> B -> A with no vec or map on it. A cycle that passes
-    // through one is allowed; see tests/recursive_types.rs.
+    // Mutual cycle A -> B -> A with nothing that could be empty.
     let f_mut = tmp.join("mut.isr");
     fs::write(
         &f_mut,
         r#"
 mod mut_bad
-struct A { b: opt[B] }
-struct B { a: opt[A] }
+struct A { b: B }
+struct B { a: A }
 fn main() -> unit {}
 "#,
     ).unwrap();

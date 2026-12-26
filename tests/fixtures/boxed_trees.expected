@@ -1,0 +1,23 @@
+20 30 40 50 60 70 80 
+true
+false
+50 60 70 80 
+20 30 40 50 60 70 80 
+true
+false
+Tree { v: 50, left: None, right: Some(Tree { v: 70, left: Some(Tree { v: 60, left: None, right: None }), right: Some(Tree { v: 80, left: None, right: None }) }) }
+{"v":50,"left":null,"right":{"v":70,"left":{"v":60,"left":null,"right":null},"right":{"v":80,"left":null,"right":null}}}
+true
+5
+3
+List { v: 4, next: Some(List { v: 3, next: Some(List { v: 2, next: Some(List { v: 1, next: Some(List { v: 0, next: None }) }) }) }) }
+4
+1
+3
+2
+Add(Pair { a: Num(5), b: Neg(Add(Pair { a: Num(1), b: Num(2) })) })
+{"Add":{"a":{"Num":5},"b":{"Neg":{"Add":{"a":{"Num":1},"b":{"Num":2}}}}}}
+true
+5
+ab
+1

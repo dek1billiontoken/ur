@@ -1,4 +1,5 @@
-//! Structs and enums that refer to themselves through `vec[...]` and `map[K, ...]`.
+//! Structs and enums that refer to themselves: through `vec[...]` and
+//! `map[K, ...]`, or through `opt`, `res` and enum payloads, which are boxed.
 
 use std::fs;
 use std::path::PathBuf;
@@ -87,6 +88,115 @@ fn main() -> unit uses [IO] {
 }
 "#;
 const DEEP_OUT: &str = "999999\n200000\n200000\n99999\n100000\n100000\n";
+
+const BOXED_TREES: (&str, &str) = (
+    include_str!("fixtures/boxed_trees.isr"),
+    include_str!("fixtures/boxed_trees.expected"),
+);
+const BOXED_SHAPES: (&str, &str) = (
+    include_str!("fixtures/boxed_shapes.isr"),
+    include_str!("fixtures/boxed_shapes.expected"),
+);
+const BOXED_SHARING: (&str, &str) = (
+    include_str!("fixtures/boxed_sharing.isr"),
+    include_str!("fixtures/boxed_sharing.expected"),
+);
+const BOXED_MODULES: &str = include_str!("fixtures/boxed_modules.isr");
+const BOXED_MODULES_LIB: &str = include_str!("fixtures/boxed_modules_lib.isr");
+const BOXED_MODULES_OUT: &str = include_str!("fixtures/boxed_modules.expected");
+
+fn boxed_module_files() -> [(&'static str, &'static str); 2] {
+    [
+        ("main.isr", BOXED_MODULES),
+        ("boxed_modules_lib.isr", BOXED_MODULES_LIB),
+    ]
+}
+
+/// Long chains through boxes: a list, a left-leaning tree, enum, `res` and
+/// mixed `vec`/`map`/`opt` chains, then a tree that two threads share.
+const DEEP_BOXED: &str = r#"mod main
+
+struct List { v: i64, next: opt[List] }
+struct Tree { v: i64, left: opt[Tree], right: opt[Tree] }
+enum N { Z, S(N) }
+struct R { r: res[R, str] }
+enum Expr { Num(i64), Neg(Expr), Add(Pair) }
+struct Pair { a: Expr, b: Expr }
+struct Mix { next: opt[Mix], kids: vec[Mix], m: map[str, Mix], s: str }
+
+fn list(n: i64) -> i64 {
+    let mut l = List { v: 0, next: None }
+    for i in 0..n {
+        l = List { v: i, next: Some(l) }
+    }
+    return l.v
+}
+
+fn lefty(n: i64) -> i64 {
+    let mut t = Tree { v: 0, left: None, right: None }
+    for i in 0..n {
+        let leaf = Tree { v: i, left: None, right: None }
+        t = Tree { v: i, left: Some(t), right: Some(leaf) }
+    }
+    return t.v
+}
+
+fn others(n: i64) -> i64 {
+    let mut a = N.Z
+    let mut r = R { r: Err("end") }
+    let mut e = Expr.Num(1)
+    let mut x = Mix { next: None, kids: [], m: map[str, Mix](), s: "" }
+    for i in 0..n {
+        a = N.S(a)
+        r = R { r: Ok(r) }
+        if i % 2 == 0 {
+            e = Expr.Neg(e)
+        } else {
+            e = Expr.Add(Pair { a: Expr.Num(i), b: e })
+        }
+        let k = i % 3
+        if k == 0 {
+            x = Mix { next: Some(x), kids: [], m: map[str, Mix](), s: str_concat("a", "b") }
+        }
+        if k == 1 {
+            x = Mix { next: None, kids: [x], m: map[str, Mix](), s: "" }
+        }
+        if k == 2 {
+            let mut m = map[str, Mix]()
+            m.set("k", x)
+            x = Mix { next: None, kids: [], m: m, s: "" }
+        }
+    }
+    return n
+}
+
+fn share(t: Tree, n: i64) -> i64 {
+    let mut total = 0
+    for i in 0..n {
+        let mut mine = t
+        mine.right = Some(t)
+        total += mine.v
+    }
+    return total
+}
+
+fn main() -> unit uses [IO] {
+    print_i64(list(1000000))
+    print_i64(lefty(500000))
+    print_i64(others(100000))
+    let shared = Tree { v: 1, left: Some(Tree { v: 2, left: None, right: None }), right: None }
+    scope {
+        let a = spawn share(shared, 100000)
+        let b = spawn share(shared, 100000)
+        print_i64(await a)
+        print_i64(await b)
+        print_i64(share(shared, 100000))
+        spawn others(10000)
+        spawn others(10000)
+    }
+}
+"#;
+const DEEP_BOXED_OUT: &str = "999999\n499999\n100000\n100000\n100000\n100000\n";
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("isurus_recursive_{}_{}", name, std::process::id()));
@@ -205,12 +315,73 @@ fn recursive_types_are_clean_under_sanitizers() {
     assert_sanitized("modules", &module_files(), MODULES_OUT);
 }
 
+#[test]
+fn boxed_trees_lists_and_expressions_run() {
+    assert_runs("boxed_trees", &[("main.isr", BOXED_TREES.0)], BOXED_TREES.1);
+}
+
+#[test]
+fn boxed_generics_mutual_recursion_and_mixed_cycles_run() {
+    assert_runs("boxed_shapes", &[("main.isr", BOXED_SHAPES.0)], BOXED_SHAPES.1);
+}
+
+/// Copies share boxes, so none of them may change what another one holds.
+#[test]
+fn values_that_share_boxes_stay_independent() {
+    assert_runs("boxed_sharing", &[("main.isr", BOXED_SHARING.0)], BOXED_SHARING.1);
+}
+
+#[test]
+fn boxed_types_cross_modules() {
+    assert_runs("boxed_modules", &boxed_module_files(), BOXED_MODULES_OUT);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn boxed_types_are_clean_under_sanitizers() {
+    assert_sanitized("boxed_trees", &[("main.isr", BOXED_TREES.0)], BOXED_TREES.1);
+    assert_sanitized("boxed_shapes", &[("main.isr", BOXED_SHAPES.0)], BOXED_SHAPES.1);
+    assert_sanitized("boxed_sharing", &[("main.isr", BOXED_SHARING.0)], BOXED_SHARING.1);
+    assert_sanitized("boxed_modules", &boxed_module_files(), BOXED_MODULES_OUT);
+}
+
+#[test]
+fn deep_boxed_values_drop_without_recursion() {
+    assert_runs("deep_boxed", &[("main.isr", DEEP_BOXED)], DEEP_BOXED_OUT);
+}
+
+#[cfg(unix)]
+#[test]
+fn deep_boxed_values_drop_on_a_256k_stack() {
+    let Some(bin) = compile_c("deep_boxed_small", "cc", &["-O2"], &[("main.isr", DEEP_BOXED)])
+    else {
+        return;
+    };
+    // Threads get their own stacks; only the main thread is limited here.
+    let run = Command::new("sh")
+        .args(["-c", "ulimit -s 256 && exec \"$0\""])
+        .arg(&bin)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(bin.parent().unwrap());
+    assert!(run.status.success(), "{}", text(&run));
+    assert_eq!(stdout(&run), DEEP_BOXED_OUT);
+}
+
 #[cfg(unix)]
 #[test]
 fn generated_c_is_strict() {
     let flags = ["-Wall", "-Wextra", "-Werror"];
     for cc in ["gcc", "clang"] {
-        for (name, src) in [("trees", TREES.0), ("shapes", SHAPES.0), ("deep", DEEP)] {
+        for (name, src) in [
+            ("trees", TREES.0),
+            ("shapes", SHAPES.0),
+            ("deep", DEEP),
+            ("boxed_trees", BOXED_TREES.0),
+            ("boxed_shapes", BOXED_SHAPES.0),
+            ("boxed_sharing", BOXED_SHARING.0),
+            ("deep_boxed", DEEP_BOXED),
+        ] {
             if let Some(bin) = compile_c(&format!("{name}_{cc}"), cc, &flags, &[("main.isr", src)]) {
                 let _ = fs::remove_dir_all(bin.parent().unwrap());
             }
@@ -279,20 +450,38 @@ fn derived_routines_stop_at_a_depth_limit() {
 fn types_without_a_finite_size_are_rejected() {
     for (name, decls) in [
         ("field", "struct N { next: N }"),
-        ("opt", "struct N { val: i64, next: opt[N] }"),
-        ("res", "struct N { next: res[N, str] }"),
-        ("payload", "enum N { Nil, Cons(N) }"),
-        ("mutual", "struct A { b: opt[B] }\nstruct B { a: opt[A] }"),
-        // One cycle is fine, the other is not.
-        ("mixed", "struct A { b: vec[B] }\nstruct B { a: A, next: opt[B] }"),
+        ("wrapper", "struct N { next: secret[N] }"),
+        ("res_both", "struct N { next: res[N, N] }"),
+        ("payload", "enum N { Cons(N) }"),
+        ("res_payload", "enum N { Cons(res[N, N]) }"),
+        ("mutual", "struct A { b: B }\nstruct B { a: A }"),
+        ("mutual_enum", "enum A { X(B) }\nstruct B { a: A }"),
+        // The optional link does not help the required one.
+        ("mixed", "struct A { o: opt[A], b: B }\nstruct B { a: A }"),
     ] {
         let src = format!("mod m\n\n{decls}\n\nfn main() {{}}\n");
         assert_rejected(name, &src, "E228_CYCLIC_TYPE", "no finite size");
         assert_rejected(name, &src, "E228_CYCLIC_TYPE", "put the reference in a vec");
     }
-    let generic = "mod m\n\nstruct L[T] { v: T, next: opt[L[T]] }\n\n\
-                   fn main() {\n    let x: L[i64] = L { v: 1, next: None }\n}\n";
+    let generic = "mod m\n\nstruct L[T] { v: T, next: L[T] }\n\n\
+                   fn main() {\n    let x: L[i64] = L { v: 1, next: 2 }\n}\n";
     assert_rejected("generic", generic, "E228_CYCLIC_TYPE", "no finite size");
+}
+
+#[test]
+fn types_with_a_finite_value_are_accepted() {
+    for (name, decls) in [
+        ("opt", "struct N { val: i64, next: opt[N] }"),
+        ("res", "struct N { next: res[N, str] }"),
+        ("variant", "enum N { Nil, Cons(N) }"),
+        ("mutual", "struct A { b: opt[B] }\nstruct B { a: A }"),
+        ("enum_struct", "enum A { Z, X(B) }\nstruct B { a: A, b: A }"),
+        ("container", "struct A { b: vec[B] }\nstruct B { a: A, next: opt[B] }"),
+    ] {
+        let src = format!("mod m\n\n{decls}\n\nfn main() {{}}\n");
+        let out = isurus(name, &["run"], &src);
+        assert!(out.status.success(), "{name}:\n{}", text(&out));
+    }
 }
 
 #[test]
@@ -303,6 +492,8 @@ fn cycles_through_shared_handles_are_rejected() {
         ("function", "struct N { kids: vec[N], f: fn(N) -> i64 }", "a function type"),
         ("closures", "struct N { f: vec[fn() -> N] }", "a function type"),
         ("key", "struct N { m: map[N, i64] }", "a map key"),
+        ("opt_chan", "struct N { c: opt[chan[N]] }", "chan"),
+        ("opt_function", "struct N { f: opt[fn(N) -> i64] }", "a function type"),
     ] {
         let src = format!("mod m\n\n{decls}\n\nfn main() {{}}\n");
         assert_rejected(name, &src, "E228_CYCLIC_TYPE", &format!("passes through {through}"));
@@ -343,6 +534,49 @@ fn recursive_types_keep_their_other_checks() {
     let no_heap = "mod m\n\nstruct N { kids: vec[N] }\n\n#[no_heap]\nfn f(n: N) -> i64 {\n    \
                    let m = n\n    return 0\n}\n\nfn main() {}\n";
     assert_rejected("no_heap", no_heap, "E262_NO_HEAP_VIOLATION", "heap");
+}
+
+#[test]
+fn boxed_types_keep_their_other_checks() {
+    let send = "mod m\n\nstruct N { next: opt[N], k: vec[i64] }\n\nfn w(n: N) {}\n\n\
+                fn main() {\n    let n = N { next: None, k: [] }\n    scope {\n        spawn w(n)\n    }\n}\n";
+    assert_rejected("boxed_send", send, "E215_NON_SEND_SPAWN_ARG", "non-Send");
+    let no_heap = "mod m\n\nenum N { Z, S(N) }\n\n#[no_heap]\nfn f() -> i64 {\n    \
+                   let n = N.Z\n    return 0\n}\n\nfn main() {}\n";
+    assert_rejected("boxed_no_heap", no_heap, "E262_NO_HEAP_VIOLATION", "recursive type");
+    let secret = "mod m\n\nstruct N { s: secret[str], next: opt[N] }\n\n\
+                  fn f(n: N) uses [IO] {\n    match n.next { Some(m) => { print(m.s) } None => {} }\n}\n\n\
+                  fn main() {}\n";
+    assert_rejected("boxed_secret", secret, "E216_SECRET_LEAK", "secret");
+    let untrusted = "mod m\n\nstruct N { s: untrusted[str], next: opt[N] }\n\n\
+                     fn f(n: N) uses [FS.Read] {\n    match n.next { Some(m) => { let x = fs_read(m.s) } None => {} }\n}\n\n\
+                     fn main() {}\n";
+    assert_rejected("boxed_untrusted", untrusted, "E223_UNTRUSTED_SINK", "untrusted");
+    let linear = "mod m\n\nlinear struct N { v: i64, next: opt[N] }\n\n\
+                  fn main() {\n    let a = N { v: 1, next: None }\n    \
+                  let b = N { v: 2, next: Some(a) }\n    let c = a\n}\n";
+    assert_rejected("boxed_linear", linear, "E219_USE_AFTER_MOVE", "consumed");
+    let immutable = "mod m\n\nstruct N { next: opt[N] }\n\n\
+                     fn main() {\n    let n = N { next: None }\n    n.next = Some(n)\n}\n";
+    assert_rejected("boxed_immutable", immutable, "E203_IMMUTABLE_ASSIGN", "immutable");
+}
+
+#[test]
+fn boxed_backends_without_support_say_so() {
+    let src = "mod main\n\nenum N { Z, S(N) }\n\n\
+               fn size(n: N, k: i64) -> i64\n    uses []\n    post (r) => r > 5\n{\n    return k\n}\n\n\
+               fn main() -> unit uses [IO] {\n    print_i64(size(N.Z, 9))\n}\n";
+    for (name, args) in [
+        ("boxed_wasm", &["build", "--target", "wasm32-wasi"][..]),
+        ("boxed_wgsl", &["build", "--target", "wgsl"][..]),
+        ("boxed_cranelift", &["run", "--backend", "cranelift"][..]),
+    ] {
+        let out = isurus(name, args, src);
+        assert!(!out.status.success(), "{name}:\n{}", text(&out));
+        assert!(text(&out).contains("recursive type 'N'"), "{name}:\n{}", text(&out));
+    }
+    let out = isurus("boxed_prove", &["prove"], src);
+    assert!(text(&out).contains("[UNSUPPORTED] size"), "{}", text(&out));
 }
 
 #[test]
