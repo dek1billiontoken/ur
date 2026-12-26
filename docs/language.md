@@ -70,7 +70,7 @@ The loader resolves `<mod>.isr` in topological order, exposes only `pub` declara
 ## Perceus RC collections
 
 - `vec[T]`: `vec[T]()`, `[1, 2, 3]`, `push`, `pop`, `get`, `len`, `swap(i, j)`, `sort()`, `sort_by(|a: T, b: T| ...)`, `insert(i, x)`, `remove(i)`, slices `v[a..b]` (an independent copy), bounds-checked `v[i]` and `v[i] = x`, `for x in v`
-- `map[K, V]`: `map[K, V]()` with `i64`, `bool`, or `str` keys, plus `set`, `get`, `has`, `remove`, `len`
+- `map[K, V]`: `map[K, V]()` with `i64`, `bool`, or `str` keys, plus `set`, `get`, `has`, `remove`, `len`. Lookups use a hash index; iteration follows insertion order
 - Memory behavior in `runtime/isurus_rt.h`: in-place mutation when `rc == 1`, copy-on-write when `rc > 1`, telemetry via `rc_live()` and `rc_reuses()`.
 
 ### Recursive types

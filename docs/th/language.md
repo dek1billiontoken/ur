@@ -36,7 +36,7 @@ import v06_math
 ## คอลเลกชันแบบ Perceus RC
 
 - `vec[T]`: `vec[T]()`, `[1, 2, 3]`, `push`, `pop`, `get`, `len`, `swap(i, j)`, `sort()`, `sort_by(|a: T, b: T| ...)`, `insert(i, x)`, `remove(i)`, การตัดช่วง `v[a..b]` (ได้สำเนาที่เป็นอิสระ), การอ่านและเขียนแบบตรวจขอบเขต `v[i]` และ `v[i] = x`, `for x in v`
-- `map[K, V]`: `map[K, V]()` รองรับคีย์ `i64`, `bool` หรือ `str` พร้อม `set`, `get`, `has`, `remove`, `len`
+- `map[K, V]`: `map[K, V]()` รองรับคีย์ `i64`, `bool` หรือ `str` พร้อม `set`, `get`, `has`, `remove`, `len` ค้นด้วย hash index และวนตามลำดับที่ใส่
 - พฤติกรรมหน่วยความจำใน `runtime/isurus_rt.h`: แก้ไขแบบ in-place เมื่อ `rc == 1`, ทำ copy-on-write เมื่อ `rc > 1` และตรวจสอบสถิติได้ผ่าน `rc_live()` และ `rc_reuses()`
 
 ### ชนิดข้อมูลแบบเรียกซ้ำ (Recursive types)

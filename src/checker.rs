@@ -4478,18 +4478,8 @@ impl<'a> FnChecker<'a> {
                                         actual.display()
                                     ),
                                 );
-                            } else if !self.is_send_type(&actual) {
-                                self.err_patch(
-                                    arg.span,
-                                    "E215_NON_SEND_SPAWN_ARG",
-                                    format!(
-                                        "arg {} of spawned '{}' has non-Send type '{}' (non-atomic Perceus RC cannot cross threads safely)",
-                                        i + 1,
-                                        callee,
-                                        actual.display()
-                                    ),
-                                    "pass Send value types (i64, f64, bool, str, or Send structs/enums) into 'spawn'",
-                                );
+                            } else {
+                                self.check_spawn_arg(callee, i, arg.span, &actual);
                             }
                         }
                     }
@@ -5197,6 +5187,24 @@ impl<'a> FnChecker<'a> {
             self.type_info.expr_types.insert(expr.span, t.clone());
         }
         ty
+    }
+
+    /// E215: only values that do not share a mutable buffer may move to a thread.
+    fn check_spawn_arg(&mut self, callee: &str, i: usize, span: Span, ty: &Type) {
+        if self.is_send_type(ty) {
+            return;
+        }
+        self.err_patch(
+            span,
+            "E215_NON_SEND_SPAWN_ARG",
+            format!(
+                "arg {} of spawned '{}' has non-Send type '{}' (non-atomic Perceus RC cannot cross threads safely)",
+                i + 1,
+                callee,
+                ty.display()
+            ),
+            "pass Send value types (i64, f64, bool, str, or Send structs/enums) into 'spawn'",
+        );
     }
 
     fn is_send_type(&self, ty: &Type) -> bool {
@@ -8229,6 +8237,15 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::Spawn(inner) => {
                 let inner_ty = self.check_expr(inner, None)?;
+                // Arguments of a call cross to the worker; any other expression
+                // is evaluated here first and only its result crosses.
+                if let ExprKind::Call { callee, args } = &inner.kind {
+                    for (i, arg) in args.iter().enumerate() {
+                        if let Some(actual) = self.type_info.expr_types.get(&arg.span).cloned() {
+                            self.check_spawn_arg(callee, i, arg.span, &actual);
+                        }
+                    }
+                }
                 Some(Type::Task(Box::new(inner_ty)))
             }
             ExprKind::Await(inner) => {

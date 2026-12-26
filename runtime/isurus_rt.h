@@ -323,8 +323,13 @@ static __thread ISURUS_MOCK_UNUSED void* isurus_mock_csprng_u64_env = NULL;
 #endif
 
 /* Checked i64 arithmetic: overflow or division by zero traps with exit code 106. */
-/* === Call-stack trace for runtime traps (zero-oracle no-op under ISURUS_HARDENED) === */
-#if defined(ISURUS_HARDENED)
+/* === Call-stack trace for runtime traps ===
+   Compiled out under ISURUS_HARDENED (zero-oracle), and in release builds unless
+   they ask for it, because the bookkeeping dominates small recursive functions. */
+#if defined(ISURUS_HARDENED) || (defined(NDEBUG) && !defined(ISURUS_STACK_TRACE))
+#define ISURUS_NO_FRAMES 1
+#endif
+#if defined(ISURUS_NO_FRAMES)
 static inline void isurus_frame_push(const char* fn_name, const char* file, int line) {
     (void)fn_name; (void)file; (void)line;
 }
@@ -1247,7 +1252,7 @@ static inline char* isurus_str_own_cap(char* ptr, size_t len, size_t cap) {
 }
 
 static inline int64_t isurus_backtrace_depth(void) {
-#if defined(ISURUS_HARDENED)
+#if defined(ISURUS_NO_FRAMES)
     return 0;
 #else
     if (isurus_frame_top <= 0) return 0;
@@ -1256,7 +1261,7 @@ static inline int64_t isurus_backtrace_depth(void) {
 }
 
 static inline isurus_str isurus_backtrace_capture(void) {
-#if defined(ISURUS_HARDENED)
+#if defined(ISURUS_NO_FRAMES)
     return "";
 #else
     int n = isurus_frame_top < ISURUS_MAX_FRAMES ? isurus_frame_top : ISURUS_MAX_FRAMES;
@@ -2512,7 +2517,7 @@ static inline void isurus_scope_spawn(isurus_scope* s, void* (*fn)(void*), void*
     if (!ta) isurus_oom();
     ta->fn = fn;
     ta->arg = arg;
-    isurus_str_rc_mt = 1;
+    if (!isurus_str_rc_mt) isurus_str_rc_mt = 1;
     uintptr_t h = _beginthreadex(NULL, 0, isurus_win_thread_trampoline, ta, 0, NULL);
     if (h == 0) {
         free(ta);
@@ -2555,7 +2560,7 @@ static inline void isurus_scope_spawn(isurus_scope* s, void* (*fn)(void*), void*
         s->threads = nt;
         s->cap = ncap;
     }
-    isurus_str_rc_mt = 1;
+    if (!isurus_str_rc_mt) isurus_str_rc_mt = 1;
     if (pthread_create(&s->threads[s->len], NULL, fn, arg) != 0) {
         fprintf(stderr, "ISURUS CONCURRENCY FAILURE: pthread_create failed\n");
         exit(104);
@@ -3288,6 +3293,134 @@ static inline bool isurus_eq_str(isurus_str a, isurus_str b) {
     return strcmp(a, b) == 0;
 }
 
+/* SipHash-1-3 of a byte string, as 64 bits. Adapted from the SipHash reference
+   implementation by Jean-Philippe Aumasson and Daniel J. Bernstein (CC0 / MIT,
+   https://github.com/veorq/SipHash, commit 32d067603b93b47828700880649198e0bfbbcffa).
+   See runtime/vendor/README.md for the changes. */
+#ifndef ISURUS_SIP_C_ROUNDS
+#define ISURUS_SIP_C_ROUNDS 1
+#define ISURUS_SIP_D_ROUNDS 3
+#endif
+#define ISURUS_SIP_ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
+#define ISURUS_SIP_ROUND \
+    do { \
+        v0 += v1; v1 = ISURUS_SIP_ROTL(v1, 13); v1 ^= v0; v0 = ISURUS_SIP_ROTL(v0, 32); \
+        v2 += v3; v3 = ISURUS_SIP_ROTL(v3, 16); v3 ^= v2; \
+        v0 += v3; v3 = ISURUS_SIP_ROTL(v3, 21); v3 ^= v0; \
+        v2 += v1; v1 = ISURUS_SIP_ROTL(v1, 17); v1 ^= v2; v2 = ISURUS_SIP_ROTL(v2, 32); \
+    } while (0)
+
+static inline uint64_t isurus_siphash(const void* in, size_t inlen, uint64_t k0, uint64_t k1) {
+    const unsigned char* ni = (const unsigned char*)in;
+    uint64_t v0 = UINT64_C(0x736f6d6570736575) ^ k0;
+    uint64_t v1 = UINT64_C(0x646f72616e646f6d) ^ k1;
+    uint64_t v2 = UINT64_C(0x6c7967656e657261) ^ k0;
+    uint64_t v3 = UINT64_C(0x7465646279746573) ^ k1;
+    uint64_t b = ((uint64_t)inlen) << 56;
+    size_t left = inlen & 7U;
+    const unsigned char* end = ni + (inlen - left);
+    int i;
+    for (; ni != end; ni += 8) {
+        uint64_t m = 0;
+        for (i = 0; i < 8; i++) m |= ((uint64_t)ni[i]) << (8 * i);
+        v3 ^= m;
+        for (i = 0; i < ISURUS_SIP_C_ROUNDS; i++) ISURUS_SIP_ROUND;
+        v0 ^= m;
+    }
+    for (i = 0; i < (int)left; i++) b |= ((uint64_t)ni[i]) << (8 * i);
+    v3 ^= b;
+    for (i = 0; i < ISURUS_SIP_C_ROUNDS; i++) ISURUS_SIP_ROUND;
+    v0 ^= b;
+    v2 ^= 0xff;
+    for (i = 0; i < ISURUS_SIP_D_ROUNDS; i++) ISURUS_SIP_ROUND;
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+/* Hash index of map[K, V]. Entries stay in insertion order in one array; a map
+   with more than ISURUS_MAP_LINEAR_MAX entries also has an open-addressing index.
+   A slot holds the hash in its upper 32 bits and the entry number plus one in
+   its lower 32 bits; 0 is empty. The seed is random per process, so whoever
+   chooses the keys cannot choose the collisions. */
+#ifndef ISURUS_MAP_LINEAR_MAX
+#define ISURUS_MAP_LINEAR_MAX 8
+#endif
+#define ISURUS_MAP_MAX_LEN INT64_C(0x7fffffff)
+
+static uint64_t isurus_map_seed[2];
+
+static inline void isurus_map_seed_init(void) {
+    isurus_csprng_fill((uint8_t*)isurus_map_seed, sizeof(isurus_map_seed));
+}
+
+#ifdef _WIN32
+static inline void isurus_map_seed_once(void) {
+    static volatile LONG state = 0;
+    if (InterlockedCompareExchange(&state, 0, 0) == 2) return;
+    if (InterlockedCompareExchange(&state, 1, 0) == 0) {
+        isurus_map_seed_init();
+        InterlockedExchange(&state, 2);
+    } else {
+        while (InterlockedCompareExchange(&state, 0, 0) != 2) Sleep(0);
+    }
+}
+#else
+static inline void isurus_map_seed_once(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    (void)pthread_once(&once, isurus_map_seed_init);
+}
+#endif
+
+static inline uint32_t isurus_eq_i64_hash(int64_t key) {
+    uint64_t x = (uint64_t)key ^ isurus_map_seed[0];
+    x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 32;
+    x += isurus_map_seed[1];
+    x *= UINT64_C(0xc4ceb9fe1a85ec53);
+    return (uint32_t)(x >> 32);
+}
+static inline uint32_t isurus_eq_bool_hash(bool key) { return isurus_eq_i64_hash(key ? 1 : 0); }
+static inline uint32_t isurus_eq_str_hash(isurus_str key) {
+    return (uint32_t)isurus_siphash(key ? key : "", key ? strlen(key) : 0, isurus_map_seed[0], isurus_map_seed[1]);
+}
+
+static inline uint64_t* isurus_map_index_alloc(int64_t icap) {
+    uint64_t* index = (uint64_t*)calloc((size_t)icap, sizeof(uint64_t));
+    if (!index) isurus_oom();
+    return index;
+}
+
+static inline void isurus_map_index_put(uint64_t* index, int64_t icap, uint64_t slot) {
+    uint64_t mask = (uint64_t)icap - 1;
+    uint64_t pos = (slot >> 32) & mask;
+    while (index[pos]) pos = (pos + 1) & mask;
+    index[pos] = slot;
+}
+
+/* The position of the slot for entry number `entry`, whose key hashes to `h`. */
+static inline uint64_t isurus_map_index_pos(const uint64_t* index, int64_t icap, uint32_t h, int64_t entry) {
+    uint64_t mask = (uint64_t)icap - 1;
+    uint64_t pos = h & mask;
+    while ((uint32_t)index[pos] != (uint32_t)(entry + 1)) pos = (pos + 1) & mask;
+    return pos;
+}
+
+/* Empties a slot and moves later slots of the same run back, so that lookups
+   never need tombstones. */
+static inline void isurus_map_index_del(uint64_t* index, int64_t icap, uint64_t pos) {
+    uint64_t mask = (uint64_t)icap - 1;
+    uint64_t next = pos;
+    for (;;) {
+        next = (next + 1) & mask;
+        if (!index[next]) break;
+        uint64_t home = (index[next] >> 32) & mask;
+        if (((next - home) & mask) >= ((next - pos) & mask)) {
+            index[pos] = index[next];
+            pos = next;
+        }
+    }
+    index[pos] = 0;
+}
+
 /* Perceus-RC Map template: map[K, V] with unique in-place reuse & COW on shared rc > 1 */
 #define ISURUS_MAP_NEW_INC(NAME) \
     static inline NAME NAME##_new(void) { \
@@ -3297,6 +3430,8 @@ static inline bool isurus_eq_str(isurus_str a, isurus_str b) {
         m->len = 0; \
         m->cap = 0; \
         m->entries = NULL; \
+        m->index = NULL; \
+        m->icap = 0; \
         (void)isurus_rc_add(&isurus_rc_live_allocs, 1); \
         return m; \
     } \
@@ -3315,70 +3450,114 @@ static inline bool isurus_eq_str(isurus_str a, isurus_str b) {
         if (m->len > 0) { \
             copy->cap = m->len; \
             copy->len = m->len; \
-            copy->entries = (NAME##_entry*)malloc((size_t)copy->cap * sizeof(NAME##_entry)); \
+            copy->entries = (NAME##_entry*)malloc((size_t)m->len * sizeof(NAME##_entry)); \
             if (!copy->entries) isurus_oom(); \
-            memcpy(copy->entries, m->entries, (size_t)m->len * sizeof(NAME##_entry)); \
-            for (int64_t i = 0; i < copy->len; i++) { KEY_INC(copy->entries[i].key); VAL_INC(copy->entries[i].val); } \
+            for (int64_t i = 0; i < m->len; i++) { copy->entries[i] = m->entries[i]; KEY_INC(copy->entries[i].key); VAL_INC(copy->entries[i].val); } \
+        } \
+        if (m->index) { \
+            copy->index = isurus_map_index_alloc(m->icap); \
+            copy->icap = m->icap; \
+            memcpy(copy->index, m->index, (size_t)m->icap * sizeof(uint64_t)); \
         } \
         NAME##_dec(m); \
         return copy; \
+    } \
+    /* The entry number of `key`, or -1. */ \
+    static inline int64_t NAME##_find(NAME m, K key) { \
+        if (!m->index) { \
+            for (int64_t i = 0; i < m->len; i++) { \
+                if (EQ_FN(m->entries[i].key, key)) return i; \
+            } \
+            return -1; \
+        } \
+        uint32_t h = EQ_FN##_hash(key); \
+        uint64_t mask = (uint64_t)m->icap - 1; \
+        for (uint64_t pos = h & mask; m->index[pos]; pos = (pos + 1) & mask) { \
+            uint64_t slot = m->index[pos]; \
+            int64_t i = (int64_t)(uint32_t)slot - 1; \
+            if ((uint32_t)(slot >> 32) == h && EQ_FN(m->entries[i].key, key)) return i; \
+        } \
+        return -1; \
+    } \
+    /* Adds the last entry to the index, building or doubling it when due. */ \
+    static inline void NAME##_index_last(NAME m) { \
+        if (!m->index) { \
+            if (m->len <= ISURUS_MAP_LINEAR_MAX) return; \
+            isurus_map_seed_once(); \
+            int64_t icap = 16; \
+            while (m->len * 4 > icap * 3) icap *= 2; \
+            m->index = isurus_map_index_alloc(icap); \
+            m->icap = icap; \
+            for (int64_t i = 0; i < m->len; i++) { \
+                isurus_map_index_put(m->index, icap, ((uint64_t)EQ_FN##_hash(m->entries[i].key) << 32) | (uint64_t)(i + 1)); \
+            } \
+            return; \
+        } \
+        if (m->len > ISURUS_MAP_MAX_LEN) isurus_oom(); \
+        if (m->len * 4 > m->icap * 3) { \
+            uint64_t* bigger = isurus_map_index_alloc(m->icap * 2); \
+            for (int64_t i = 0; i < m->icap; i++) { \
+                if (m->index[i]) isurus_map_index_put(bigger, m->icap * 2, m->index[i]); \
+            } \
+            free(m->index); \
+            m->index = bigger; \
+            m->icap *= 2; \
+        } \
+        isurus_map_index_put(m->index, m->icap, ((uint64_t)EQ_FN##_hash(m->entries[m->len - 1].key) << 32) | (uint64_t)m->len); \
     } \
     static inline NAME NAME##_set(NAME m, K key, V val) { \
         /* Retained first: if val reaches m, m is then shared and gets copied. */ \
         VAL_INC(val); \
         m = NAME##_ensure_unique(m); \
-        for (int64_t i = 0; i < m->len; i++) { \
-            if (EQ_FN(m->entries[i].key, key)) { \
-                V old = m->entries[i].val; \
-                m->entries[i].val = val; \
-                VAL_DEC(old); \
-                return m; \
-            } \
+        int64_t at = NAME##_find(m, key); \
+        if (at >= 0) { \
+            V old = m->entries[at].val; \
+            m->entries[at].val = val; \
+            VAL_DEC(old); \
+            return m; \
         } \
         if (m->len >= m->cap) { \
             int64_t ncap = m->cap == 0 ? 4 : m->cap * 2; \
-            NAME##_entry* ne = (NAME##_entry*)realloc(m->entries, (size_t)ncap * sizeof(NAME##_entry)); \
-            if (!ne) isurus_oom(); \
-            m->entries = ne; \
+            NAME##_entry* nentries = (NAME##_entry*)realloc(m->entries, (size_t)ncap * sizeof(NAME##_entry)); \
+            if (!nentries) isurus_oom(); \
+            m->entries = nentries; \
             m->cap = ncap; \
         } \
         KEY_INC(key); \
         m->entries[m->len].key = key; \
         m->entries[m->len].val = val; \
         m->len++; \
+        NAME##_index_last(m); \
         return m; \
     } \
     static inline OPT_V NAME##_get(NAME m, K key) { \
-        if (!m) return OPT_V##_none(); \
-        for (int64_t i = 0; i < m->len; i++) { \
-            if (EQ_FN(m->entries[i].key, key)) { \
-                return OPT_V##_some(m->entries[i].val); \
-            } \
-        } \
-        return OPT_V##_none(); \
+        int64_t at = m ? NAME##_find(m, key) : -1; \
+        if (at < 0) return OPT_V##_none(); \
+        return OPT_V##_some(m->entries[at].val); \
     } \
     static inline bool NAME##_has(NAME m, K key) { \
-        if (!m) return false; \
-        for (int64_t i = 0; i < m->len; i++) { \
-            if (EQ_FN(m->entries[i].key, key)) return true; \
-        } \
-        return false; \
+        return m && NAME##_find(m, key) >= 0; \
     } \
     static inline OPT_V NAME##_remove(NAME* mp, K key) { \
         NAME m = *mp; \
-        if (!m) return OPT_V##_none(); \
-        for (int64_t i = 0; i < m->len; i++) { \
-            if (EQ_FN(m->entries[i].key, key)) { \
-                m = NAME##_ensure_unique(m); \
-                *mp = m; \
-                V old = m->entries[i].val; \
-                KEY_DEC(m->entries[i].key); \
-                m->entries[i] = m->entries[m->len - 1]; \
-                m->len--; \
-                return OPT_V##_some(old); \
+        int64_t at = m ? NAME##_find(m, key) : -1; \
+        if (at < 0) return OPT_V##_none(); \
+        m = NAME##_ensure_unique(m); \
+        *mp = m; \
+        int64_t last = m->len - 1; \
+        if (m->index) { \
+            isurus_map_index_del(m->index, m->icap, isurus_map_index_pos(m->index, m->icap, EQ_FN##_hash(key), at)); \
+            if (at != last) { \
+                uint32_t h = EQ_FN##_hash(m->entries[last].key); \
+                uint64_t pos = isurus_map_index_pos(m->index, m->icap, h, last); \
+                m->index[pos] = ((uint64_t)h << 32) | (uint64_t)(at + 1); \
             } \
         } \
-        return OPT_V##_none(); \
+        V old = m->entries[at].val; \
+        KEY_DEC(m->entries[at].key); \
+        m->entries[at] = m->entries[last]; \
+        m->len--; \
+        return OPT_V##_some(old); \
     } \
     static inline int64_t NAME##_len(NAME m) { \
         return m ? m->len : 0; \
@@ -3394,6 +3573,8 @@ static inline bool isurus_eq_str(isurus_str a, isurus_str b) {
         int64_t len; \
         int64_t cap; \
         NAME##_entry* entries; \
+        uint64_t* index; \
+        int64_t icap; \
     } NAME##_buf; \
     typedef NAME##_buf* NAME; \
     ISURUS_MAP_NEW_INC(NAME) \
@@ -3402,6 +3583,7 @@ static inline bool isurus_eq_str(isurus_str a, isurus_str b) {
         if (isurus_rc_add(&m->hdr.rc, -1) == 0) { \
             for (int64_t i = 0; i < m->len; i++) { KEY_DEC(m->entries[i].key); VAL_DEC(m->entries[i].val); } \
             free(m->entries); \
+        free(m->index); \
             free(m); \
             (void)isurus_rc_add(&isurus_rc_live_allocs, -1); \
         } \
@@ -3428,12 +3610,15 @@ static inline bool isurus_eq_str(isurus_str a, isurus_str b) {
         int64_t len; \
         int64_t cap; \
         NAME##_entry* entries; \
+        uint64_t* index; \
+        int64_t icap; \
     }; \
     ISURUS_MAP_NEW_INC(NAME) \
     static inline void NAME##_destroy(isurus_drop_node* node, isurus_drop_node** list) { \
         NAME m = (NAME)(void*)node; \
         for (int64_t i = 0; i < m->len; i++) { KEY_DEC(m->entries[i].key); VAL_RELEASE(m->entries[i].val, list); } \
         free(m->entries); \
+        free(m->index); \
         free(m); \
         (void)isurus_rc_add(&isurus_rc_live_allocs, -1); \
     } \
@@ -10790,7 +10975,7 @@ static inline int isurus_chan_cv_wait_ms(pthread_cond_t* cv, pthread_mutex_t* mu
     } NAME##_buf; \
     typedef NAME##_buf* NAME; \
     static inline NAME NAME##_new(int64_t cap) { \
-        isurus_str_rc_mt = 1; \
+        if (!isurus_str_rc_mt) isurus_str_rc_mt = 1; \
         int64_t c_cap = cap < 1 ? 1 : cap; \
         NAME c = (NAME)malloc(sizeof(NAME##_buf)); \
         if (!c) isurus_oom(); \

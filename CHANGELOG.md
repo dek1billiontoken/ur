@@ -12,9 +12,17 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 - Top-level `const` and `pub const` (integers, floats, `bool`, `str`), evaluated at compile time. New diagnostic `E270_CONST_EVAL`.
 - `if` as an expression: `let x = if a { 1 } else { 2 }`.
 - `v.sort_by(before)`, `v.insert(i, x)`, `v.remove(i)` and the slice `v[a..b]` (`tests/everyday_syntax.rs`).
+- `isurus build --release --stack-trace` (also `run`) keeps the call stack in a release build.
 - On a terminal, diagnostics show the source line with an ASCII marker under the problem, and `isurus test` ends with a pass/fail bar. Piped output and `--ai` are unchanged. `ISURUS_DISPLAY=rich|plain` overrides the choice and `NO_COLOR` turns colour off.
 
+### Changed
+- `map[K, V]` finds keys through a hash index instead of a scan. Iteration order is unchanged. `str` keys use SipHash-1-3 with a random seed per process.
+- `--release` builds no longer record the `.isr` call stack, so traps print the error without `Stack trace:`. Exit codes are unchanged. Programs that call `backtrace_capture` or `backtrace_depth` keep it.
+
 ### Fixed
+- Memory corruption when a `str` was shared with a task started by `let t = spawn f(s)`: reference counts were not atomic there (`tests/hash_map_and_threads.rs`).
+- `isurus keygen` and `isurus attest` could fail when several processes used them for the first time at once.
+- `let t = spawn f(x)` now rejects `vec`, `map` and other values that cannot cross threads with `E215_NON_SEND_SPAWN_ARG`, as the statement form already did.
 - `v[i].push(x)`, `pop`, `set` and `remove` through an index on a `let mut` variable no longer change copies of the vector, and `v[i].field.push(x)` now compiles.
 - Use-after-free when the result of `v.first()` or `v.last()` outlived the vector.
 - `v.push(x)` and `m.set(k, x)` take their reference on `x` before copying a shared buffer.

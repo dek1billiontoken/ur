@@ -283,6 +283,7 @@ static inline isurus_scheduler* isurus_sched_create(size_t num_workers, size_t m
 
     s->max_queue = max_queue;
     s->num_workers = num_workers;
+    if (!isurus_str_rc_mt) isurus_str_rc_mt = 1;
 
 #ifdef _WIN32
     InitializeCriticalSection(&s->mu);
@@ -330,7 +331,6 @@ static inline isurus_scheduler* isurus_sched_create(size_t num_workers, size_t m
         free(s);
         return NULL;
     }
-    isurus_str_rc_mt = 1;
     for (i = 0; i < num_workers; i++) {
         if (pthread_create(&s->threads[i], NULL, isurus_sched_worker_entry, s) != 0) {
             isurus_sched_lock(s);

@@ -409,6 +409,10 @@ fn filter_runtime_header(rt: &str, body: &str, hook: &str) -> String {
     }
 
     let mut out = String::with_capacity(rt.len() / 2);
+    // A program that reads its own call stack keeps it in release builds too.
+    if body.contains("isurus_backtrace_") {
+        out.push_str("#define ISURUS_STACK_TRACE 1\n");
+    }
     out.push_str("#define ISURUS_RT_SLIM 1\n");
     for &sec in ALL_SECS {
         if needed.contains(sec) {
@@ -4532,6 +4536,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                      (void)pthread_once(&__isurus_global_rt_once, __isurus_global_rt_reg_atexit);\n\
                      pthread_mutex_lock(&__isurus_global_rt_mu);\n\
                      if (!__isurus_global_rt_inited) {\n\
+                         isurus_str_rc_mt = 1;\n\
                          if (isurus_async_runtime_init(&__isurus_global_rt, 8U, 64U) == ISURUS_ASYNC_OK) {\n\
                              __isurus_global_rt_inited = 1;\n\
                          }\n\
@@ -4548,6 +4553,7 @@ r#"static inline isurus_str isurus_stdlib_str_join(isurus_vec_str parts, isurus_
                  }\n\
                  static inline isurus_async_runtime_t* __isurus_get_global_rt(void) {\n\
                      if (!__isurus_global_rt_inited) {\n\
+                         isurus_str_rc_mt = 1;\n\
                          if (isurus_async_runtime_init(&__isurus_global_rt, 8U, 64U) == ISURUS_ASYNC_OK) {\n\
                              __isurus_global_rt_inited = 1;\n\
                              (void)atexit(__isurus_global_rt_atexit);\n\

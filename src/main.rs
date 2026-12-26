@@ -92,8 +92,8 @@ fn print_usage() {
     eprintln!("  isurus fuzz [--ai] [--manifest <isurus.toml>] [--no-manifest] [--iters N] [--seed <u64|0xhex|isr1_token>] [<file.isr>]");
     eprintln!("  isurus prove [--emit-smt2] [--ai] [--fn <name>] [--manifest <isurus.toml>] [--no-manifest] <file.isr>");
     eprintln!("  isurus emit-c [--debug | -g] [--hardened] <file.isr>");
-    eprintln!("  isurus build [--debug | -g] [--manifest <isurus.toml>] [--no-manifest] [--allow <caps>] [--deny <caps>] [--target <triple> | --targets <a,b,c>] [--no-cache] [<file.isr>] [-o <out>]");
-    eprintln!("  isurus run [--debug | -g] [--jit | --backend <auto|cranelift|c99>] [--record <trace.ytrace>] [--manifest <isurus.toml>] [--no-manifest] [--allow <caps>] [--deny <caps>] [<file.isr>]");
+    eprintln!("  isurus build [--release [--stack-trace] | --hardened | --debug | -g] [--manifest <isurus.toml>] [--no-manifest] [--allow <caps>] [--deny <caps>] [--target <triple> | --targets <a,b,c>] [--no-cache] [<file.isr>] [-o <out>]");
+    eprintln!("  isurus run [--release [--stack-trace] | --hardened | --debug | -g] [--jit | --backend <auto|cranelift|c99>] [--record <trace.ytrace>] [--manifest <isurus.toml>] [--no-manifest] [--allow <caps>] [--deny <caps>] [<file.isr>]");
     eprintln!("  isurus repl [--script <file>] [--jit | --backend <auto|cranelift|c99>]");
     eprintln!("  isurus emit-c [--debug] [--hardened] <file.isr>");
     eprintln!("  isurus build [--manifest <isurus.toml>] [--no-manifest] [--allow <caps>] [--deny <caps>] [--target <triple|wgsl> | --targets <a,b,c>] [--no-cache] [<file.isr>] [-o <out>]");
@@ -178,6 +178,7 @@ fn compile_to_bin(
     release: bool,
     hardened: bool,
     debug: bool,
+    stack_trace: bool,
     target: Option<&str>,
     use_cache: bool,
     manifest_ctx: Option<(&Path, &manifest::Manifest)>,
@@ -190,6 +191,7 @@ fn compile_to_bin(
         release,
         hardened,
         debug,
+        stack_trace,
         target,
         use_cache,
         manifest_ctx,
@@ -206,6 +208,7 @@ fn compile_to_bin_with_links(
     release: bool,
     hardened: bool,
     debug: bool,
+    stack_trace: bool,
     target: Option<&str>,
     use_cache: bool,
     manifest_ctx: Option<(&Path, &manifest::Manifest)>,
@@ -227,6 +230,9 @@ fn compile_to_bin_with_links(
     }
     if debug {
         flags.push("--debug".to_string());
+    }
+    if stack_trace {
+        flags.push("--stack-trace".to_string());
     }
     for l in &cli_links.libs {
         flags.push(format!("--link-lib={}", l));
@@ -291,6 +297,9 @@ fn compile_to_bin_with_links(
     let mut c_code = codegen_c::emit_c_with_options(&module, &type_info, hardened, debug);
     if !pol_hdr.is_empty() {
         c_code = format!("{}{}", pol_hdr, c_code);
+    }
+    if stack_trace {
+        c_code = format!("#define ISURUS_STACK_TRACE 1\n{c_code}");
     }
     let tmp_c = env::temp_dir().join(format!("isurus_build_{}.c", std::process::id()));
     if let Err(e) = fs::write(&tmp_c, &c_code) {
@@ -501,6 +510,7 @@ struct ParsedArgs {
     seed_opt: Option<u64>,
     seeds_opt: Option<usize>,
     no_cache: bool,
+    stack_trace: bool,
     locked: bool,
     workspace: bool,
     link_libs: Vec<String>,
@@ -606,6 +616,7 @@ fn parse_common_args(args: &[String]) -> ParsedArgs {
     let mut seed_opt: Option<u64> = None;
     let mut seeds_opt: Option<usize> = None;
     let mut no_cache = false;
+    let mut stack_trace = false;
     let mut locked = false;
     let mut workspace = false;
     let mut link_libs = Vec::new();
@@ -626,6 +637,7 @@ fn parse_common_args(args: &[String]) -> ParsedArgs {
             "--hardened" => hardened = true,
             "--debug" | "-g" => debug = true,
             "--no-cache" => no_cache = true,
+            "--stack-trace" => stack_trace = true,
             "--auto-toolchain" => auto_toolchain = true,
             "--locked" => locked = true,
             "--workspace" => workspace = true,
@@ -836,6 +848,7 @@ fn parse_common_args(args: &[String]) -> ParsedArgs {
         seed_opt,
         seeds_opt,
         no_cache,
+        stack_trace,
         locked,
         workspace,
         link_libs,
@@ -1097,6 +1110,7 @@ fn build_dev_generation(
         parsed.release,
         parsed.hardened,
         parsed.debug,
+        parsed.stack_trace,
         None,
         !parsed.no_cache,
         manifest_ctx,
@@ -5368,6 +5382,7 @@ fn main() {
                         parsed.release,
                         parsed.hardened,
                         parsed.debug,
+                        parsed.stack_trace,
                         parsed.target_opt.as_deref(),
                         !parsed.no_cache,
                         Some((member_manifest.as_path(), &m)),
@@ -5471,6 +5486,7 @@ fn main() {
                         parsed.release,
                         parsed.hardened,
                         parsed.debug,
+                        parsed.stack_trace,
                         Some(triple.as_str()),
                         !parsed.no_cache,
                         manifest_ctx,
@@ -5573,6 +5589,7 @@ fn main() {
                 parsed.release,
                 parsed.hardened,
                 parsed.debug,
+                parsed.stack_trace,
                 resolved_target_opt.as_deref(),
                 !parsed.no_cache,
                 manifest_ctx,
@@ -5716,7 +5733,7 @@ fn main() {
 
             let out = cc::exe_path(&env::temp_dir().join(format!("isurus_run_{}", std::process::id())));
             let cli_links = cli_link_options(&parsed);
-            let code = compile_to_bin_with_links(&path, &out, &pol, parsed.release, parsed.hardened, parsed.debug, None, false, None, Some(&load_ctx), &cli_links);
+            let code = compile_to_bin_with_links(&path, &out, &pol, parsed.release, parsed.hardened, parsed.debug, parsed.stack_trace, None, false, None, Some(&load_ctx), &cli_links);
             if code != 0 {
                 let _ = fs::remove_file(&out);
                 exit(code);
@@ -5762,7 +5779,7 @@ fn main() {
                 }
             }
             let out = cc::exe_path(&env::temp_dir().join(format!("isurus_replay_{}", std::process::id())));
-            let code = compile_to_bin(&path, &out, &pol, parsed.release, parsed.hardened, parsed.debug, None, false, None, Some(&load_ctx));
+            let code = compile_to_bin(&path, &out, &pol, parsed.release, parsed.hardened, parsed.debug, parsed.stack_trace, None, false, None, Some(&load_ctx));
             if code != 0 {
                 let _ = fs::remove_file(&out);
                 exit(code);
