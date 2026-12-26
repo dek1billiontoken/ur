@@ -624,6 +624,9 @@ mod tests {
     #[test]
     fn test_sarif_formats_w252_as_warning() {
         let m = Module {
+            consts: Vec::new(),
+            const_exports: Default::default(),
+            const_pins: Default::default(),
             name: "app".to_string(),
             imports: Vec::new(),
             opaque_types: vec![],

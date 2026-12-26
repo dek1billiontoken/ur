@@ -10,6 +10,14 @@ const COMPOUND: (&str, &str) = (
     include_str!("fixtures/everyday_compound.expected"),
 );
 
+const CONSTS: &str = include_str!("fixtures/everyday_const.isr");
+const CONSTS_LIB: &str = include_str!("fixtures/everyday_const_lib.isr");
+const CONSTS_OUT: &str = include_str!("fixtures/everyday_const.expected");
+
+fn consts_files() -> [(&'static str, &'static str); 2] {
+    [("main.isr", CONSTS), ("everyday_const_lib.isr", CONSTS_LIB)]
+}
+
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("isurus_everyday_{}_{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -44,16 +52,16 @@ fn text(out: &Output) -> String {
     format!("{}{}", stdout(out), String::from_utf8_lossy(&out.stderr))
 }
 
-fn assert_runs(name: &str, fixture: (&str, &str)) {
-    let out = isurus(name, &["run"], fixture.0);
+fn assert_runs(name: &str, files: &[(&str, &str)], expected: &str) {
+    let out = isurus_files(name, &["run"], files);
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(stdout(&out), fixture.1.replace("\r\n", "\n"));
+    assert_eq!(stdout(&out), expected.replace("\r\n", "\n"));
 }
 
 /// Builds the generated C with AddressSanitizer, UBSan and the leak checker.
 #[cfg(target_os = "linux")]
-fn assert_sanitized(name: &str, fixture: (&str, &str)) {
-    let out = isurus(name, &["emit-c"], fixture.0);
+fn assert_sanitized(name: &str, files: &[(&str, &str)], expected: &str) {
+    let out = isurus_files(name, &["emit-c"], files);
     assert!(out.status.success(), "{}", text(&out));
     let dir = temp_dir(&format!("{name}_asan"));
     let c = dir.join("main.c");
@@ -84,7 +92,7 @@ fn assert_sanitized(name: &str, fixture: (&str, &str)) {
         .unwrap();
     let _ = fs::remove_dir_all(&dir);
     assert!(run.status.success(), "{}", text(&run));
-    assert_eq!(stdout(&run), fixture.1);
+    assert_eq!(stdout(&run), expected.replace("\r\n", "\n"));
 }
 
 fn assert_rejected(name: &str, src: &str, code: &str) {
@@ -125,13 +133,13 @@ fn assert_formats(name: &str, messy: &str, canonical: &str) {
 
 #[test]
 fn compound_assignment_runs() {
-    assert_runs("compound", COMPOUND);
+    assert_runs("compound", &[("main.isr", COMPOUND.0)], COMPOUND.1);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn compound_assignment_is_clean_under_sanitizers() {
-    assert_sanitized("compound", COMPOUND);
+    assert_sanitized("compound", &[("main.isr", COMPOUND.0)], COMPOUND.1);
 }
 
 #[test]
@@ -204,5 +212,108 @@ fn formatter_keeps_compound_assignment() {
         "fmt_compound",
         "mod m\n\nfn f(i: i64) -> i64 {\n  let mut g=[[1]]\n  let mut x=0\n  x+=i\n  x -= 1\n  x*=2\n  x/=2\n  x%=3\n  g[0][i+0]+=x\n  g[f(0)][0] += 1\n  return x\n}\n",
         "mod m\n\nfn f(i: i64) -> i64 {\n    let mut g = [[1]]\n    let mut x = 0\n    x += i\n    x -= 1\n    x *= 2\n    x /= 2\n    x %= 3\n    g[0][i + 0] += x\n    g[f(0)][0] += 1\n    return x\n}\n",
+    );
+}
+
+#[test]
+fn constants_run_across_modules() {
+    assert_runs("consts", &consts_files(), CONSTS_OUT);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn constants_are_clean_under_sanitizers() {
+    assert_sanitized("consts", &consts_files(), CONSTS_OUT);
+}
+
+#[test]
+fn constant_initializers_are_checked() {
+    let eval = "E270_CONST_EVAL";
+    let mismatch = "E202_TYPE_MISMATCH";
+    for (name, decls, code) in [
+        ("cycle", "const A: i64 = B\nconst B: i64 = A", "depends on itself: A -> B -> A"),
+        ("self", "const A: i64 = A + 1", eval),
+        ("overflow", "const A: i64 = 9223372036854775807 + 1", eval),
+        ("u8_high", "const A: u8 = 256", eval),
+        ("u8_low", "const A: u8 = 0 - 1", eval),
+        ("neg_min", "const A: i64 = -9223372036854775808\nconst B: i64 = -A", eval),
+        ("div", "const A: i64 = 1 / 0", eval),
+        ("mod_min", "const A: i64 = -9223372036854775808 % -1", eval),
+        ("shift", "const A: i64 = 1 << 64", eval),
+        ("float_inf", "const A: f64 = 1.0 / 0.0", eval),
+        ("unknown", "const A: i64 = B", eval),
+        ("call", "fn f() -> i64 { return 1 }\nconst A: i64 = f()", eval),
+        ("fstr", "const A: str = f\"x\"", eval),
+        ("vec", "const A: vec[i64] = [1]", mismatch),
+        ("wrong_type", "const A: i64 = 1.5", mismatch),
+        ("mixed", "const A: u8 = 1\nconst B: i64 = A", mismatch),
+    ] {
+        assert_rejected(&format!("const_{name}"), &format!("mod m\n\n{decls}\n"), code);
+    }
+}
+
+#[test]
+fn constants_cannot_be_written_or_shadowed() {
+    let assign = "E203_IMMUTABLE_ASSIGN";
+    let clash = "E263_SYMBOL_CONFLICT";
+    let mismatch = "E202_TYPE_MISMATCH";
+    for (name, item, code) in [
+        ("assign", "fn f() { A = 2 }", assign),
+        ("compound", "fn f() { A += 2 }", assign),
+        ("element", "fn f() { A[0] = 1 }", assign),
+        ("let", "fn f() { let A = 2 }", clash),
+        ("param", "fn f(A: i64) { }", clash),
+        ("loop", "fn f() { for A in 0..2 { } }", clash),
+        ("pattern", "fn f(x: i64) { match x { A => { } _ => { } } }", clash),
+        ("closure", "fn f() { let g = |A: i64| 1 }", clash),
+        ("function", "fn A() { }", clash),
+        ("twice", "const A: i64 = 2", clash),
+        ("adapt", "fn f(x: u8) -> u8 { return x + A }", mismatch),
+        ("annotated", "fn f() { let x: u8 = A }", mismatch),
+        ("generic", "fn id[T](x: T) -> T { return x }\nfn f() { let x: u8 = id(A) }", mismatch),
+    ] {
+        let src = format!("mod m\n\nconst A: i64 = 1\n{item}\n");
+        assert_rejected(&format!("const_{name}"), &src, code);
+    }
+}
+
+#[test]
+fn private_constants_stay_in_their_module() {
+    let lib = ("lib.isr", "mod lib\n\nconst HIDDEN: i64 = 1\npub const SHOWN: i64 = HIDDEN\n");
+    for (name, body, code) in [
+        ("private", "fn f() -> i64 { return HIDDEN }", "E201_UNKNOWN_SYMBOL"),
+        ("imported_assign", "fn f() { SHOWN = 2 }", "E203_IMMUTABLE_ASSIGN"),
+        ("imported_shadow", "fn f() { let SHOWN = 2 }", "E263_SYMBOL_CONFLICT"),
+        ("imported_clash", "const SHOWN: i64 = 2", "E263_SYMBOL_CONFLICT"),
+    ] {
+        let main = format!("mod main\n\nimport lib\n\n{body}\n");
+        let out = isurus_files(name, &["check"], &[("main.isr", &main), lib]);
+        assert!(!out.status.success(), "{name}: {}", text(&out));
+        assert!(text(&out).contains(code), "{name}: {}", text(&out));
+    }
+}
+
+/// `const` is only a keyword where an item starts.
+#[test]
+fn const_is_still_an_identifier() {
+    let src = "mod m\n\nfn const(x: i64) -> i64 {\n    return x\n}\n\npub fn main()\n    uses [IO]\n{\n    print_i64(const(3))\n}\n";
+    let out = isurus("const_ident", &["run"], src);
+    assert_eq!(stdout(&out).trim(), "3", "{}", text(&out));
+}
+
+#[test]
+fn prover_sees_constant_values() {
+    let src = "mod m\n\nconst N: i64 = 5\n\npub fn f(x: i64) -> i64\n    pre x >= 0\n    pre x <= N\n    post (r) => r <= N\n{\n    return x\n}\n";
+    let out = isurus("const_prove", &["prove", "--emit-smt2"], src);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!text(&out).contains("N "), "{}", text(&out));
+}
+
+#[test]
+fn formatter_keeps_constants() {
+    assert_formats(
+        "fmt_const",
+        "mod m\n\n// limits\nconst A:i64=1\npub const B : f64 = -(1.5+2.0) // trailing\nfn f() -> i64 { return A }\n",
+        "mod m\n\n// limits\nconst A: i64 = 1\npub const B: f64 = -(1.5 + 2.0) // trailing\n\nfn f() -> i64 {\n    return A\n}\n",
     );
 }

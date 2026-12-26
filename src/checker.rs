@@ -2487,6 +2487,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
             .unwrap_or(&[]);
         let mut checker = FnChecker {
             file,
+            const_pins: &module.const_pins,
             current_fn: f.name.clone(),
             fns: &fns,
             fn_contracts: &fn_contracts,
@@ -2571,6 +2572,7 @@ pub fn check_module(file: &str, module: &Module) -> CheckResult {
         for f in &im.methods {
             let mut fc = FnChecker {
                 file,
+                const_pins: &module.const_pins,
                 current_fn: format!("__trait_{}_{}_{}", im.trait_name, im.target_ty.c_mangled(), f.name),
                 fns: &fns,
                 fn_contracts: &fn_contracts,
@@ -3459,6 +3461,7 @@ fn validate_type_ctx(
 
 struct FnChecker<'a> {
     file: &'a str,
+    const_pins: &'a HashMap<Span, Type>,
     current_fn: String,
     fns: &'a HashMap<String, FnSig>,
     fn_contracts: &'a HashMap<String, FnContract>,
@@ -5114,6 +5117,8 @@ impl<'a> FnChecker<'a> {
     }
 
     fn check_expr(&mut self, expr: &Expr, expected: Option<&Type>) -> Option<Type> {
+        // A literal that stands for a typed constant keeps the declared type.
+        let expected = self.const_pins.get(&expr.span).or(expected);
         let ty = self.check_expr_inner(expr, expected);
         if let Some(t) = &ty {
             self.type_info.expr_types.insert(expr.span, t.clone());

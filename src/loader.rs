@@ -149,6 +149,8 @@ pub fn load_module_dag_with_context(
     let mut traits = Vec::new();
     let mut impls = Vec::new();
     let mut functions = Vec::new();
+    let mut consts = Vec::new();
+    let mut const_pins = HashMap::new();
     let mut opaque_types = Vec::new();
     let mut links = Vec::new();
     let mut seen_opaques: HashSet<String> = HashSet::new();
@@ -161,6 +163,8 @@ pub fn load_module_dag_with_context(
     for (dep_path, mut dep) in loaded {
         let dep_str = dep_path.to_string_lossy().to_string();
         mangle_and_rewrite_dep(&dep_path, &mut dep);
+        const_pins.extend(dep.const_pins);
+        consts.extend(dep.consts.into_iter().filter(|c| c.is_pub));
         for s in dep.structs {
             match seen_structs.get(&s.name) {
                 None => {
@@ -317,6 +321,25 @@ pub fn load_module_dag_with_context(
     impls.extend(merged.impls);
     functions.extend(merged.functions);
 
+    consts.extend(std::mem::take(&mut merged.consts));
+    // A function or type from one dependency must not share a name with a constant
+    // from another, or importers of both would silently get the constant.
+    for name in merged.const_exports.keys() {
+        if functions.iter().any(|f: &FnDecl| &f.name == name)
+            || structs.iter().any(|s: &StructDecl| &s.name == name)
+            || enums.iter().any(|e: &EnumDecl| &e.name == name)
+        {
+            return Err(vec![Diagnostic::new(
+                "E263_SYMBOL_CONFLICT",
+                root_path,
+                0,
+                0,
+                format!("constant '{name}' conflicts with a function or type of the same name"),
+            )]);
+        }
+    }
+    merged.consts = consts;
+    merged.const_pins.extend(const_pins);
     merged.structs = structs;
     merged.enums = enums;
     merged.traits = traits;
@@ -450,6 +473,7 @@ fn dfs_load(
     };
 
     visiting.push(key.clone());
+    let mut dep_keys: Vec<PathBuf> = Vec::new();
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
 
     for imp in &module.imports {
@@ -540,7 +564,26 @@ fn dfs_load(
             continue;
         }
         dfs_load(&dep_path, ctx, visiting, visited, loaded, diags);
+        dep_keys.push(dep_key);
     }
+
+    // Constants are substituted per module, against what that module imports.
+    let mut imported = BTreeMap::new();
+    for (_, dep) in loaded.iter().filter(|(k, _)| dep_keys.contains(k)) {
+        for (name, value) in &dep.const_exports {
+            if imported.insert(name.clone(), value.clone()).is_some_and(|prev| prev != *value) {
+                diags.push(Diagnostic::new(
+                    "E263_SYMBOL_CONFLICT",
+                    &path_str,
+                    0,
+                    0,
+                    format!("conflicting constant '{name}' exported by two imported modules"),
+                ));
+            }
+        }
+    }
+    let mut module = module;
+    diags.extend(crate::lower::lower_module(&path_str, &mut module, &imported, true));
 
     visiting.pop();
     visited.insert(key.clone());

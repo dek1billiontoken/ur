@@ -4,8 +4,15 @@ use crate::lexer::{Token, TokenKind};
 
 pub fn parse_module(file: &str, tokens: &[Token]) -> Result<Module, Vec<Diagnostic>> {
     let mut module = parse_surface(file, tokens)?;
-    crate::lower::lower_module(&mut module);
-    Ok(module)
+    // Constants imported from other modules are resolved later, by the loader.
+    let imports = Default::default();
+    let complete = module.imports.is_empty();
+    let diags = crate::lower::lower_module(file, &mut module, &imports, complete);
+    if diags.is_empty() {
+        Ok(module)
+    } else {
+        Err(diags)
+    }
 }
 
 /// Parses without lowering, so the module still mirrors the source text.
@@ -136,6 +143,7 @@ impl<'a> Parser<'a> {
         let mut traits = Vec::new();
         let mut impls = Vec::new();
         let mut functions = Vec::new();
+        let mut consts = Vec::new();
 
         while !matches!(self.peek().kind, TokenKind::Eof) {
             let span = self.peek().span;
@@ -149,6 +157,16 @@ impl<'a> Parser<'a> {
             };
 
             match self.peek().kind {
+                // `const` is a keyword only here, so it stays usable as a name elsewhere.
+                TokenKind::Ident(ref s) if s == "const" => {
+                    if !attrs.derives.is_empty() {
+                        self.err(span, "#[derive(...)] is only supported on struct and enum declarations");
+                    }
+                    self.advance();
+                    if let Some(c) = self.parse_const(is_pub, span) {
+                        consts.push(c);
+                    }
+                }
                 TokenKind::Ident(ref s) if s == "opaque" => {
                     self.advance();
                     if let TokenKind::Ident(ref kw) = self.peek().kind {
@@ -339,6 +357,9 @@ impl<'a> Parser<'a> {
 
         Module {
             name,
+            consts,
+            const_exports: Default::default(),
+            const_pins: Default::default(),
             imports,
             opaque_types,
             links,
@@ -348,6 +369,28 @@ impl<'a> Parser<'a> {
             impls,
             functions,
         }
+    }
+
+    fn parse_const(&mut self, is_pub: bool, span: Span) -> Option<ConstDecl> {
+        let (name, _) = self.expect_ident("constant name")?;
+        if !self.expect(TokenKind::Colon, "':' and a type after the constant name") {
+            return None;
+        }
+        let ty = self.parse_type()?;
+        if !self.expect(TokenKind::Eq, "'='") {
+            return None;
+        }
+        let value = self.parse_expr()?;
+        if self.peek().kind == TokenKind::Semi {
+            self.advance();
+        }
+        Some(ConstDecl {
+            is_pub,
+            name,
+            ty,
+            value,
+            span,
+        })
     }
 
     fn parse_derive_args(&mut self, derives: &mut Vec<String>) {

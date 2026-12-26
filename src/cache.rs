@@ -337,6 +337,14 @@ pub fn compute_module_iface_hash(module: &crate::ast::Module) -> String {
             feed(&mut h, "tret", m.ret_ty.display().as_bytes());
         }
     }
+    for c in &module.consts {
+        if !c.is_pub {
+            continue;
+        }
+        feed(&mut h, "pub_const", c.name.as_bytes());
+        feed(&mut h, "cty", c.ty.display().as_bytes());
+        feed(&mut h, "cval", crate::parser::expr_to_string(&c.value).as_bytes());
+    }
     for f in &module.functions {
         if !f.is_pub {
             continue;

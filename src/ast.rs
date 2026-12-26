@@ -276,9 +276,40 @@ pub struct OpaqueTypeDecl {
     pub span: Span,
 }
 
+/// `[pub] const NAME: T = expr`.
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: Type,
+    pub value: Expr,
+    pub span: Span,
+}
+
+/// The evaluated value of a constant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstValue {
+    pub ty: Type,
+    pub data: ConstData,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConstData {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct Module {
     pub name: String,
+    pub consts: Vec<ConstDecl>,
+    /// Constants an importer of this module can see, filled in by `lower`.
+    pub const_exports: std::collections::BTreeMap<String, ConstValue>,
+    /// Types of the literals that replaced constant names, so that a typed
+    /// constant does not adapt to its context the way a literal does.
+    pub const_pins: std::collections::HashMap<Span, Type>,
     pub imports: Vec<ImportDecl>,
     pub opaque_types: Vec<OpaqueTypeDecl>,
     pub links: Vec<LinkSpec>,

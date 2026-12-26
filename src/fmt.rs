@@ -462,6 +462,7 @@ enum FnContext {
 
 enum Item<'m> {
     Import(&'m ImportDecl),
+    Const(&'m ConstDecl),
     Opaque(&'m OpaqueTypeDecl),
     Struct(&'m StructDecl),
     Enum(&'m EnumDecl),
@@ -474,6 +475,7 @@ impl Item<'_> {
     fn position(&self) -> (usize, usize) {
         let span = match self {
             Item::Import(item) => item.span,
+            Item::Const(item) => item.span,
             Item::Opaque(item) => item.span,
             Item::Struct(item) => item.span,
             Item::Enum(item) => item.span,
@@ -517,6 +519,7 @@ impl<'a> Printer<'a> {
     fn module(&mut self, module: &Module) -> String {
         let mut items: Vec<Item> = Vec::new();
         items.extend(module.imports.iter().map(Item::Import));
+        items.extend(module.consts.iter().map(Item::Const));
         items.extend(module.opaque_types.iter().map(Item::Opaque));
         items.extend(module.structs.iter().map(Item::Struct));
         items.extend(module.enums.iter().map(Item::Enum));
@@ -574,6 +577,21 @@ impl<'a> Printer<'a> {
             }
 
             match &items[idx] {
+                Item::Const(c) => {
+                    // Constants written one after another stay together.
+                    let follows_const = idx > 0 && matches!(items[idx - 1], Item::Const(_));
+                    if !follows_const {
+                        out.push('\n');
+                    }
+                    let vis = if c.is_pub { "pub " } else { "" };
+                    let value = fmt_expr(&c.value);
+                    self.emit(
+                        &mut out,
+                        0,
+                        c.span.line,
+                        &format!("{vis}const {}: {} = {value}", c.name, c.ty.display()),
+                    );
+                }
                 Item::Opaque(o) => {
                     out.push('\n');
                     let vis = if o.is_pub { "pub " } else { "" };

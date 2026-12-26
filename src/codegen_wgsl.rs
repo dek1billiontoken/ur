@@ -1131,6 +1131,9 @@ mod tests {
     #[test]
     fn test_i64_lowers_to_i32_and_module_emits_struct() {
         let m = Module {
+            consts: Vec::new(),
+            const_exports: Default::default(),
+            const_pins: Default::default(),
             name: "shoal_gpu".to_string(),
             imports: vec![],
             opaque_types: vec![],

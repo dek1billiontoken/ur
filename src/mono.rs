@@ -297,6 +297,7 @@ struct MonoCtx {
     enum_variants: HashMap<String, HashMap<String, Option<Type>>>,
     mangled_origin: HashMap<String, (String, Vec<Type>)>,
     fn_rets: HashMap<String, Type>,
+    const_pins: HashMap<Span, Type>,
     generated_fns: HashSet<String>,
     generated_types: HashSet<String>,
     out_structs: Vec<StructDecl>,
@@ -308,6 +309,9 @@ struct MonoCtx {
 
 impl MonoCtx {
     fn infer_quick_type(&self, expr: &Expr, env: &HashMap<String, Type>) -> Option<Type> {
+        if let Some(ty) = self.const_pins.get(&expr.span) {
+            return Some(ty.clone());
+        }
         match &expr.kind {
             ExprKind::Int(_) => Some(Type::I64),
             ExprKind::UInt(_) => Some(Type::U64),
@@ -1121,6 +1125,7 @@ pub fn monomorphize_module(module: &mut Module) {
         enum_variants,
         mangled_origin: HashMap::new(),
         fn_rets,
+        const_pins: module.const_pins.clone(),
         generated_fns: HashSet::new(),
         generated_types: HashSet::new(),
         out_structs: Vec::new(),
