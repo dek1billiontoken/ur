@@ -188,7 +188,7 @@ jobs:
         run: |
           set -euo pipefail
           # Rust RC hygiene integration tests (reuses already-compiled binary)
-          cargo test --locked --test integration \
+          cargo test --locked --test integration -- \
             v24_deep_container_rc_hygiene \
             v23_codegen_hygiene_and_error_code_uniqueness \
             run_v03_opt_res_vec_and_perceus_rc \
