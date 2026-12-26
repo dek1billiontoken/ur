@@ -545,7 +545,16 @@ isolation, powering `benthica/shoal`.
 
 ---
 
-## Main-Product Readiness Roadmap (Post-`v3.2.0`)
+## Shipped in `v3.3.0` (2026-12-26, `533c08d`, PRs #192–#201)
+
+All Wave 16–17 production parity tracks have shipped in **`v3.3.0`**:
+- `[x]` **First-Class `extern "C"` C FFI Interop (PR #197)**: `extern "C"`, `opaque type`, `#[repr(C)]`, `#[link(...)]`, `isurus bindgen` v2, `0.92x–0.97x` C99 parity.
+- `[x]` **Async I/O C10K+ Reactor, Live HTTP/2 & Live TLS 1.3 (PR #194–#196, #198)**: `epoll`/`kqueue`/`WSAPoll` (`219.5k req/s` @ 10K idle), Live H2/TLS 1.3 (`81.6k req/s`), WS/SSE hub, zero-drop graceful shutdown, zero-leak soak + fault injection.
+- `[x]` **DX, Native DAP Debugger & Pure-Rust WASM/WASI (PR #193)**: `fmt`, `doc`, `bench`, `dap`, GDB/LLDB Pretty Printers v2, `wasm32-wasi`/`wasm32-browser` + offline Playground.
+- `[x]` **Ecosystem, Multi-Package Workspaces & Cross-Compilation (PR #192, #198)**: `isurus build --workspace`, 9 cross-compile target aliases + Managed Zig 0.13.0, 6 ML-DSA-65 signed core packages.
+- `[x]` **Crypto Audit Hardening & Cross-Language Parity (PR #198)**: RFC 9106 `ISURUS_ARGON2_ID` default + `docs/CRYPTO_AUDIT_PACKAGE.md`, 5-workload `bench/CROSS_LANG.md` (`str_len` 0.69x Rust, `collatz` 1.02x C99).
+
+## Main-Product Readiness Roadmap (Post-`v3.2.0` Archive)
 
 Already shipped on `main` through `PR #148` (`6036b92`, latest published tag
 `v3.2.0` @ `c738dd4`): `while ... invariant` inductive SMT proofs (`base_case`,

@@ -1,6 +1,6 @@
 # AGENTS.md — Working Guide for AI Agents on `isurus`
 
-`isurus` is an AI-native (90/10) systems programming language (`v3.2.0`, `isurus` crate) written in **zero-dependency Pure Rust** that compiles to **strict ISO C99** across **Linux, macOS, and Windows**.
+`isurus` is an AI-native (90/10) systems programming language (`v3.3.0`, `isurus` crate) written in **zero-dependency Pure Rust** that compiles to **strict ISO C99** and **WebAssembly 1.0/WASI** across **Linux, macOS, Windows, Browser, and Edge**.
 
 ## Core Architectural Invariants (Never Violate)
 

@@ -1,6 +1,6 @@
 # Release Checklist — `isurus` v3.3.0
 
-> **Status:** Pre-release readiness checklist (do **not** bump `Cargo.toml` or create the `v3.3.0` tag until all blocking gates below are green).
+> **Status:** **Released** — `v3.3.0` published on `2026-12-26` at `533c08d` (PR #201). See [`RELEASE_NOTES_v3.3.0.md`](RELEASE_NOTES_v3.3.0.md).
 > **Reference workflow rules:** See `AGENTS.md` §"Git & Pull Request Workflow" and `.github/workflows/release.yml`.
 
 ---
