@@ -1,0 +1,1461 @@
+mod isurus_oauth2_oidc
+
+// Zero-capability (`allow = []`) Production-Grade Pure `.isr` OAuth2 + OpenID Connect 1.0 Core Library.
+//
+// Features:
+//   - Pure `.isr` URL percent-encoding / decoding (RFC 3986)
+//   - Pure `.isr` Base64URL (RFC 4648 Section 5, unpadded) encode & strict decode
+//   - Pure `.isr` SHA-256 (FIPS 180-4) over arbitrary byte vectors and ASCII strings
+//   - RFC 7636 PKCE (`S256` challenge derivation, verifier charset/length 43..=128, constant-time verify)
+//   - RFC 6749 Authorization Request URL builder (client_id, redirect_uri, scopes, state, nonce, PKCE, extra params)
+//   - Token Endpoint `application/x-www-form-urlencoded` body builders:
+//       * Authorization Code + PKCE exchange (RFC 6749 §4.1.3 / RFC 7636 §4.5)
+//       * Client Credentials grant (RFC 6749 §4.4.2)
+//       * Refresh Token grant (RFC 6749 §6)
+//       * Device Authorization Request & Device Code polling grant (RFC 8628)
+//       * Token Revocation (RFC 7009)
+//   - Constant-time string comparison (`ct_eq_str`) for `state` & `nonce` CSRF/replay checks
+//   - OIDC Discovery (`/.well-known/openid-configuration`) extractor & validator
+//   - JWT / ID Token parser & strict claims validator (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `nonce`,
+//     configurable clock skew, max TTL, strict `alg` allowlist rejecting `alg: "none"` and
+//     symmetric/asymmetric algorithm confusion)
+//   - JWKS key-set parser, `kid` selector, algorithm-binding check, and key-rotation grace-period helper
+
+// ---------------------------------------------------------------------------
+// 1. Typed Models (`#[derive(Json)]`)
+// ---------------------------------------------------------------------------
+
+#[derive(Json)]
+pub struct KeyValue {
+    key: str,
+    value: str,
+}
+
+#[derive(Json)]
+pub struct AuthRequestParams {
+    authorization_endpoint: str,
+    client_id: str,
+    redirect_uri: str,
+    scopes: vec[str],
+    state: str,
+    nonce: str,
+    code_challenge: str,
+    code_challenge_method: str,
+    extra_params: vec[KeyValue],
+}
+
+#[derive(Json)]
+pub struct OidcDiscovery {
+    issuer: str,
+    authorization_endpoint: str,
+    token_endpoint: str,
+    jwks_uri: str,
+    userinfo_endpoint: str,
+}
+
+#[derive(Json)]
+pub struct JwtHeader {
+    alg: str,
+    typ: str,
+    kid: str,
+}
+
+#[derive(Json)]
+pub struct IdTokenClaims {
+    iss: str,
+    sub: str,
+    aud: str,
+    exp: i64,
+    nbf: i64,
+    iat: i64,
+    has_nbf: bool,
+    has_iat: bool,
+    nonce: str,
+}
+
+#[derive(Json)]
+pub struct ParsedJwt {
+    header: JwtHeader,
+    claims: IdTokenClaims,
+    header_b64: str,
+    payload_b64: str,
+    signature_b64: str,
+    signing_input: str,
+}
+
+#[derive(Json)]
+pub struct IdTokenPolicy {
+    expected_iss: str,
+    expected_aud: str,
+    expected_nonce: str,
+    allowed_algs: vec[str],
+    expected_key_alg: str,
+    clock_skew_secs: i64,
+    max_ttl_secs: i64,
+    require_nonce: bool,
+}
+
+#[derive(Json)]
+pub struct JwkKey {
+    kid: str,
+    kty: str,
+    alg: str,
+    use_field: str,
+    n: str,
+    e: str,
+    crv: str,
+    x: str,
+    y: str,
+}
+
+#[derive(Json)]
+pub struct JwksRotationState {
+    active_kid: str,
+    previous_kid: str,
+    keys: vec[JwkKey],
+    last_rotated_at: i64,
+    grace_period_secs: i64,
+}
+
+// ---------------------------------------------------------------------------
+// 2. Common Pure String & ASCII Byte Helpers
+// ---------------------------------------------------------------------------
+
+fn has_crlf(s: str) -> bool
+    uses []
+{
+    return str_contains(s, "\r") || str_contains(s, "\n")
+}
+
+fn char_eq_ci(ch: str, lower: str, upper: str) -> bool
+    uses []
+{
+    return str_eq(ch, lower) || str_eq(ch, upper)
+}
+
+fn is_ascii_digit(ch: str) -> bool
+    uses []
+{
+    return str_len(ch) == 1 && str_contains("0123456789", ch)
+}
+
+fn is_ascii_lower(ch: str) -> bool
+    uses []
+{
+    return str_len(ch) == 1 && str_contains("abcdefghijklmnopqrstuvwxyz", ch)
+}
+
+fn is_ascii_upper(ch: str) -> bool
+    uses []
+{
+    return str_len(ch) == 1 && str_contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch)
+}
+
+fn is_ascii_alnum(ch: str) -> bool
+    uses []
+{
+    return is_ascii_lower(ch) || is_ascii_upper(ch) || is_ascii_digit(ch)
+}
+
+fn is_unreserved_char(ch: str) -> bool
+    uses []
+{
+    return is_ascii_alnum(ch) || str_eq(ch, "-") || str_eq(ch, ".") || str_eq(ch, "_") || str_eq(ch, "~")
+}
+
+// Maps printable ASCII (0x20..=0x7E) plus tab/LF/CR to byte code 0..=255.
+// Returns -1 for unsupported characters.
+fn ascii_char_to_byte(ch: str) -> i64
+    uses []
+{
+    if str_eq(ch, "\t") { return 9 }
+    if str_eq(ch, "\n") { return 10 }
+    if str_eq(ch, "\r") { return 13 }
+    let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    let mut i: i64 = 0
+    let n = str_len(table)
+    while i < n {
+        if str_eq(str_slice(table, i, i + 1), ch) {
+            return 32 + i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Maps byte code (0x09, 0x0A, 0x0D, or 0x20..=0x7E) to a 1-char ASCII string.
+fn byte_to_ascii_char(b: i64) -> res[str, str]
+    uses []
+{
+    if b == 9 { return Ok("\t") }
+    if b == 10 { return Ok("\n") }
+    if b == 13 { return Ok("\r") }
+    let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    if b >= 32 && b <= 126 {
+        let idx = b - 32
+        return Ok(str_slice(table, idx, idx + 1))
+    }
+    return Err("non-ASCII byte in decoded string")
+}
+
+fn nibble_to_hex_upper(n: i64) -> str
+    uses []
+{
+    let hex = "0123456789ABCDEF"
+    let idx = n & 15
+    return str_slice(hex, idx, idx + 1)
+}
+
+fn nibble_to_hex_lower(n: i64) -> str
+    uses []
+{
+    let hex = "0123456789abcdef"
+    let idx = n & 15
+    return str_slice(hex, idx, idx + 1)
+}
+
+fn byte_to_hex_upper(b: i64) -> str
+    uses []
+{
+    let hi = (b >> 4) & 15
+    let lo = b & 15
+    return str_concat(nibble_to_hex_upper(hi), nibble_to_hex_upper(lo))
+}
+
+fn byte_to_hex_lower(b: i64) -> str
+    uses []
+{
+    let hi = (b >> 4) & 15
+    let lo = b & 15
+    return str_concat(nibble_to_hex_lower(hi), nibble_to_hex_lower(lo))
+}
+
+fn hex_char_to_val(ch: str) -> i64
+    uses []
+{
+    let lower = "0123456789abcdef"
+    let upper = "0123456789ABCDEF"
+    let mut i: i64 = 0
+    while i < 16 {
+        if str_eq(ch, str_slice(lower, i, i + 1)) || str_eq(ch, str_slice(upper, i, i + 1)) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+pub fn str_to_bytes(s: str) -> res[vec[i64], str]
+    uses []
+{
+    let mut out: vec[i64] = []
+    let n = str_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_slice(s, i, i + 1)
+        let b = ascii_char_to_byte(ch)
+        if b < 0 {
+            return Err("non-ASCII character encountered")
+        }
+        out.push(b)
+        i = i + 1
+    }
+    return Ok(out)
+}
+
+pub fn bytes_to_str(data: vec[i64]) -> res[str, str]
+    uses []
+{
+    let mut out = ""
+    let n = data.len()
+    let mut i: i64 = 0
+    while i < n {
+        match byte_to_ascii_char(data[i]) {
+            Ok(ch) => { out = str_concat(out, ch) }
+            Err(e) => { return Err(e) }
+        }
+        i = i + 1
+    }
+    return Ok(out)
+}
+
+pub fn bytes_to_hex_lower(data: vec[i64]) -> str
+    uses []
+{
+    let mut out = ""
+    let n = data.len()
+    let mut i: i64 = 0
+    while i < n {
+        out = str_concat(out, byte_to_hex_lower(data[i]))
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// 3. Pure `.isr` URL Percent-Encoding & Decoding (RFC 3986)
+// ---------------------------------------------------------------------------
+
+// Percent-encodes every byte outside RFC 3986 unreserved (`A-Za-z0-9-._~`)
+// using uppercase hexadecimal `%XX`.
+pub fn url_encode(s: str) -> str
+    uses []
+{
+    let n = str_len(s)
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_slice(s, i, i + 1)
+        if is_unreserved_char(ch) {
+            out = str_concat(out, ch)
+        } else {
+            let b = ascii_char_to_byte(ch)
+            if b >= 0 {
+                out = str_concat(out, str_concat("%", byte_to_hex_upper(b)))
+            } else {
+                out = str_concat(out, ch)
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Decodes a percent-encoded URL component. If `plus_as_space` is true, `+`
+// decodes to ASCII space (application/x-www-form-urlencoded).
+pub fn url_decode(s: str, plus_as_space: bool) -> res[str, str]
+    uses []
+{
+    let n = str_len(s)
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_slice(s, i, i + 1)
+        if plus_as_space && str_eq(ch, "+") {
+            out = str_concat(out, " ")
+            i = i + 1
+        } else if str_eq(ch, "%") {
+            if i + 2 >= n {
+                return Err("truncated percent-encoding escape")
+            }
+            let hi = hex_char_to_val(str_slice(s, i + 1, i + 2))
+            let lo = hex_char_to_val(str_slice(s, i + 2, i + 3))
+            if hi < 0 || lo < 0 {
+                return Err("invalid hex digits in percent-encoding")
+            }
+            let b = (hi << 4) | lo
+            match byte_to_ascii_char(b) {
+                Ok(decoded) => { out = str_concat(out, decoded) }
+                Err(e) => { return Err(e) }
+            }
+            i = i + 3
+        } else {
+            out = str_concat(out, ch)
+            i = i + 1
+        }
+    }
+    return Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Pure `.isr` Base64URL (RFC 4648 §5, No Padding)
+// ---------------------------------------------------------------------------
+
+fn b64url_char_at(idx: i64) -> str
+    uses []
+{
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let i = idx & 63
+    return str_slice(alphabet, i, i + 1)
+}
+
+fn b64url_val_of(ch: str) -> i64
+    uses []
+{
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let mut i: i64 = 0
+    while i < 64 {
+        if str_eq(str_slice(alphabet, i, i + 1), ch) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Encodes raw bytes (0..=255) into unpadded RFC 4648 §5 Base64URL.
+pub fn b64url_encode_bytes(data: vec[i64]) -> str
+    uses []
+{
+    let n = data.len()
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let b0 = data[i] & 255
+        if i + 2 < n {
+            let b1 = data[i + 1] & 255
+            let b2 = data[i + 2] & 255
+            let triple = (b0 << 16) | (b1 << 8) | b2
+            out = str_concat(out, b64url_char_at((triple >> 18) & 63))
+            out = str_concat(out, b64url_char_at((triple >> 12) & 63))
+            out = str_concat(out, b64url_char_at((triple >> 6) & 63))
+            out = str_concat(out, b64url_char_at(triple & 63))
+            i = i + 3
+        } else if i + 1 < n {
+            let b1 = data[i + 1] & 255
+            let pair = (b0 << 16) | (b1 << 8)
+            out = str_concat(out, b64url_char_at((pair >> 18) & 63))
+            out = str_concat(out, b64url_char_at((pair >> 12) & 63))
+            out = str_concat(out, b64url_char_at((pair >> 6) & 63))
+            i = i + 2
+        } else {
+            let single = b0 << 16
+            out = str_concat(out, b64url_char_at((single >> 18) & 63))
+            out = str_concat(out, b64url_char_at((single >> 12) & 63))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// Encodes an ASCII string into unpadded RFC 4648 §5 Base64URL.
+pub fn b64url_encode_str(s: str) -> res[str, str]
+    uses []
+{
+    match str_to_bytes(s) {
+        Ok(b) => { return Ok(b64url_encode_bytes(b)) }
+        Err(e) => { return Err(e) }
+    }
+}
+
+// Strictly decodes unpadded RFC 4648 §5 Base64URL into raw bytes.
+// Rejects padding (`=`), invalid lengths (`len % 4 == 1`), and non-alphabet chars.
+pub fn b64url_decode_bytes(encoded: str) -> res[vec[i64], str]
+    uses []
+{
+    let n = str_len(encoded)
+    if str_contains(encoded, "=") {
+        return Err("base64url padding '=' is forbidden")
+    }
+    let rem = n % 4
+    if rem == 1 {
+        return Err("invalid unpadded base64url length")
+    }
+    let mut out: vec[i64] = []
+    let mut i: i64 = 0
+    while i < n {
+        let left = n - i
+        if left >= 4 {
+            let v0 = b64url_val_of(str_slice(encoded, i, i + 1))
+            let v1 = b64url_val_of(str_slice(encoded, i + 1, i + 2))
+            let v2 = b64url_val_of(str_slice(encoded, i + 2, i + 3))
+            let v3 = b64url_val_of(str_slice(encoded, i + 3, i + 4))
+            if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 {
+                return Err("invalid character in base64url input")
+            }
+            let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+            out.push((triple >> 16) & 255)
+            out.push((triple >> 8) & 255)
+            out.push(triple & 255)
+            i = i + 4
+        } else if left == 3 {
+            let v0 = b64url_val_of(str_slice(encoded, i, i + 1))
+            let v1 = b64url_val_of(str_slice(encoded, i + 1, i + 2))
+            let v2 = b64url_val_of(str_slice(encoded, i + 2, i + 3))
+            if v0 < 0 || v1 < 0 || v2 < 0 {
+                return Err("invalid character in base64url input")
+            }
+            let triple = (v0 << 18) | (v1 << 12) | (v2 << 6)
+            out.push((triple >> 16) & 255)
+            out.push((triple >> 8) & 255)
+            i = i + 3
+        } else {
+            let v0 = b64url_val_of(str_slice(encoded, i, i + 1))
+            let v1 = b64url_val_of(str_slice(encoded, i + 1, i + 2))
+            if v0 < 0 || v1 < 0 {
+                return Err("invalid character in base64url input")
+            }
+            let triple = (v0 << 18) | (v1 << 12)
+            out.push((triple >> 16) & 255)
+            i = i + 2
+        }
+    }
+    return Ok(out)
+}
+
+// Strictly decodes unpadded RFC 4648 §5 Base64URL into an ASCII string.
+pub fn b64url_decode_str(encoded: str) -> res[str, str]
+    uses []
+{
+    match b64url_decode_bytes(encoded) {
+        Ok(b) => { return bytes_to_str(b) }
+        Err(e) => { return Err(e) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pure `.isr` SHA-256 (FIPS 180-4) using 32-bit masked i64 arithmetic
+// ---------------------------------------------------------------------------
+
+fn mask32(x: i64) -> i64
+    uses []
+{
+    return x & 4294967295
+}
+
+fn rotr32(x: i64, n: i64) -> i64
+    uses []
+{
+    let v = mask32(x)
+    return mask32((v >> n) | (v << (32 - n)))
+}
+
+fn sha256_k_table() -> vec[i64]
+    uses []
+{
+    let mut k: vec[i64] = []
+    k.push(1116352408)
+    k.push(1899447441)
+    k.push(3049323471)
+    k.push(3921009573)
+    k.push(961987163)
+    k.push(1508970993)
+    k.push(2453635748)
+    k.push(2870763221)
+    k.push(3624381080)
+    k.push(310598401)
+    k.push(607225278)
+    k.push(1426881987)
+    k.push(1925078388)
+    k.push(2162078206)
+    k.push(2614888103)
+    k.push(3248222580)
+    k.push(3835390401)
+    k.push(4022224774)
+    k.push(264347078)
+    k.push(604807628)
+    k.push(770255983)
+    k.push(1249150122)
+    k.push(1555081692)
+    k.push(1996064986)
+    k.push(2554220882)
+    k.push(2821834349)
+    k.push(2952996808)
+    k.push(3210313671)
+    k.push(3336571891)
+    k.push(3584528711)
+    k.push(113926993)
+    k.push(338241895)
+    k.push(666307205)
+    k.push(773529912)
+    k.push(1294757372)
+    k.push(1396182291)
+    k.push(1695183700)
+    k.push(1986661051)
+    k.push(2177026350)
+    k.push(2456956037)
+    k.push(2730485921)
+    k.push(2820302411)
+    k.push(3259730800)
+    k.push(3345764771)
+    k.push(3516065817)
+    k.push(3600352804)
+    k.push(4094571909)
+    k.push(275423344)
+    k.push(430227734)
+    k.push(506948616)
+    k.push(659060556)
+    k.push(883997877)
+    k.push(958139571)
+    k.push(1322822218)
+    k.push(1537002063)
+    k.push(1747873779)
+    k.push(1955562222)
+    k.push(2024104815)
+    k.push(2227730452)
+    k.push(2361852424)
+    k.push(2428436474)
+    k.push(2756734187)
+    k.push(3204031479)
+    k.push(3329325298)
+    return k
+}
+
+fn push_u32_be(out: vec[i64], val: i64) -> vec[i64]
+    uses []
+{
+    let mut dst = out
+    let v = mask32(val)
+    dst.push((v >> 24) & 255)
+    dst.push((v >> 16) & 255)
+    dst.push((v >> 8) & 255)
+    dst.push(v & 255)
+    return dst
+}
+
+// Computes the FIPS 180-4 SHA-256 32-byte digest of `msg`.
+pub fn sha256_bytes(msg: vec[i64]) -> vec[i64]
+    uses []
+{
+    let k = sha256_k_table()
+    let orig_len = msg.len()
+    let bit_len = orig_len * 8
+
+    // Copy message and pad: 0x80, then 0x00 until len % 64 == 56, then 64-bit big-endian bit length.
+    let mut padded: vec[i64] = []
+    let mut i: i64 = 0
+    while i < orig_len {
+        padded.push(msg[i] & 255)
+        i = i + 1
+    }
+    padded.push(128)
+    while (padded.len() % 64) != 56 {
+        padded.push(0)
+    }
+    // High 32 bits of bit length, then low 32 bits.
+    padded = push_u32_be(padded, (bit_len >> 32) & 4294967295)
+    padded = push_u32_be(padded, bit_len & 4294967295)
+
+    // Initial hash values (FIPS 180-4 §5.3.3).
+    let mut h0: i64 = 1779033703
+    let mut h1: i64 = 3144134277
+    let mut h2: i64 = 1013904242
+    let mut h3: i64 = 2773480762
+    let mut h4: i64 = 1359893119
+    let mut h5: i64 = 2600822924
+    let mut h6: i64 = 528734635
+    let mut h7: i64 = 1541459225
+
+    let total = padded.len()
+    let mut offset: i64 = 0
+    while offset < total {
+        let mut w: vec[i64] = []
+        let mut t: i64 = 0
+        while t < 16 {
+            let idx = offset + t * 4
+            let word = ((padded[idx] & 255) << 24)
+                | ((padded[idx + 1] & 255) << 16)
+                | ((padded[idx + 2] & 255) << 8)
+                | (padded[idx + 3] & 255)
+            w.push(mask32(word))
+            t = t + 1
+        }
+        while t < 64 {
+            let x15 = w[t - 15]
+            let x2 = w[t - 2]
+            let s0 = rotr32(x15, 7) ^ rotr32(x15, 18) ^ (mask32(x15) >> 3)
+            let s1 = rotr32(x2, 17) ^ rotr32(x2, 19) ^ (mask32(x2) >> 10)
+            w.push(mask32(w[t - 16] + s0 + w[t - 7] + s1))
+            t = t + 1
+        }
+
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut f = h5
+        let mut g = h6
+        let mut h = h7
+
+        let mut r: i64 = 0
+        while r < 64 {
+            let big_s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+            let ch = mask32((e & f) ^ ((mask32(e ^ 4294967295)) & g))
+            let temp1 = mask32(h + big_s1 + ch + k[r] + w[r])
+            let big_s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+            let maj = mask32((a & b) ^ (a & c) ^ (b & c))
+            let temp2 = mask32(big_s0 + maj)
+
+            h = g
+            g = f
+            f = e
+            e = mask32(d + temp1)
+            d = c
+            c = b
+            b = a
+            a = mask32(temp1 + temp2)
+            r = r + 1
+        }
+
+        h0 = mask32(h0 + a)
+        h1 = mask32(h1 + b)
+        h2 = mask32(h2 + c)
+        h3 = mask32(h3 + d)
+        h4 = mask32(h4 + e)
+        h5 = mask32(h5 + f)
+        h6 = mask32(h6 + g)
+        h7 = mask32(h7 + h)
+        offset = offset + 64
+    }
+
+    let mut digest: vec[i64] = []
+    digest = push_u32_be(digest, h0)
+    digest = push_u32_be(digest, h1)
+    digest = push_u32_be(digest, h2)
+    digest = push_u32_be(digest, h3)
+    digest = push_u32_be(digest, h4)
+    digest = push_u32_be(digest, h5)
+    digest = push_u32_be(digest, h6)
+    digest = push_u32_be(digest, h7)
+    return digest
+}
+
+pub fn sha256_hex(s: str) -> res[str, str]
+    uses []
+{
+    match str_to_bytes(s) {
+        Ok(b) => { return Ok(bytes_to_hex_lower(sha256_bytes(b))) }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn sha256_b64url(s: str) -> res[str, str]
+    uses []
+{
+    match str_to_bytes(s) {
+        Ok(b) => { return Ok(b64url_encode_bytes(sha256_bytes(b))) }
+        Err(e) => { return Err(e) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Constant-Time Comparison (`state`, `nonce`, PKCE challenge)
+// ---------------------------------------------------------------------------
+
+// Fail-closed constant-time string comparison backed by Isurus runtime `ct_eq`.
+pub fn ct_eq_str(expected: str, provided: str) -> bool
+    uses []
+{
+    if str_len(expected) == 0 {
+        return false
+    }
+    return ct_eq(expected, provided)
+}
+
+pub fn verify_state(expected_state: str, returned_state: str) -> bool
+    uses []
+{
+    if has_crlf(expected_state) || has_crlf(returned_state) {
+        return false
+    }
+    return ct_eq_str(expected_state, returned_state)
+}
+
+pub fn verify_nonce(expected_nonce: str, token_nonce: str) -> bool
+    uses []
+{
+    if has_crlf(expected_nonce) || has_crlf(token_nonce) {
+        return false
+    }
+    return ct_eq_str(expected_nonce, token_nonce)
+}
+
+// ---------------------------------------------------------------------------
+// 7. RFC 7636 PKCE (`S256`)
+// ---------------------------------------------------------------------------
+
+// Validates RFC 7636 §4.1 code_verifier: length 43..=128, unreserved chars only.
+pub fn is_valid_pkce_verifier(verifier: str) -> bool
+    uses []
+{
+    let n = str_len(verifier)
+    if n < 43 || n > 128 {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < n {
+        if !is_unreserved_char(str_slice(verifier, i, i + 1)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Computes BASE64URL(SHA256(ASCII(code_verifier))) per RFC 7636 §4.2.
+pub fn pkce_code_challenge_s256(verifier: str) -> res[str, str]
+    uses []
+{
+    if !is_valid_pkce_verifier(verifier) {
+        return Err("invalid PKCE code_verifier: must be 43..=128 unreserved chars")
+    }
+    return sha256_b64url(verifier)
+}
+
+// Constant-time verification of a PKCE S256 verifier against expected challenge.
+pub fn pkce_verify_s256(verifier: str, expected_challenge: str) -> bool
+    uses []
+{
+    match pkce_code_challenge_s256(verifier) {
+        Ok(computed) => { return ct_eq_str(expected_challenge, computed) }
+        Err(_e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. RFC 6749 Authorization Request URL Builder & Token Endpoint Body Builders
+// ---------------------------------------------------------------------------
+
+fn append_form_param(acc: str, key: str, value: str) -> str
+    uses []
+{
+    let encoded = str_concat(str_concat(url_encode(key), "="), url_encode(value))
+    if str_len(acc) == 0 {
+        return encoded
+    }
+    return str_concat(str_concat(acc, "&"), encoded)
+}
+
+// Builds an RFC 6749 §4.1.1 / OIDC Authorization Request URL.
+pub fn build_authorization_url(params: AuthRequestParams) -> res[str, str]
+    uses []
+{
+    if str_len(params.authorization_endpoint) == 0 || has_crlf(params.authorization_endpoint) {
+        return Err("invalid authorization_endpoint")
+    }
+    if str_len(params.client_id) == 0 || has_crlf(params.client_id) {
+        return Err("missing or invalid client_id")
+    }
+    if str_len(params.redirect_uri) == 0 || has_crlf(params.redirect_uri) {
+        return Err("missing or invalid redirect_uri")
+    }
+    if str_len(params.state) == 0 || has_crlf(params.state) {
+        return Err("missing or invalid state")
+    }
+    if has_crlf(params.nonce) {
+        return Err("invalid nonce")
+    }
+
+    let mut q = ""
+    q = append_form_param(q, "response_type", "code")
+    q = append_form_param(q, "client_id", params.client_id)
+    q = append_form_param(q, "redirect_uri", params.redirect_uri)
+
+    if params.scopes.len() > 0 {
+        let joined_scopes = str_join(params.scopes, " ")
+        if str_len(joined_scopes) > 0 {
+            if has_crlf(joined_scopes) {
+                return Err("invalid scope")
+            }
+            q = append_form_param(q, "scope", joined_scopes)
+        }
+    }
+
+    q = append_form_param(q, "state", params.state)
+
+    if str_len(params.nonce) > 0 {
+        q = append_form_param(q, "nonce", params.nonce)
+    }
+
+    if str_len(params.code_challenge) > 0 {
+        if has_crlf(params.code_challenge) {
+            return Err("invalid code_challenge")
+        }
+        let mut method = params.code_challenge_method
+        if str_len(method) == 0 {
+            method = "S256"
+        }
+        if !str_eq(method, "S256") {
+            return Err("only PKCE code_challenge_method=S256 is permitted")
+        }
+        q = append_form_param(q, "code_challenge", params.code_challenge)
+        q = append_form_param(q, "code_challenge_method", "S256")
+    }
+
+    let mut i: i64 = 0
+    while i < params.extra_params.len() {
+        let kv = params.extra_params[i]
+        if str_len(kv.key) == 0 || has_crlf(kv.key) || has_crlf(kv.value) {
+            return Err("invalid extra query parameter")
+        }
+        q = append_form_param(q, kv.key, kv.value)
+        i = i + 1
+    }
+
+    let mut sep = "?"
+    if str_contains(params.authorization_endpoint, "?") {
+        sep = "&"
+    }
+    return Ok(str_concat(str_concat(params.authorization_endpoint, sep), q))
+}
+
+// Authorization Code + PKCE token exchange body (RFC 6749 §4.1.3 / RFC 7636 §4.5).
+pub fn build_auth_code_token_body(
+    client_id: str,
+    client_secret: str,
+    code: str,
+    redirect_uri: str,
+    code_verifier: str,
+) -> res[str, str]
+    uses []
+{
+    if str_len(client_id) == 0 || str_len(code) == 0 || str_len(redirect_uri) == 0 {
+        return Err("client_id, code, and redirect_uri are required")
+    }
+    if has_crlf(client_id) || has_crlf(client_secret) || has_crlf(code) || has_crlf(redirect_uri) {
+        return Err("CRLF rejected in token request parameter")
+    }
+    if str_len(code_verifier) > 0 && !is_valid_pkce_verifier(code_verifier) {
+        return Err("invalid PKCE code_verifier")
+    }
+    let mut body = ""
+    body = append_form_param(body, "grant_type", "authorization_code")
+    body = append_form_param(body, "code", code)
+    body = append_form_param(body, "redirect_uri", redirect_uri)
+    body = append_form_param(body, "client_id", client_id)
+    if str_len(client_secret) > 0 {
+        body = append_form_param(body, "client_secret", client_secret)
+    }
+    if str_len(code_verifier) > 0 {
+        body = append_form_param(body, "code_verifier", code_verifier)
+    }
+    return Ok(body)
+}
+
+// Client Credentials grant body (RFC 6749 §4.4.2).
+pub fn build_client_credentials_body(
+    client_id: str,
+    client_secret: str,
+    scope_str: str,
+) -> res[str, str]
+    uses []
+{
+    if str_len(client_id) == 0 || str_len(client_secret) == 0 {
+        return Err("client_id and client_secret are required")
+    }
+    if has_crlf(client_id) || has_crlf(client_secret) || has_crlf(scope_str) {
+        return Err("CRLF rejected in client_credentials parameter")
+    }
+    let mut body = ""
+    body = append_form_param(body, "grant_type", "client_credentials")
+    body = append_form_param(body, "client_id", client_id)
+    body = append_form_param(body, "client_secret", client_secret)
+    if str_len(scope_str) > 0 {
+        body = append_form_param(body, "scope", scope_str)
+    }
+    return Ok(body)
+}
+
+// Refresh Token grant body (RFC 6749 §6).
+pub fn build_refresh_token_body(
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+    scope_str: str,
+) -> res[str, str]
+    uses []
+{
+    if str_len(client_id) == 0 || str_len(refresh_token) == 0 {
+        return Err("client_id and refresh_token are required")
+    }
+    if has_crlf(client_id) || has_crlf(client_secret) || has_crlf(refresh_token) || has_crlf(scope_str) {
+        return Err("CRLF rejected in refresh_token parameter")
+    }
+    let mut body = ""
+    body = append_form_param(body, "grant_type", "refresh_token")
+    body = append_form_param(body, "refresh_token", refresh_token)
+    body = append_form_param(body, "client_id", client_id)
+    if str_len(client_secret) > 0 {
+        body = append_form_param(body, "client_secret", client_secret)
+    }
+    if str_len(scope_str) > 0 {
+        body = append_form_param(body, "scope", scope_str)
+    }
+    return Ok(body)
+}
+
+// Device Authorization Request body (RFC 8628 §3.1).
+pub fn build_device_auth_body(client_id: str, scope_str: str) -> res[str, str]
+    uses []
+{
+    if str_len(client_id) == 0 {
+        return Err("client_id is required")
+    }
+    if has_crlf(client_id) || has_crlf(scope_str) {
+        return Err("CRLF rejected in device authorization parameter")
+    }
+    let mut body = ""
+    body = append_form_param(body, "client_id", client_id)
+    if str_len(scope_str) > 0 {
+        body = append_form_param(body, "scope", scope_str)
+    }
+    return Ok(body)
+}
+
+// Device Code token polling grant body (RFC 8628 §3.4).
+pub fn build_device_token_poll_body(client_id: str, device_code: str) -> res[str, str]
+    uses []
+{
+    if str_len(client_id) == 0 || str_len(device_code) == 0 {
+        return Err("client_id and device_code are required")
+    }
+    if has_crlf(client_id) || has_crlf(device_code) {
+        return Err("CRLF rejected in device token poll parameter")
+    }
+    let mut body = ""
+    body = append_form_param(body, "grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+    body = append_form_param(body, "device_code", device_code)
+    body = append_form_param(body, "client_id", client_id)
+    return Ok(body)
+}
+
+// Token Revocation body (RFC 7009 §2.1).
+pub fn build_revocation_body(
+    token: str,
+    token_type_hint: str,
+    client_id: str,
+    client_secret: str,
+) -> res[str, str]
+    uses []
+{
+    if str_len(token) == 0 {
+        return Err("token is required")
+    }
+    if has_crlf(token) || has_crlf(token_type_hint) || has_crlf(client_id) || has_crlf(client_secret) {
+        return Err("CRLF rejected in revocation parameter")
+    }
+    if str_len(token_type_hint) > 0
+        && !str_eq(token_type_hint, "access_token")
+        && !str_eq(token_type_hint, "refresh_token")
+    {
+        return Err("invalid token_type_hint")
+    }
+    let mut body = ""
+    body = append_form_param(body, "token", token)
+    if str_len(token_type_hint) > 0 {
+        body = append_form_param(body, "token_type_hint", token_type_hint)
+    }
+    if str_len(client_id) > 0 {
+        body = append_form_param(body, "client_id", client_id)
+    }
+    if str_len(client_secret) > 0 {
+        body = append_form_param(body, "client_secret", client_secret)
+    }
+    return Ok(body)
+}
+
+// ---------------------------------------------------------------------------
+// 9. OIDC Discovery (`/.well-known/openid-configuration`) Extractor
+// ---------------------------------------------------------------------------
+
+fn opt_str_or_empty(v: opt[str]) -> str
+    uses []
+{
+    match v {
+        Some(s) => { return s }
+        None => { return "" }
+    }
+}
+
+pub fn parse_oidc_discovery(json_text: str) -> res[OidcDiscovery, str]
+    uses []
+{
+    if !json_is_valid(json_text) {
+        return Err("invalid OIDC discovery JSON")
+    }
+    let issuer = opt_str_or_empty(json_get_str(json_text, "issuer"))
+    let auth_ep = opt_str_or_empty(json_get_str(json_text, "authorization_endpoint"))
+    let token_ep = opt_str_or_empty(json_get_str(json_text, "token_endpoint"))
+    let jwks_uri = opt_str_or_empty(json_get_str(json_text, "jwks_uri"))
+    let userinfo_ep = opt_str_or_empty(json_get_str(json_text, "userinfo_endpoint"))
+
+    if str_len(issuer) == 0 || !str_starts_with(issuer, "https://") {
+        return Err("OIDC discovery issuer must be a non-empty https:// URL")
+    }
+    if str_len(auth_ep) == 0 || !str_starts_with(auth_ep, "https://") {
+        return Err("OIDC discovery authorization_endpoint must be https://")
+    }
+    if str_len(token_ep) == 0 || !str_starts_with(token_ep, "https://") {
+        return Err("OIDC discovery token_endpoint must be https://")
+    }
+    if str_len(jwks_uri) == 0 || !str_starts_with(jwks_uri, "https://") {
+        return Err("OIDC discovery jwks_uri must be https://")
+    }
+    if str_len(userinfo_ep) > 0 && !str_starts_with(userinfo_ep, "https://") {
+        return Err("OIDC discovery userinfo_endpoint must be https://")
+    }
+
+    return Ok(OidcDiscovery {
+        issuer: issuer,
+        authorization_endpoint: auth_ep,
+        token_endpoint: token_ep,
+        jwks_uri: jwks_uri,
+        userinfo_endpoint: userinfo_ep,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 10. JWT / ID Token Parser & Strict Claims / Algorithm Validator
+// ---------------------------------------------------------------------------
+
+pub fn is_alg_none_or_empty(alg: str) -> bool
+    uses []
+{
+    let t = str_trim(alg)
+    let n = str_len(t)
+    if n == 0 {
+        return true
+    }
+    if n == 4 {
+        return char_eq_ci(str_slice(t, 0, 1), "n", "N")
+            && char_eq_ci(str_slice(t, 1, 2), "o", "O")
+            && char_eq_ci(str_slice(t, 2, 3), "n", "N")
+            && char_eq_ci(str_slice(t, 3, 4), "e", "E")
+    }
+    return false
+}
+
+pub fn alg_family(alg: str) -> str
+    uses []
+{
+    if str_eq(alg, "HS256") || str_eq(alg, "HS384") || str_eq(alg, "HS512") {
+        return "symmetric"
+    }
+    if str_eq(alg, "RS256") || str_eq(alg, "RS384") || str_eq(alg, "RS512")
+        || str_eq(alg, "PS256") || str_eq(alg, "PS384") || str_eq(alg, "PS512")
+        || str_eq(alg, "ES256") || str_eq(alg, "ES384") || str_eq(alg, "ES512")
+        || str_eq(alg, "EdDSA")
+    {
+        return "asymmetric"
+    }
+    return "unknown"
+}
+
+// Strict algorithm allowlist validation:
+//   - Explicitly rejects `alg: "none"` (case-insensitive) and empty/CRLF
+//   - Enforces exact match in `allowed_algs`
+//   - Prevents symmetric/asymmetric algorithm confusion against `expected_key_alg`
+pub fn validate_jwt_alg(
+    alg: str,
+    allowed_algs: vec[str],
+    expected_key_alg: str,
+) -> res[str, str]
+    uses []
+{
+    if has_crlf(alg) || has_crlf(expected_key_alg) {
+        return Err("crlf_in_alg")
+    }
+    if is_alg_none_or_empty(alg) {
+        return Err("alg_none_rejected")
+    }
+    let fam = alg_family(alg)
+    if str_eq(fam, "unknown") {
+        return Err("alg_unknown")
+    }
+    if allowed_algs.len() == 0 {
+        return Err("empty_alg_allowlist")
+    }
+    let mut found = false
+    let mut i: i64 = 0
+    while i < allowed_algs.len() {
+        let cand = allowed_algs[i]
+        if !is_alg_none_or_empty(cand) && str_eq(alg, cand) {
+            found = true
+        }
+        i = i + 1
+    }
+    if !found {
+        return Err("alg_not_allowed")
+    }
+    if str_len(expected_key_alg) > 0 {
+        if is_alg_none_or_empty(expected_key_alg) {
+            return Err("key_alg_none_rejected")
+        }
+        let key_fam = alg_family(expected_key_alg)
+        if !str_eq(fam, key_fam) {
+            return Err("alg_confusion_family_mismatch")
+        }
+        if !str_eq(alg, expected_key_alg) {
+            return Err("alg_key_mismatch")
+        }
+    }
+    return Ok(alg)
+}
+
+// Parses a compact JWS/JWT (`header.payload.signature`) using pure `.isr` base64url decode.
+pub fn parse_jwt(token: str) -> res[ParsedJwt, str]
+    uses []
+{
+    if has_crlf(token) {
+        return Err("crlf_in_jwt")
+    }
+    let parts = str_split(token, ".")
+    if parts.len() != 3 {
+        return Err("jwt_must_have_3_segments")
+    }
+    let h_b64 = parts[0]
+    let p_b64 = parts[1]
+    let s_b64 = parts[2]
+    if str_len(h_b64) == 0 || str_len(p_b64) == 0 || str_len(s_b64) == 0 {
+        return Err("jwt_empty_segment")
+    }
+
+    let mut h_json = ""
+    match b64url_decode_str(h_b64) {
+        Ok(s) => { h_json = s }
+        Err(e) => { return Err(str_concat("invalid_jwt_header_b64: ", e)) }
+    }
+    let mut p_json = ""
+    match b64url_decode_str(p_b64) {
+        Ok(s) => { p_json = s }
+        Err(e) => { return Err(str_concat("invalid_jwt_payload_b64: ", e)) }
+    }
+    if !json_is_valid(h_json) {
+        return Err("invalid_jwt_header_json")
+    }
+    if !json_is_valid(p_json) {
+        return Err("invalid_jwt_payload_json")
+    }
+
+    let header = JwtHeader {
+        alg: opt_str_or_empty(json_get_str(h_json, "alg")),
+        typ: opt_str_or_empty(json_get_str(h_json, "typ")),
+        kid: opt_str_or_empty(json_get_str(h_json, "kid")),
+    }
+
+    let mut exp_val: i64 = 0
+    match json_get_i64(p_json, "exp") {
+        Some(v) => { exp_val = v }
+        None => { exp_val = 0 }
+    }
+    let mut nbf_val: i64 = 0
+    let mut has_nbf = false
+    match json_get_i64(p_json, "nbf") {
+        Some(v) => {
+            nbf_val = v
+            has_nbf = true
+        }
+        None => {}
+    }
+    let mut iat_val: i64 = 0
+    let mut has_iat = false
+    match json_get_i64(p_json, "iat") {
+        Some(v) => {
+            iat_val = v
+            has_iat = true
+        }
+        None => {}
+    }
+
+    let claims = IdTokenClaims {
+        iss: opt_str_or_empty(json_get_str(p_json, "iss")),
+        sub: opt_str_or_empty(json_get_str(p_json, "sub")),
+        aud: opt_str_or_empty(json_get_str(p_json, "aud")),
+        exp: exp_val,
+        nbf: nbf_val,
+        iat: iat_val,
+        has_nbf: has_nbf,
+        has_iat: has_iat,
+        nonce: opt_str_or_empty(json_get_str(p_json, "nonce")),
+    }
+
+    return Ok(ParsedJwt {
+        header: header,
+        claims: claims,
+        header_b64: h_b64,
+        payload_b64: p_b64,
+        signature_b64: s_b64,
+        signing_input: str_concat(str_concat(h_b64, "."), p_b64),
+    })
+}
+
+// Strictly validates an OIDC ID Token's header `alg` and claims (`iss`, `sub`,
+// `aud`, `exp`, `nbf`, `iat`, `nonce`) against `policy` at timestamp `now`.
+pub fn validate_id_token(jwt: ParsedJwt, policy: IdTokenPolicy, now: i64) -> res[bool, str]
+    uses []
+{
+    match validate_jwt_alg(jwt.header.alg, policy.allowed_algs, policy.expected_key_alg) {
+        Ok(_alg) => {}
+        Err(e) => { return Err(e) }
+    }
+    if policy.clock_skew_secs < 0 || policy.clock_skew_secs > 300 {
+        return Err("invalid_clock_skew")
+    }
+    if now < 0 {
+        return Err("invalid_now")
+    }
+
+    if str_len(jwt.claims.iss) == 0 || !ct_eq_str(policy.expected_iss, jwt.claims.iss) {
+        return Err("invalid_iss")
+    }
+    if str_len(jwt.claims.sub) == 0 || has_crlf(jwt.claims.sub) {
+        return Err("missing_sub")
+    }
+    if str_len(jwt.claims.aud) == 0 || !ct_eq_str(policy.expected_aud, jwt.claims.aud) {
+        return Err("invalid_aud")
+    }
+    if jwt.claims.exp <= 0 {
+        return Err("missing_exp")
+    }
+    if now > jwt.claims.exp + policy.clock_skew_secs {
+        return Err("token_expired")
+    }
+    if jwt.claims.has_nbf {
+        if jwt.claims.nbf < 0 {
+            return Err("invalid_nbf")
+        }
+        if now + policy.clock_skew_secs < jwt.claims.nbf {
+            return Err("token_not_yet_valid")
+        }
+    }
+    if jwt.claims.has_iat {
+        if jwt.claims.iat < 0 {
+            return Err("invalid_iat")
+        }
+        if jwt.claims.iat > now + policy.clock_skew_secs {
+            return Err("iat_in_future")
+        }
+        if jwt.claims.exp <= jwt.claims.iat {
+            return Err("exp_not_after_iat")
+        }
+        if policy.max_ttl_secs > 0 && (jwt.claims.exp - jwt.claims.iat) > policy.max_ttl_secs {
+            return Err("ttl_exceeds_max")
+        }
+    }
+    if policy.require_nonce {
+        if !verify_nonce(policy.expected_nonce, jwt.claims.nonce) {
+            return Err("invalid_nonce")
+        }
+    } else if str_len(policy.expected_nonce) > 0 && str_len(jwt.claims.nonce) > 0 {
+        if !verify_nonce(policy.expected_nonce, jwt.claims.nonce) {
+            return Err("invalid_nonce")
+        }
+    }
+    return Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// 11. JWKS Key-Set Selector by `kid` & Rotation State Helper
+// ---------------------------------------------------------------------------
+
+// Parses a JWKS JSON object (`{"keys": [...]}`) into typed `JwkKey` entries.
+pub fn parse_jwks_keys(jwks_json: str) -> res[vec[JwkKey], str]
+    uses []
+{
+    if !json_is_valid(jwks_json) {
+        return Err("invalid_jwks_json")
+    }
+    let mut keys_raw = ""
+    match json_get(jwks_json, "keys") {
+        Some(raw) => { keys_raw = raw }
+        None => { return Err("jwks_missing_keys_array") }
+    }
+    let mut n: i64 = 0
+    match json_array_len(keys_raw) {
+        Some(len) => { n = len }
+        None => { return Err("jwks_keys_not_array") }
+    }
+    let mut out: vec[JwkKey] = []
+    let mut i: i64 = 0
+    while i < n {
+        match json_array_at(keys_raw, i) {
+            Some(entry) => {
+                if json_is_valid(entry) {
+                    out.push(JwkKey {
+                        kid: opt_str_or_empty(json_get_str(entry, "kid")),
+                        kty: opt_str_or_empty(json_get_str(entry, "kty")),
+                        alg: opt_str_or_empty(json_get_str(entry, "alg")),
+                        use_field: opt_str_or_empty(json_get_str(entry, "use")),
+                        n: opt_str_or_empty(json_get_str(entry, "n")),
+                        e: opt_str_or_empty(json_get_str(entry, "e")),
+                        crv: opt_str_or_empty(json_get_str(entry, "crv")),
+                        x: opt_str_or_empty(json_get_str(entry, "x")),
+                        y: opt_str_or_empty(json_get_str(entry, "y")),
+                    })
+                }
+            }
+            None => {}
+        }
+        i = i + 1
+    }
+    return Ok(out)
+}
+
+// Selects a JWK from `keys` by exact `kid` match (constant-time).
+pub fn select_jwk_by_kid(keys: vec[JwkKey], kid: str) -> res[JwkKey, str]
+    uses []
+{
+    if str_len(kid) == 0 || has_crlf(kid) {
+        return Err("missing_or_invalid_kid")
+    }
+    let mut i: i64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        if str_len(k.kid) > 0 && ct_eq_str(k.kid, kid) {
+            return Ok(k)
+        }
+        i = i + 1
+    }
+    return Err("kid_not_found")
+}
+
+// Selects a JWK matching a JWT header `kid` and verifies algorithm family binding
+// to prevent symmetric/asymmetric key confusion.
+pub fn select_jwk_for_jwt(keys: vec[JwkKey], header: JwtHeader) -> res[JwkKey, str]
+    uses []
+{
+    if is_alg_none_or_empty(header.alg) {
+        return Err("alg_none_rejected")
+    }
+    match select_jwk_by_kid(keys, header.kid) {
+        Ok(k) => {
+            if str_len(k.alg) > 0 && !str_eq(k.alg, header.alg) {
+                return Err("jwk_alg_mismatch")
+            }
+            if str_len(k.kty) > 0 {
+                let hfam = alg_family(header.alg)
+                if str_eq(k.kty, "oct") && !str_eq(hfam, "symmetric") {
+                    return Err("jwk_kty_alg_confusion")
+                }
+                if (str_eq(k.kty, "RSA") || str_eq(k.kty, "EC") || str_eq(k.kty, "OKP"))
+                    && !str_eq(hfam, "asymmetric")
+                {
+                    return Err("jwk_kty_alg_confusion")
+                }
+            }
+            return Ok(k)
+        }
+        Err(e) => { return Err(e) }
+    }
+}
+
+// Returns true if `kid` is currently accepted under rotation state at time `now`.
+pub fn is_kid_accepted_during_rotation(state: JwksRotationState, kid: str, now: i64) -> bool
+    uses []
+{
+    if str_len(kid) == 0 || has_crlf(kid) {
+        return false
+    }
+    if str_len(state.active_kid) > 0 && ct_eq_str(state.active_kid, kid) {
+        return true
+    }
+    if str_len(state.previous_kid) > 0 && ct_eq_str(state.previous_kid, kid) {
+        if state.grace_period_secs >= 0 && now <= state.last_rotated_at + state.grace_period_secs {
+            return true
+        }
+    }
+    return false
+}
+
+// Promotes `new_kid` (must exist in `state.keys`) to active and demotes previous active_kid.
+pub fn rotate_jwks_active_kid(
+    state: JwksRotationState,
+    new_kid: str,
+    now: i64,
+) -> res[JwksRotationState, str]
+    uses []
+{
+    match select_jwk_by_kid(state.keys, new_kid) {
+        Ok(_k) => {
+            return Ok(JwksRotationState {
+                active_kid: new_kid,
+                previous_kid: state.active_kid,
+                keys: state.keys,
+                last_rotated_at: now,
+                grace_period_secs: state.grace_period_secs,
+            })
+        }
+        Err(e) => { return Err(e) }
+    }
+}

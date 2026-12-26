@@ -555,6 +555,49 @@ pub fn detect_compiler() -> (String, CompilerKind) {
     return ("cc".to_string(), CompilerKind::GccLike);
 }
 
+/// Returns true if `target` resolves to the current host OS and architecture.
+pub fn is_host_target_triple(target: &str) -> bool {
+    let want = resolve_target_info(Some(target));
+    let host = resolve_target_info(None);
+    want == host && want.os != TargetOs::Other && want.arch != TargetArch::Other
+}
+
+/// Detect the best C99 compiler for an optional cross-compile target.
+/// For non-host targets, automatically prefers `ISURUS_ZIG_BIN`, managed Zig
+/// (`~/.isr/toolchains/zig/0.13.0/zig[.exe]`), or system `zig` before host CC.
+pub fn detect_compiler_for_target(target: Option<&str>) -> (String, CompilerKind) {
+    if let Some(t) = target {
+        if !is_host_target_triple(t) {
+            if let Ok(zig_env) = env::var("ISURUS_ZIG_BIN") {
+                let z = zig_env.trim();
+                if !z.is_empty() && Path::new(z).is_file() {
+                    return (z.to_string(), classify_compiler(z));
+                }
+            }
+            let tc_root = env::var("ISURUS_TOOLCHAIN_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let home = env::var("HOME")
+                        .or_else(|_| env::var("USERPROFILE"))
+                        .unwrap_or_else(|_| ".".to_string());
+                    PathBuf::from(home).join(".isr").join("toolchains")
+                });
+            let zig_exe = if cfg!(windows) { "zig.exe" } else { "zig" };
+            let managed = tc_root.join("zig").join("0.13.0").join(zig_exe);
+            if managed.is_file() {
+                let s = managed.display().to_string();
+                return (s.clone(), classify_compiler(&s));
+            }
+            if probe_compiler("zig") {
+                return ("zig".to_string(), CompilerKind::GccLike);
+            }
+        }
+    }
+    detect_compiler()
+}
+
 /// Appends `ISURUS_CC_LINK_FLAGS` (space-separated) to a compiler command.
 ///
 /// Unlike `ISURUS_CC_FLAGS`, these are emitted after the source/object file so
@@ -693,7 +736,9 @@ pub fn ensure_precompiled_rt(
                     cmd.arg("-target").arg(map_zig_target(t));
                 }
             } else if let Some(t) = target {
-                cmd.arg(format!("--target={}", t));
+                if !is_host_target_triple(t) {
+                    cmd.arg(format!("--target={}", t));
+                }
             }
             cmd.arg("-std=c99").arg("-c");
             match opt {
@@ -752,7 +797,7 @@ pub fn compile_c_target_with_rt(
     if let Some(t) = target {
         validate_target_triple(t)?;
     }
-    let (compiler, kind) = detect_compiler();
+    let (compiler, kind) = detect_compiler_for_target(target);
     let final_out = target_exe_path(out_path, target);
     let target_info = resolve_target_info(target);
     let target_is_windows = target_info.os == TargetOs::Windows;
@@ -770,7 +815,9 @@ pub fn compile_c_target_with_rt(
                     cmd.arg("-target").arg(map_zig_target(t));
                 }
             } else if let Some(t) = target {
-                cmd.arg(format!("--target={}", t));
+                if !is_host_target_triple(t) {
+                    cmd.arg(format!("--target={}", t));
+                }
             }
             cmd.arg("-std=c99");
             let mut post_link_flags: Vec<String> = Vec::new();

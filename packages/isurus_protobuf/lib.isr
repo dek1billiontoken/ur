@@ -1,0 +1,1072 @@
+mod isurus_protobuf
+
+// Pure `.isr` Protocol Buffers v3 Wire Format Codec (`isurus_protobuf`).
+// Zero capabilities (`uses []`): deterministic, side-effect-free, safe under
+// strict capability sandboxing.
+
+// ---------------------------------------------------------------------------
+// 1. Wire Type Constants (Protobuf v3 Encoding Spec)
+// ---------------------------------------------------------------------------
+
+pub fn WIRE_VARINT() -> i64
+    uses []
+{
+    return 0
+}
+
+pub fn WIRE_FIXED64() -> i64
+    uses []
+{
+    return 1
+}
+
+pub fn WIRE_LEN() -> i64
+    uses []
+{
+    return 2
+}
+
+pub fn WIRE_FIXED32() -> i64
+    uses []
+{
+    return 5
+}
+
+pub fn is_valid_wire_type(wt: i64) -> bool
+    uses []
+{
+    return wt == 0 || wt == 1 || wt == 2 || wt == 5
+}
+
+// ---------------------------------------------------------------------------
+// 2. Core Data Structures
+// ---------------------------------------------------------------------------
+
+pub struct ProtoWriter {
+    buf: vec[i64],
+}
+
+pub struct ProtoReader {
+    buf: vec[i64],
+    pos: i64,
+}
+
+pub struct ProtoTag {
+    field_num: i64,
+    wire_type: i64,
+}
+
+pub struct ReadI64 {
+    value: i64,
+    reader: ProtoReader,
+}
+
+pub struct ReadBool {
+    value: bool,
+    reader: ProtoReader,
+}
+
+pub struct ReadBytes {
+    value: vec[i64],
+    reader: ProtoReader,
+}
+
+pub struct ReadStr {
+    value: str,
+    reader: ProtoReader,
+}
+
+pub struct ReadTag {
+    tag: ProtoTag,
+    reader: ProtoReader,
+}
+
+pub struct ReadVarints {
+    values: vec[i64],
+    reader: ProtoReader,
+}
+
+pub struct ProtoFieldDesc {
+    field_num: i64,
+    name: str,
+    proto_type: str,
+    repeated: bool,
+}
+
+pub struct ProtoMessageDesc {
+    name: str,
+    fields: vec[ProtoFieldDesc],
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bitwise & Low-Level Helpers (signed i64 safe)
+// ---------------------------------------------------------------------------
+
+fn ushr_1(v: i64) -> i64
+    uses []
+{
+    // Logical right shift by 1 bit on 64-bit two's complement value.
+    // 9223372036854775807 == 0x7FFFFFFFFFFFFFFF
+    return (v >> 1) & 9223372036854775807
+}
+
+fn ushr_7(v: i64) -> i64
+    uses []
+{
+    // Logical right shift by 7 bits on 64-bit two's complement value.
+    // 144115188075855871 == 0x01FFFFFFFFFFFFFF
+    return (v >> 7) & 144115188075855871
+}
+
+fn ushr_8(v: i64) -> i64
+    uses []
+{
+    // Logical right shift by 8 bits on 64-bit two's complement value.
+    // 72057594037927935 == 0x00FFFFFFFFFFFFFF
+    return (v >> 8) & 72057594037927935
+}
+
+fn ushr_3(v: i64) -> i64
+    uses []
+{
+    // Logical right shift by 3 bits on 64-bit two's complement value.
+    // 2305843009213693951 == 0x1FFFFFFFFFFFFFFF
+    return (v >> 3) & 2305843009213693951
+}
+
+// ---------------------------------------------------------------------------
+// 4. ZigZag Encoding & Decoding (sint32 / sint64)
+// ---------------------------------------------------------------------------
+
+/// Encodes a signed 64-bit integer using ZigZag encoding:
+///   0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, ...
+pub fn zigzag_encode(n: i64) -> i64
+    uses []
+{
+    return (n << 1) ^ (n >> 63)
+}
+
+/// Decodes a ZigZag-encoded unsigned 64-bit integer back to signed i64.
+pub fn zigzag_decode(u: i64) -> i64
+    uses []
+{
+    let shifted = ushr_1(u)
+    let sign = -(u & 1)
+    return shifted ^ sign
+}
+
+// ---------------------------------------------------------------------------
+// 5. Hex Serialization & Deserialization
+// ---------------------------------------------------------------------------
+
+fn nibble_to_hex(n: i64) -> str
+    uses []
+{
+    if n == 0 { return "0" }
+    if n == 1 { return "1" }
+    if n == 2 { return "2" }
+    if n == 3 { return "3" }
+    if n == 4 { return "4" }
+    if n == 5 { return "5" }
+    if n == 6 { return "6" }
+    if n == 7 { return "7" }
+    if n == 8 { return "8" }
+    if n == 9 { return "9" }
+    if n == 10 { return "a" }
+    if n == 11 { return "b" }
+    if n == 12 { return "c" }
+    if n == 13 { return "d" }
+    if n == 14 { return "e" }
+    if n == 15 { return "f" }
+    return "?"
+}
+
+fn hex_char_to_nibble(ch: str) -> res[i64, str]
+    uses []
+{
+    if str_eq(ch, "0") { return Ok(0) }
+    if str_eq(ch, "1") { return Ok(1) }
+    if str_eq(ch, "2") { return Ok(2) }
+    if str_eq(ch, "3") { return Ok(3) }
+    if str_eq(ch, "4") { return Ok(4) }
+    if str_eq(ch, "5") { return Ok(5) }
+    if str_eq(ch, "6") { return Ok(6) }
+    if str_eq(ch, "7") { return Ok(7) }
+    if str_eq(ch, "8") { return Ok(8) }
+    if str_eq(ch, "9") { return Ok(9) }
+    if str_eq(ch, "a") || str_eq(ch, "A") { return Ok(10) }
+    if str_eq(ch, "b") || str_eq(ch, "B") { return Ok(11) }
+    if str_eq(ch, "c") || str_eq(ch, "C") { return Ok(12) }
+    if str_eq(ch, "d") || str_eq(ch, "D") { return Ok(13) }
+    if str_eq(ch, "e") || str_eq(ch, "E") { return Ok(14) }
+    if str_eq(ch, "f") || str_eq(ch, "F") { return Ok(15) }
+    return Err("invalid hex character")
+}
+
+pub fn bytes_to_hex(data: vec[i64]) -> str
+    uses []
+{
+    let mut parts: vec[str] = []
+    let n = data.len()
+    let mut i: i64 = 0
+    while i < n {
+        let b = data[i] & 255
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        parts.push(nibble_to_hex(hi))
+        parts.push(nibble_to_hex(lo))
+        i = i + 1
+    }
+    return str_join(parts, "")
+}
+
+pub fn hex_to_bytes(hex: str) -> res[vec[i64], str]
+    uses []
+{
+    let total = str_len(hex)
+    if total % 2 != 0 {
+        return Err("hex string length must be even")
+    }
+    let mut out: vec[i64] = []
+    let mut i: i64 = 0
+    while i < total {
+        let c1 = str_slice(hex, i, i + 1)
+        let c2 = str_slice(hex, i + 1, i + 2)
+        let mut hi: i64 = 0
+        match hex_char_to_nibble(c1) {
+            Ok(v) => { hi = v }
+            Err(e) => { return Err(e) }
+        }
+        let mut lo: i64 = 0
+        match hex_char_to_nibble(c2) {
+            Ok(v) => { lo = v }
+            Err(e) => { return Err(e) }
+        }
+        out.push((hi << 4) | lo)
+        i = i + 2
+    }
+    return Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 6. ASCII/UTF-8 String <-> Byte Vector Conversion
+// ---------------------------------------------------------------------------
+
+fn ascii_char_to_byte(ch: str) -> res[i64, str]
+    uses []
+{
+    if str_eq(ch, "\t") { return Ok(9) }
+    if str_eq(ch, "\n") { return Ok(10) }
+    if str_eq(ch, "\r") { return Ok(13) }
+    if str_eq(ch, " ") { return Ok(32) }
+    if str_eq(ch, "!") { return Ok(33) }
+    if str_eq(ch, "\"") { return Ok(34) }
+    if str_eq(ch, "#") { return Ok(35) }
+    if str_eq(ch, "$") { return Ok(36) }
+    if str_eq(ch, "%") { return Ok(37) }
+    if str_eq(ch, "&") { return Ok(38) }
+    if str_eq(ch, "'") { return Ok(39) }
+    if str_eq(ch, "(") { return Ok(40) }
+    if str_eq(ch, ")") { return Ok(41) }
+    if str_eq(ch, "*") { return Ok(42) }
+    if str_eq(ch, "+") { return Ok(43) }
+    if str_eq(ch, ",") { return Ok(44) }
+    if str_eq(ch, "-") { return Ok(45) }
+    if str_eq(ch, ".") { return Ok(46) }
+    if str_eq(ch, "/") { return Ok(47) }
+    if str_eq(ch, "0") { return Ok(48) }
+    if str_eq(ch, "1") { return Ok(49) }
+    if str_eq(ch, "2") { return Ok(50) }
+    if str_eq(ch, "3") { return Ok(51) }
+    if str_eq(ch, "4") { return Ok(52) }
+    if str_eq(ch, "5") { return Ok(53) }
+    if str_eq(ch, "6") { return Ok(54) }
+    if str_eq(ch, "7") { return Ok(55) }
+    if str_eq(ch, "8") { return Ok(56) }
+    if str_eq(ch, "9") { return Ok(57) }
+    if str_eq(ch, ":") { return Ok(58) }
+    if str_eq(ch, ";") { return Ok(59) }
+    if str_eq(ch, "<") { return Ok(60) }
+    if str_eq(ch, "=") { return Ok(61) }
+    if str_eq(ch, ">") { return Ok(62) }
+    if str_eq(ch, "?") { return Ok(63) }
+    if str_eq(ch, "@") { return Ok(64) }
+    if str_eq(ch, "A") { return Ok(65) }
+    if str_eq(ch, "B") { return Ok(66) }
+    if str_eq(ch, "C") { return Ok(67) }
+    if str_eq(ch, "D") { return Ok(68) }
+    if str_eq(ch, "E") { return Ok(69) }
+    if str_eq(ch, "F") { return Ok(70) }
+    if str_eq(ch, "G") { return Ok(71) }
+    if str_eq(ch, "H") { return Ok(72) }
+    if str_eq(ch, "I") { return Ok(73) }
+    if str_eq(ch, "J") { return Ok(74) }
+    if str_eq(ch, "K") { return Ok(75) }
+    if str_eq(ch, "L") { return Ok(76) }
+    if str_eq(ch, "M") { return Ok(77) }
+    if str_eq(ch, "N") { return Ok(78) }
+    if str_eq(ch, "O") { return Ok(79) }
+    if str_eq(ch, "P") { return Ok(80) }
+    if str_eq(ch, "Q") { return Ok(81) }
+    if str_eq(ch, "R") { return Ok(82) }
+    if str_eq(ch, "S") { return Ok(83) }
+    if str_eq(ch, "T") { return Ok(84) }
+    if str_eq(ch, "U") { return Ok(85) }
+    if str_eq(ch, "V") { return Ok(86) }
+    if str_eq(ch, "W") { return Ok(87) }
+    if str_eq(ch, "X") { return Ok(88) }
+    if str_eq(ch, "Y") { return Ok(89) }
+    if str_eq(ch, "Z") { return Ok(90) }
+    if str_eq(ch, "[") { return Ok(91) }
+    if str_eq(ch, "\\") { return Ok(92) }
+    if str_eq(ch, "]") { return Ok(93) }
+    if str_eq(ch, "^") { return Ok(94) }
+    if str_eq(ch, "_") { return Ok(95) }
+    if str_eq(ch, "`") { return Ok(96) }
+    if str_eq(ch, "a") { return Ok(97) }
+    if str_eq(ch, "b") { return Ok(98) }
+    if str_eq(ch, "c") { return Ok(99) }
+    if str_eq(ch, "d") { return Ok(100) }
+    if str_eq(ch, "e") { return Ok(101) }
+    if str_eq(ch, "f") { return Ok(102) }
+    if str_eq(ch, "g") { return Ok(103) }
+    if str_eq(ch, "h") { return Ok(104) }
+    if str_eq(ch, "i") { return Ok(105) }
+    if str_eq(ch, "j") { return Ok(106) }
+    if str_eq(ch, "k") { return Ok(107) }
+    if str_eq(ch, "l") { return Ok(108) }
+    if str_eq(ch, "m") { return Ok(109) }
+    if str_eq(ch, "n") { return Ok(110) }
+    if str_eq(ch, "o") { return Ok(111) }
+    if str_eq(ch, "p") { return Ok(112) }
+    if str_eq(ch, "q") { return Ok(113) }
+    if str_eq(ch, "r") { return Ok(114) }
+    if str_eq(ch, "s") { return Ok(115) }
+    if str_eq(ch, "t") { return Ok(116) }
+    if str_eq(ch, "u") { return Ok(117) }
+    if str_eq(ch, "v") { return Ok(118) }
+    if str_eq(ch, "w") { return Ok(119) }
+    if str_eq(ch, "x") { return Ok(120) }
+    if str_eq(ch, "y") { return Ok(121) }
+    if str_eq(ch, "z") { return Ok(122) }
+    if str_eq(ch, "{") { return Ok(123) }
+    if str_eq(ch, "|") { return Ok(124) }
+    if str_eq(ch, "}") { return Ok(125) }
+    if str_eq(ch, "~") { return Ok(126) }
+    return Err("unsupported non-ASCII character in pure ASCII encoder")
+}
+
+fn byte_to_ascii_char(b: i64) -> res[str, str]
+    uses []
+{
+    if b == 9 { return Ok("\t") }
+    if b == 10 { return Ok("\n") }
+    if b == 13 { return Ok("\r") }
+    if b == 32 { return Ok(" ") }
+    if b == 33 { return Ok("!") }
+    if b == 34 { return Ok("\"") }
+    if b == 35 { return Ok("#") }
+    if b == 36 { return Ok("$") }
+    if b == 37 { return Ok("%") }
+    if b == 38 { return Ok("&") }
+    if b == 39 { return Ok("'") }
+    if b == 40 { return Ok("(") }
+    if b == 41 { return Ok(")") }
+    if b == 42 { return Ok("*") }
+    if b == 43 { return Ok("+") }
+    if b == 44 { return Ok(",") }
+    if b == 45 { return Ok("-") }
+    if b == 46 { return Ok(".") }
+    if b == 47 { return Ok("/") }
+    if b == 48 { return Ok("0") }
+    if b == 49 { return Ok("1") }
+    if b == 50 { return Ok("2") }
+    if b == 51 { return Ok("3") }
+    if b == 52 { return Ok("4") }
+    if b == 53 { return Ok("5") }
+    if b == 54 { return Ok("6") }
+    if b == 55 { return Ok("7") }
+    if b == 56 { return Ok("8") }
+    if b == 57 { return Ok("9") }
+    if b == 58 { return Ok(":") }
+    if b == 59 { return Ok(";") }
+    if b == 60 { return Ok("<") }
+    if b == 61 { return Ok("=") }
+    if b == 62 { return Ok(">") }
+    if b == 63 { return Ok("?") }
+    if b == 64 { return Ok("@") }
+    if b == 65 { return Ok("A") }
+    if b == 66 { return Ok("B") }
+    if b == 67 { return Ok("C") }
+    if b == 68 { return Ok("D") }
+    if b == 69 { return Ok("E") }
+    if b == 70 { return Ok("F") }
+    if b == 71 { return Ok("G") }
+    if b == 72 { return Ok("H") }
+    if b == 73 { return Ok("I") }
+    if b == 74 { return Ok("J") }
+    if b == 75 { return Ok("K") }
+    if b == 76 { return Ok("L") }
+    if b == 77 { return Ok("M") }
+    if b == 78 { return Ok("N") }
+    if b == 79 { return Ok("O") }
+    if b == 80 { return Ok("P") }
+    if b == 81 { return Ok("Q") }
+    if b == 82 { return Ok("R") }
+    if b == 83 { return Ok("S") }
+    if b == 84 { return Ok("T") }
+    if b == 85 { return Ok("U") }
+    if b == 86 { return Ok("V") }
+    if b == 87 { return Ok("W") }
+    if b == 88 { return Ok("X") }
+    if b == 89 { return Ok("Y") }
+    if b == 90 { return Ok("Z") }
+    if b == 91 { return Ok("[") }
+    if b == 92 { return Ok("\\") }
+    if b == 93 { return Ok("]") }
+    if b == 94 { return Ok("^") }
+    if b == 95 { return Ok("_") }
+    if b == 96 { return Ok("`") }
+    if b == 97 { return Ok("a") }
+    if b == 98 { return Ok("b") }
+    if b == 99 { return Ok("c") }
+    if b == 100 { return Ok("d") }
+    if b == 101 { return Ok("e") }
+    if b == 102 { return Ok("f") }
+    if b == 103 { return Ok("g") }
+    if b == 104 { return Ok("h") }
+    if b == 105 { return Ok("i") }
+    if b == 106 { return Ok("j") }
+    if b == 107 { return Ok("k") }
+    if b == 108 { return Ok("l") }
+    if b == 109 { return Ok("m") }
+    if b == 110 { return Ok("n") }
+    if b == 111 { return Ok("o") }
+    if b == 112 { return Ok("p") }
+    if b == 113 { return Ok("q") }
+    if b == 114 { return Ok("r") }
+    if b == 115 { return Ok("s") }
+    if b == 116 { return Ok("t") }
+    if b == 117 { return Ok("u") }
+    if b == 118 { return Ok("v") }
+    if b == 119 { return Ok("w") }
+    if b == 120 { return Ok("x") }
+    if b == 121 { return Ok("y") }
+    if b == 122 { return Ok("z") }
+    if b == 123 { return Ok("{") }
+    if b == 124 { return Ok("|") }
+    if b == 125 { return Ok("}") }
+    if b == 126 { return Ok("~") }
+    return Err("invalid ASCII byte in string decoder")
+}
+
+pub fn str_to_ascii_bytes(s: str) -> res[vec[i64], str]
+    uses []
+{
+    let n = str_len(s)
+    let mut out: vec[i64] = []
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_slice(s, i, i + 1)
+        let mut b: i64 = 0
+        match ascii_char_to_byte(ch) {
+            Ok(v) => { b = v }
+            Err(e) => { return Err(e) }
+        }
+        out.push(b)
+        i = i + 1
+    }
+    return Ok(out)
+}
+
+pub fn ascii_bytes_to_str(data: vec[i64]) -> res[str, str]
+    uses []
+{
+    let n = data.len()
+    let mut parts: vec[str] = []
+    let mut i: i64 = 0
+    while i < n {
+        let mut ch: str = ""
+        match byte_to_ascii_char(data[i]) {
+            Ok(v) => { ch = v }
+            Err(e) => { return Err(e) }
+        }
+        parts.push(ch)
+        i = i + 1
+    }
+    return Ok(str_join(parts, ""))
+}
+
+// ---------------------------------------------------------------------------
+// 7. ProtoWriter & ProtoReader Constructors
+// ---------------------------------------------------------------------------
+
+pub fn writer_new() -> ProtoWriter
+    uses []
+{
+    let empty: vec[i64] = []
+    return ProtoWriter { buf: empty }
+}
+
+pub fn writer_len(w: ProtoWriter) -> i64
+    uses []
+{
+    return w.buf.len()
+}
+
+pub fn writer_bytes(w: ProtoWriter) -> vec[i64]
+    uses []
+{
+    return w.buf
+}
+
+pub fn writer_to_hex(w: ProtoWriter) -> str
+    uses []
+{
+    return bytes_to_hex(w.buf)
+}
+
+pub fn reader_new(buf: vec[i64]) -> ProtoReader
+    uses []
+{
+    return ProtoReader { buf: buf, pos: 0 }
+}
+
+pub fn reader_from_hex(hex: str) -> res[ProtoReader, str]
+    uses []
+{
+    match hex_to_bytes(hex) {
+        Ok(b) => { return Ok(ProtoReader { buf: b, pos: 0 }) }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn reader_remaining(r: ProtoReader) -> i64
+    uses []
+{
+    return r.buf.len() - r.pos
+}
+
+pub fn reader_is_eof(r: ProtoReader) -> bool
+    uses []
+{
+    return r.pos >= r.buf.len()
+}
+
+// ---------------------------------------------------------------------------
+// 8. Field Tag Validation, Encoding & Decoding
+// ---------------------------------------------------------------------------
+
+pub fn validate_field_number(field_num: i64) -> res[bool, str]
+    uses []
+{
+    if field_num <= 0 {
+        return Err("field number must be positive (>= 1)")
+    }
+    if field_num > 536870911 {
+        return Err("field number exceeds max 29-bit limit (536870911)")
+    }
+    if field_num >= 19000 && field_num <= 19999 {
+        return Err("field number is in reserved range 19000..19999")
+    }
+    return Ok(true)
+}
+
+pub fn encode_tag(field_num: i64, wire_type: i64) -> res[i64, str]
+    uses []
+{
+    match validate_field_number(field_num) {
+        Ok(_ok) => {}
+        Err(e) => { return Err(e) }
+    }
+    if !is_valid_wire_type(wire_type) {
+        return Err("invalid protobuf wire type")
+    }
+    return Ok((field_num << 3) | wire_type)
+}
+
+pub fn decode_tag(raw: i64) -> res[ProtoTag, str]
+    uses []
+{
+    let wire_type = raw & 7
+    let field_num = ushr_3(raw)
+    match validate_field_number(field_num) {
+        Ok(_ok) => {}
+        Err(e) => { return Err(e) }
+    }
+    if !is_valid_wire_type(wire_type) {
+        return Err("invalid protobuf wire type")
+    }
+    return Ok(ProtoTag {
+        field_num: field_num,
+        wire_type: wire_type,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 9. Raw LEB128 Varint & Little-Endian Fixed Encoders
+// ---------------------------------------------------------------------------
+
+pub fn write_raw_varint(w: ProtoWriter, val: i64) -> ProtoWriter
+    uses []
+{
+    let mut buf = w.buf
+    let mut v = val
+    let mut done = false
+    let mut count: i64 = 0
+    while !done && count < 10 {
+        let low7 = v & 127
+        let next = ushr_7(v)
+        if next == 0 {
+            buf.push(low7)
+            done = true
+        } else {
+            buf.push(low7 | 128)
+            v = next
+        }
+        count = count + 1
+    }
+    return ProtoWriter { buf: buf }
+}
+
+pub fn write_raw_fixed32(w: ProtoWriter, val: i64) -> ProtoWriter
+    uses []
+{
+    let mut buf = w.buf
+    let mut v = val
+    let mut i: i64 = 0
+    while i < 4 {
+        buf.push(v & 255)
+        v = ushr_8(v)
+        i = i + 1
+    }
+    return ProtoWriter { buf: buf }
+}
+
+pub fn write_raw_fixed64(w: ProtoWriter, val: i64) -> ProtoWriter
+    uses []
+{
+    let mut buf = w.buf
+    let mut v = val
+    let mut i: i64 = 0
+    while i < 8 {
+        buf.push(v & 255)
+        v = ushr_8(v)
+        i = i + 1
+    }
+    return ProtoWriter { buf: buf }
+}
+
+pub fn write_raw_bytes(w: ProtoWriter, data: vec[i64]) -> ProtoWriter
+    uses []
+{
+    let mut buf = w.buf
+    let n = data.len()
+    let mut i: i64 = 0
+    while i < n {
+        buf.push(data[i] & 255)
+        i = i + 1
+    }
+    return ProtoWriter { buf: buf }
+}
+
+pub fn write_tag(w: ProtoWriter, field_num: i64, wire_type: i64) -> res[ProtoWriter, str]
+    uses []
+{
+    let mut raw: i64 = 0
+    match encode_tag(field_num, wire_type) {
+        Ok(v) => { raw = v }
+        Err(e) => { return Err(e) }
+    }
+    return Ok(write_raw_varint(w, raw))
+}
+
+// ---------------------------------------------------------------------------
+// 10. Typed Field Encoders
+// ---------------------------------------------------------------------------
+
+pub fn write_int64(w: ProtoWriter, field_num: i64, val: i64) -> res[ProtoWriter, str]
+    uses []
+{
+    match write_tag(w, field_num, WIRE_VARINT()) {
+        Ok(w1) => { return Ok(write_raw_varint(w1, val)) }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn write_uint64(w: ProtoWriter, field_num: i64, val: i64) -> res[ProtoWriter, str]
+    uses []
+{
+    match write_tag(w, field_num, WIRE_VARINT()) {
+        Ok(w1) => { return Ok(write_raw_varint(w1, val)) }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn write_sint64(w: ProtoWriter, field_num: i64, val: i64) -> res[ProtoWriter, str]
+    uses []
+{
+    match write_tag(w, field_num, WIRE_VARINT()) {
+        Ok(w1) => { return Ok(write_raw_varint(w1, zigzag_encode(val))) }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn write_bool(w: ProtoWriter, field_num: i64, val: bool) -> res[ProtoWriter, str]
+    uses []
+{
+    match write_tag(w, field_num, WIRE_VARINT()) {
+        Ok(w1) => {
+            if val {
+                return Ok(write_raw_varint(w1, 1))
+            }
+            return Ok(write_raw_varint(w1, 0))
+        }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn write_fixed32(w: ProtoWriter, field_num: i64, val: i64) -> res[ProtoWriter, str]
+    uses []
+{
+    match write_tag(w, field_num, WIRE_FIXED32()) {
+        Ok(w1) => { return Ok(write_raw_fixed32(w1, val)) }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn write_fixed64(w: ProtoWriter, field_num: i64, val: i64) -> res[ProtoWriter, str]
+    uses []
+{
+    match write_tag(w, field_num, WIRE_FIXED64()) {
+        Ok(w1) => { return Ok(write_raw_fixed64(w1, val)) }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn write_bytes(w: ProtoWriter, field_num: i64, data: vec[i64]) -> res[ProtoWriter, str]
+    uses []
+{
+    match write_tag(w, field_num, WIRE_LEN()) {
+        Ok(w1) => {
+            let w2 = write_raw_varint(w1, data.len())
+            return Ok(write_raw_bytes(w2, data))
+        }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn write_string(w: ProtoWriter, field_num: i64, s: str) -> res[ProtoWriter, str]
+    uses []
+{
+    match str_to_ascii_bytes(s) {
+        Ok(data) => { return write_bytes(w, field_num, data) }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn write_submessage(w: ProtoWriter, field_num: i64, sub: ProtoWriter) -> res[ProtoWriter, str]
+    uses []
+{
+    return write_bytes(w, field_num, sub.buf)
+}
+
+pub fn write_packed_varints(w: ProtoWriter, field_num: i64, values: vec[i64]) -> res[ProtoWriter, str]
+    uses []
+{
+    let mut payload = writer_new()
+    let n = values.len()
+    let mut i: i64 = 0
+    while i < n {
+        payload = write_raw_varint(payload, values[i])
+        i = i + 1
+    }
+    return write_bytes(w, field_num, payload.buf)
+}
+
+// ---------------------------------------------------------------------------
+// 11. Decoder Helpers
+// ---------------------------------------------------------------------------
+
+pub fn read_varint(r: ProtoReader) -> res[ReadI64, str]
+    uses []
+{
+    let mut pos = r.pos
+    let n = r.buf.len()
+    let mut result: i64 = 0
+    let mut shift: i64 = 0
+    let mut count: i64 = 0
+    while count < 10 {
+        if pos >= n {
+            return Err("truncated varint: unexpected EOF")
+        }
+        let b = r.buf[pos] & 255
+        pos = pos + 1
+        // On the 10th byte (shift == 63), only bit 0 may be set for 64-bit values.
+        if count == 9 && b > 1 {
+            return Err("varint overflow: 10th byte exceeds 1")
+        }
+        let low7 = b & 127
+        result = result | (low7 << shift)
+        if (b & 128) == 0 {
+            return Ok(ReadI64 {
+                value: result,
+                reader: ProtoReader { buf: r.buf, pos: pos },
+            })
+        }
+        shift = shift + 7
+        count = count + 1
+    }
+    return Err("malformed varint: exceeds 10 bytes")
+}
+
+pub fn read_tag(r: ProtoReader) -> res[ReadTag, str]
+    uses []
+{
+    match read_varint(r) {
+        Ok(ri) => {
+            match decode_tag(ri.value) {
+                Ok(tag) => {
+                    return Ok(ReadTag {
+                        tag: tag,
+                        reader: ri.reader,
+                    })
+                }
+                Err(e) => { return Err(e) }
+            }
+        }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn read_sint64(r: ProtoReader) -> res[ReadI64, str]
+    uses []
+{
+    match read_varint(r) {
+        Ok(ri) => {
+            return Ok(ReadI64 {
+                value: zigzag_decode(ri.value),
+                reader: ri.reader,
+            })
+        }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn read_bool(r: ProtoReader) -> res[ReadBool, str]
+    uses []
+{
+    match read_varint(r) {
+        Ok(ri) => {
+            return Ok(ReadBool {
+                value: ri.value != 0,
+                reader: ri.reader,
+            })
+        }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn read_fixed32(r: ProtoReader) -> res[ReadI64, str]
+    uses []
+{
+    if r.pos + 4 > r.buf.len() {
+        return Err("truncated fixed32: need 4 bytes")
+    }
+    let b0 = r.buf[r.pos] & 255
+    let b1 = r.buf[r.pos + 1] & 255
+    let b2 = r.buf[r.pos + 2] & 255
+    let b3 = r.buf[r.pos + 3] & 255
+    let val = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    return Ok(ReadI64 {
+        value: val,
+        reader: ProtoReader { buf: r.buf, pos: r.pos + 4 },
+    })
+}
+
+pub fn read_fixed64(r: ProtoReader) -> res[ReadI64, str]
+    uses []
+{
+    if r.pos + 8 > r.buf.len() {
+        return Err("truncated fixed64: need 8 bytes")
+    }
+    let mut val: i64 = 0
+    let mut i: i64 = 0
+    while i < 8 {
+        let b = r.buf[r.pos + i] & 255
+        val = val | (b << (i * 8))
+        i = i + 1
+    }
+    return Ok(ReadI64 {
+        value: val,
+        reader: ProtoReader { buf: r.buf, pos: r.pos + 8 },
+    })
+}
+
+pub fn read_len_bytes(r: ProtoReader) -> res[ReadBytes, str]
+    uses []
+{
+    match read_varint(r) {
+        Ok(len_res) => {
+            let length = len_res.value
+            if length < 0 {
+                return Err("negative length-delimited field length")
+            }
+            let r2 = len_res.reader
+            if r2.pos + length > r2.buf.len() {
+                return Err("truncated length-delimited field")
+            }
+            let mut out: vec[i64] = []
+            let mut i: i64 = 0
+            while i < length {
+                out.push(r2.buf[r2.pos + i] & 255)
+                i = i + 1
+            }
+            return Ok(ReadBytes {
+                value: out,
+                reader: ProtoReader { buf: r2.buf, pos: r2.pos + length },
+            })
+        }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn read_string(r: ProtoReader) -> res[ReadStr, str]
+    uses []
+{
+    match read_len_bytes(r) {
+        Ok(rb) => {
+            match ascii_bytes_to_str(rb.value) {
+                Ok(s) => {
+                    return Ok(ReadStr {
+                        value: s,
+                        reader: rb.reader,
+                    })
+                }
+                Err(e) => { return Err(e) }
+            }
+        }
+        Err(e) => { return Err(e) }
+    }
+}
+
+pub fn read_packed_varints(r: ProtoReader) -> res[ReadVarints, str]
+    uses []
+{
+    match read_len_bytes(r) {
+        Ok(rb) => {
+            let mut sub = reader_new(rb.value)
+            let mut vals: vec[i64] = []
+            while !reader_is_eof(sub) {
+                match read_varint(sub) {
+                    Ok(ri) => {
+                        vals.push(ri.value)
+                        sub = ri.reader
+                    }
+                    Err(e) => { return Err(e) }
+                }
+            }
+            return Ok(ReadVarints {
+                values: vals,
+                reader: rb.reader,
+            })
+        }
+        Err(e) => { return Err(e) }
+    }
+}
+
+/// Skips an unknown field based on its wire type while preserving stream alignment.
+pub fn skip_field(r: ProtoReader, wire_type: i64) -> res[ProtoReader, str]
+    uses []
+{
+    if wire_type == WIRE_VARINT() {
+        match read_varint(r) {
+            Ok(ri) => { return Ok(ri.reader) }
+            Err(e) => { return Err(e) }
+        }
+    }
+    if wire_type == WIRE_FIXED64() {
+        if r.pos + 8 > r.buf.len() {
+            return Err("truncated fixed64 while skipping unknown field")
+        }
+        return Ok(ProtoReader { buf: r.buf, pos: r.pos + 8 })
+    }
+    if wire_type == WIRE_LEN() {
+        match read_len_bytes(r) {
+            Ok(rb) => { return Ok(rb.reader) }
+            Err(e) => { return Err(e) }
+        }
+    }
+    if wire_type == WIRE_FIXED32() {
+        if r.pos + 4 > r.buf.len() {
+            return Err("truncated fixed32 while skipping unknown field")
+        }
+        return Ok(ProtoReader { buf: r.buf, pos: r.pos + 4 })
+    }
+    return Err("cannot skip unsupported protobuf wire type")
+}
+
+// ---------------------------------------------------------------------------
+// 12. `.proto` Message Schema Descriptor Helpers
+// ---------------------------------------------------------------------------
+
+pub fn field_desc_new(field_num: i64, name: str, proto_type: str, repeated: bool) -> res[ProtoFieldDesc, str]
+    uses []
+{
+    match validate_field_number(field_num) {
+        Ok(_ok) => {}
+        Err(e) => { return Err(e) }
+    }
+    return Ok(ProtoFieldDesc {
+        field_num: field_num,
+        name: name,
+        proto_type: proto_type,
+        repeated: repeated,
+    })
+}
+
+pub fn message_desc_new(name: str) -> ProtoMessageDesc
+    uses []
+{
+    let empty: vec[ProtoFieldDesc] = []
+    return ProtoMessageDesc {
+        name: name,
+        fields: empty,
+    }
+}
+
+pub fn message_desc_add_field(msg: ProtoMessageDesc, field: ProtoFieldDesc) -> ProtoMessageDesc
+    uses []
+{
+    let mut fs = msg.fields
+    fs.push(field)
+    return ProtoMessageDesc {
+        name: msg.name,
+        fields: fs,
+    }
+}
+
+pub fn render_proto_schema(msg: ProtoMessageDesc) -> str
+    uses []
+{
+    let mut lines: vec[str] = []
+    lines.push("syntax = \"proto3\";")
+    lines.push(str_concat(str_concat("message ", msg.name), " {"))
+    let n = msg.fields.len()
+    let mut i: i64 = 0
+    while i < n {
+        let f = msg.fields[i]
+        let mut prefix: str = "  "
+        if f.repeated {
+            prefix = "  repeated "
+        }
+        let line = str_concat(prefix, f.proto_type)
+        let line2 = str_concat(line, " ")
+        let line3 = str_concat(line2, f.name)
+        let line4 = str_concat(line3, str_format_i64(" = ", f.field_num, ";"))
+        lines.push(line4)
+        i = i + 1
+    }
+    lines.push("}")
+    return str_join(lines, "\n")
+}

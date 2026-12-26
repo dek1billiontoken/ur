@@ -1,0 +1,631 @@
+mod isurus_sql_migrate
+
+// Pure Isurus (`.isr`) SQLite & Postgres Schema Migration Engine
+// Zero-capability (`uses []`) library providing:
+//   - Dialect-specific bootstrap DDL (`_isurus_schema_migrations`)
+//   - Dialect-specific transaction & locking wrappers (`BEGIN IMMEDIATE` / `pg_advisory_xact_lock`)
+//   - Deterministic FNV-1a-style hex checksum computation for drift detection
+//   - Registry validation (duplicate versions, non-positive versions, empty SQL, missing down SQL warnings)
+//   - `plan_up` (strict monotonic validation, checksum drift detection, ordered pending steps)
+//   - `plan_down` (reverse rollback planning down to `target_version`)
+//   - `render_migration_script` (idempotent SQL script with tracking table inserts/deletes)
+
+// ---------------------------------------------------------------------------
+// Core Data Types
+// ---------------------------------------------------------------------------
+
+pub enum DbDialect {
+    Sqlite,
+    Postgres,
+}
+
+pub enum MigrationDirection {
+    Up,
+    Down,
+}
+
+#[derive(Json)]
+pub struct Migration {
+    version: i64,
+    name: str,
+    up_sql: str,
+    down_sql: str,
+    checksum: str,
+}
+
+#[derive(Json)]
+pub struct AppliedMigration {
+    version: i64,
+    name: str,
+    checksum: str,
+    applied_at: i64,
+}
+
+pub struct MigrationStep {
+    direction: MigrationDirection,
+    version: i64,
+    name: str,
+    sql_statements: vec[str],
+}
+
+pub struct MigrationPlan {
+    direction: MigrationDirection,
+    steps: vec[MigrationStep],
+    total_steps: i64,
+    latest_version: i64,
+}
+
+pub struct ValidationReport {
+    ok: bool,
+    errors: vec[str],
+    warnings: vec[str],
+}
+
+// Default 64-bit advisory lock key for Postgres migrations (FNV-inspired constant).
+pub fn default_advisory_lock_id() -> i64
+    uses []
+{
+    return 7281940123
+}
+
+pub fn dialect_name(dialect: DbDialect) -> str
+    uses []
+{
+    match dialect {
+        DbDialect.Sqlite => return "sqlite",
+        DbDialect.Postgres => return "postgres",
+    }
+}
+
+pub fn direction_name(direction: MigrationDirection) -> str
+    uses []
+{
+    match direction {
+        MigrationDirection.Up => return "UP",
+        MigrationDirection.Down => return "DOWN",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// String Helpers
+// ---------------------------------------------------------------------------
+
+fn is_ws(ch: str) -> bool
+    uses []
+{
+    return str_eq(ch, " ")
+        || str_eq(ch, "\t")
+        || str_eq(ch, "\r")
+        || str_eq(ch, "\n")
+}
+
+fn trim_str(s: str) -> str
+    uses []
+{
+    let n = str_len(s)
+    let mut start: i64 = 0
+    while start < n && is_ws(str_slice(s, start, start + 1)) {
+        start = start + 1
+    }
+    let mut end: i64 = n
+    while end > start && is_ws(str_slice(s, end - 1, end)) {
+        end = end - 1
+    }
+    return str_slice(s, start, end)
+}
+
+fn ensure_semicolon(sql: str) -> str
+    uses []
+{
+    let t = trim_str(sql)
+    let n = str_len(t)
+    if n == 0 {
+        return ""
+    }
+    if str_eq(str_slice(t, n - 1, n), ";") {
+        return t
+    }
+    return str_concat(t, ";")
+}
+
+fn escape_sql_literal(s: str) -> str
+    uses []
+{
+    let n = str_len(s)
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_slice(s, i, i + 1)
+        if str_eq(ch, "'") {
+            out = str_concat(out, "''")
+        } else {
+            out = str_concat(out, ch)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Checksum (FNV-1a-style 32-bit x2 -> 16-char hex digest)
+// ---------------------------------------------------------------------------
+
+fn ascii_byte(ch: str) -> i64
+    uses []
+{
+    if str_eq(ch, "\t") { return 9 }
+    if str_eq(ch, "\n") { return 10 }
+    if str_eq(ch, "\r") { return 13 }
+    let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    let tn = str_len(table)
+    let mut k: i64 = 0
+    while k < tn {
+        if str_eq(ch, str_slice(table, k, k + 1)) {
+            return 32 + k
+        }
+        k = k + 1
+    }
+    return 63
+}
+
+fn hex_digit(v: i64) -> str
+    uses []
+{
+    let digits = "0123456789abcdef"
+    let d = v % 16
+    return str_slice(digits, d, d + 1)
+}
+
+fn u32_to_hex8(val: i64) -> str
+    uses []
+{
+    let mut v = val % 4294967296
+    if v < 0 {
+        v = v + 4294967296
+    }
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < 8 {
+        let nib = v % 16
+        out = str_concat(hex_digit(nib), out)
+        v = v / 16
+        i = i + 1
+    }
+    return out
+}
+
+// Dual-lane FNV-1a-style 32-bit hash over UTF-8/ASCII string, kept strictly
+// within checked signed i64 arithmetic (max product < 4e16 << i64::MAX).
+// Produces a deterministic 16-character lowercase hex digest with "fnv1a64:" prefix.
+pub fn compute_checksum_hex(payload: str) -> str
+    uses []
+{
+    let mod_m: i64 = 2147483647
+    let fnv_prime: i64 = 16777619
+    let prime2: i64 = 65599
+    let mut h1: i64 = 1469598103
+    let mut h2: i64 = 33554467
+    let n = str_len(payload)
+    let mut i: i64 = 0
+    while i < n {
+        let b = ascii_byte(str_slice(payload, i, i + 1))
+        h1 = (h1 ^ b) % mod_m
+        if h1 < 0 { h1 = h1 + mod_m }
+        h1 = (h1 * fnv_prime) % mod_m
+
+        let mix = (b + i + 17) % 256
+        h2 = (h2 ^ mix) % mod_m
+        if h2 < 0 { h2 = h2 + mod_m }
+        h2 = (h2 * prime2) % mod_m
+        i = i + 1
+    }
+    return str_concat("fnv1a64:", str_concat(u32_to_hex8(h1), u32_to_hex8(h2)))
+}
+
+// Computes deterministic migration checksum over version + name + up_sql.
+// Uses explicit field separators so boundary shifts cannot collide.
+pub fn compute_migration_checksum(version: i64, name: str, up_sql: str) -> str
+    uses []
+{
+    let p1 = str_concat(i64_to_str(version), "|")
+    let p2 = str_concat(p1, trim_str(name))
+    let p3 = str_concat(p2, "|")
+    let payload = str_concat(p3, trim_str(up_sql))
+    return compute_checksum_hex(payload)
+}
+
+pub fn new_migration(version: i64, name: str, up_sql: str, down_sql: str) -> Migration
+    uses []
+{
+    let cs = compute_migration_checksum(version, name, up_sql)
+    return Migration {
+        version: version,
+        name: name,
+        up_sql: up_sql,
+        down_sql: down_sql,
+        checksum: cs,
+    }
+}
+
+pub fn resolve_expected_checksum(m: Migration) -> str
+    uses []
+{
+    if str_len(trim_str(m.checksum)) > 0 {
+        return trim_str(m.checksum)
+    }
+    return compute_migration_checksum(m.version, m.name, m.up_sql)
+}
+
+// ---------------------------------------------------------------------------
+// Dialect-Specific Bootstrap DDL & Transaction / Locking Wrappers
+// ---------------------------------------------------------------------------
+
+pub fn bootstrap_ddl(dialect: DbDialect) -> str
+    uses []
+{
+    match dialect {
+        DbDialect.Sqlite => {
+            return "CREATE TABLE IF NOT EXISTS _isurus_schema_migrations (\n    version INTEGER PRIMARY KEY,\n    name TEXT NOT NULL,\n    checksum TEXT NOT NULL,\n    applied_at INTEGER NOT NULL\n);"
+        }
+        DbDialect.Postgres => {
+            return "CREATE TABLE IF NOT EXISTS _isurus_schema_migrations (\n    version BIGINT PRIMARY KEY,\n    name TEXT NOT NULL,\n    checksum TEXT NOT NULL,\n    applied_at BIGINT NOT NULL\n);"
+        }
+    }
+}
+
+pub fn begin_lock_sql(dialect: DbDialect, lock_id: i64) -> str
+    uses []
+{
+    match dialect {
+        DbDialect.Sqlite => return "BEGIN IMMEDIATE;",
+        DbDialect.Postgres => {
+            let p1 = "BEGIN;\nSELECT pg_advisory_xact_lock("
+            return str_concat(str_concat(p1, i64_to_str(lock_id)), ");")
+        }
+    }
+}
+
+pub fn commit_sql(_dialect: DbDialect) -> str
+    uses []
+{
+    return "COMMIT;"
+}
+
+pub fn wrap_transaction(dialect: DbDialect, body_sql: str, lock_id: i64) -> str
+    uses []
+{
+    let head = begin_lock_sql(dialect, lock_id)
+    let tail = commit_sql(dialect)
+    let trimmed = trim_str(body_sql)
+    if str_len(trimmed) == 0 {
+        return str_concat(str_concat(head, "\n"), tail)
+    }
+    let p1 = str_concat(head, "\n")
+    let p2 = str_concat(p1, trimmed)
+    let p3 = str_concat(p2, "\n")
+    return str_concat(p3, tail)
+}
+
+// ---------------------------------------------------------------------------
+// Registry Validation
+// ---------------------------------------------------------------------------
+
+fn version_seen(seen: vec[i64], target: i64) -> bool
+    uses []
+{
+    let mut i: i64 = 0
+    while i < seen.len() {
+        if seen[i] == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Detects duplicate versions, non-positive versions, empty SQL, and missing down SQL warnings.
+pub fn validate_registry(migrations: vec[Migration]) -> ValidationReport
+    uses []
+{
+    let mut errors: vec[str] = vec[str]()
+    let mut warnings: vec[str] = vec[str]()
+    let mut seen: vec[i64] = vec[i64]()
+
+    let mut i: i64 = 0
+    while i < migrations.len() {
+        let m = migrations[i]
+        let v_str = i64_to_str(m.version)
+
+        if m.version <= 0 {
+            errors.push(str_concat("non-positive migration version: ", v_str))
+        } else {
+            if version_seen(seen, m.version) {
+                errors.push(str_concat("duplicate migration version: ", v_str))
+            } else {
+                seen.push(m.version)
+            }
+        }
+
+        if str_len(trim_str(m.name)) == 0 {
+            errors.push(str_concat("empty migration name for version: ", v_str))
+        }
+
+        if str_len(trim_str(m.up_sql)) == 0 {
+            errors.push(str_concat("empty up_sql for version: ", v_str))
+        }
+
+        if str_len(trim_str(m.down_sql)) == 0 {
+            warnings.push(str_concat("missing down_sql for version: ", v_str))
+        }
+
+        i = i + 1
+    }
+
+    return ValidationReport {
+        ok: errors.len() == 0,
+        errors: errors,
+        warnings: warnings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Lookup Helpers
+// ---------------------------------------------------------------------------
+
+fn find_applied_index(applied: vec[AppliedMigration], version: i64) -> i64
+    uses []
+{
+    let mut i: i64 = 0
+    while i < applied.len() {
+        if applied[i].version == version {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_migration_index(migrations: vec[Migration], version: i64) -> i64
+    uses []
+{
+    let mut i: i64 = 0
+    while i < migrations.len() {
+        if migrations[i].version == version {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn check_strict_monotonic(migrations: vec[Migration]) -> res[i64, str]
+    uses []
+{
+    let mut prev: i64 = 0
+    let mut i: i64 = 0
+    while i < migrations.len() {
+        let m = migrations[i]
+        if m.version <= 0 {
+            return Err(str_concat("migration version must be positive: ", i64_to_str(m.version)))
+        }
+        if i > 0 && m.version <= prev {
+            let msg = str_concat(
+                str_concat("migration versions must be strictly monotonic: ", i64_to_str(prev)),
+                str_concat(" -> ", i64_to_str(m.version)),
+            )
+            return Err(msg)
+        }
+        prev = m.version
+        i = i + 1
+    }
+    return Ok(prev)
+}
+
+// ---------------------------------------------------------------------------
+// Planning: UP & DOWN
+// ---------------------------------------------------------------------------
+
+// Validates strict monotonic versions, detects checksum mismatch/drift on
+// already-applied versions, and returns ordered pending migrations.
+pub fn plan_up(migrations: vec[Migration], applied: vec[AppliedMigration]) -> res[MigrationPlan, str]
+    uses []
+{
+    let latest_res = check_strict_monotonic(migrations)
+    let mut latest: i64 = 0
+    match latest_res {
+        Ok(v) => latest = v,
+        Err(e) => return Err(e),
+    }
+
+    // Verify all applied versions still exist in registry
+    let mut a_idx: i64 = 0
+    while a_idx < applied.len() {
+        let a = applied[a_idx]
+        if find_migration_index(migrations, a.version) < 0 {
+            return Err(str_concat("applied migration missing from registry: ", i64_to_str(a.version)))
+        }
+        a_idx = a_idx + 1
+    }
+
+    let mut steps: vec[MigrationStep] = vec[MigrationStep]()
+    let mut i: i64 = 0
+    while i < migrations.len() {
+        let m = migrations[i]
+        if str_len(trim_str(m.up_sql)) == 0 {
+            return Err(str_concat("empty up_sql for version: ", i64_to_str(m.version)))
+        }
+        let expected_cs = resolve_expected_checksum(m)
+        let app_i = find_applied_index(applied, m.version)
+        if app_i >= 0 {
+            let rec = applied[app_i]
+            if !str_eq(trim_str(rec.checksum), expected_cs) {
+                let p1 = str_concat("checksum drift detected for version ", i64_to_str(m.version))
+                let p2 = str_concat(p1, ": expected ")
+                let p3 = str_concat(p2, expected_cs)
+                let p4 = str_concat(p3, ", applied ")
+                return Err(str_concat(p4, rec.checksum))
+            }
+        } else {
+            let mut stmts: vec[str] = vec[str]()
+            stmts.push(ensure_semicolon(m.up_sql))
+            steps.push(MigrationStep {
+                direction: MigrationDirection.Up,
+                version: m.version,
+                name: m.name,
+                sql_statements: stmts,
+            })
+        }
+        i = i + 1
+    }
+
+    return Ok(MigrationPlan {
+        direction: MigrationDirection.Up,
+        steps: steps,
+        total_steps: steps.len(),
+        latest_version: latest,
+    })
+}
+
+// Computes exact reverse rollback steps down to `target_version` (exclusive:
+// rolls back every applied migration with version > target_version).
+pub fn plan_down(
+    migrations: vec[Migration],
+    applied: vec[AppliedMigration],
+    target_version: i64,
+) -> res[MigrationPlan, str]
+    uses []
+{
+    if target_version < 0 {
+        return Err(str_concat("target_version must be >= 0: ", i64_to_str(target_version)))
+    }
+    match check_strict_monotonic(migrations) {
+        Ok(_v) => {}
+        Err(e) => return Err(e),
+    }
+
+    let mut steps: vec[MigrationStep] = vec[MigrationStep]()
+    // Iterate migrations in reverse order so rollbacks are strictly descending.
+    let mut i: i64 = migrations.len() - 1
+    while i >= 0 {
+        let m = migrations[i]
+        let app_i = find_applied_index(applied, m.version)
+        if app_i >= 0 && m.version > target_version {
+            let expected_cs = resolve_expected_checksum(m)
+            let rec = applied[app_i]
+            if !str_eq(trim_str(rec.checksum), expected_cs) {
+                let p1 = str_concat("checksum drift detected for version ", i64_to_str(m.version))
+                let p2 = str_concat(p1, ": expected ")
+                let p3 = str_concat(p2, expected_cs)
+                let p4 = str_concat(p3, ", applied ")
+                return Err(str_concat(p4, rec.checksum))
+            }
+            if str_len(trim_str(m.down_sql)) == 0 {
+                return Err(str_concat("missing down_sql for rollback version: ", i64_to_str(m.version)))
+            }
+            let mut stmts: vec[str] = vec[str]()
+            stmts.push(ensure_semicolon(m.down_sql))
+            steps.push(MigrationStep {
+                direction: MigrationDirection.Down,
+                version: m.version,
+                name: m.name,
+                sql_statements: stmts,
+            })
+        }
+        i = i - 1
+    }
+
+    return Ok(MigrationPlan {
+        direction: MigrationDirection.Down,
+        steps: steps,
+        total_steps: steps.len(),
+        latest_version: target_version,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SQL Script Rendering (Idempotent)
+// ---------------------------------------------------------------------------
+
+fn render_tracking_insert(dialect: DbDialect, version: i64, name: str, checksum: str) -> str
+    uses []
+{
+    let v_str = i64_to_str(version)
+    let n_esc = escape_sql_literal(name)
+    let c_esc = escape_sql_literal(checksum)
+    match dialect {
+        DbDialect.Sqlite => {
+            let p1 = str_concat("INSERT OR IGNORE INTO _isurus_schema_migrations (version, name, checksum, applied_at) VALUES (", v_str)
+            let p2 = str_concat(p1, str_concat(", '", str_concat(n_esc, "', '")))
+            return str_concat(p2, str_concat(c_esc, "', CAST(strftime('%s','now') AS INTEGER));"))
+        }
+        DbDialect.Postgres => {
+            let p1 = str_concat("INSERT INTO _isurus_schema_migrations (version, name, checksum, applied_at) VALUES (", v_str)
+            let p2 = str_concat(p1, str_concat(", '", str_concat(n_esc, "', '")))
+            return str_concat(p2, str_concat(c_esc, "', EXTRACT(EPOCH FROM NOW())::BIGINT) ON CONFLICT (version) DO NOTHING;"))
+        }
+    }
+}
+
+fn render_tracking_delete(version: i64) -> str
+    uses []
+{
+    return str_concat(
+        str_concat("DELETE FROM _isurus_schema_migrations WHERE version = ", i64_to_str(version)),
+        ";",
+    )
+}
+
+// Renders complete idempotent SQL script including bootstrap DDL, dialect-specific
+// transaction/locking wrapper, step SQL, and tracking table inserts/deletes.
+pub fn render_migration_script(dialect: DbDialect, steps: vec[MigrationStep]) -> str
+    uses []
+{
+    let header = str_concat("-- isurus_sql_migrate script (", str_concat(dialect_name(dialect), ")\n"))
+    let ddl = str_concat(bootstrap_ddl(dialect), "\n")
+    if steps.len() == 0 {
+        return str_concat(str_concat(header, ddl), "-- No pending migrations (idempotent no-op)\n")
+    }
+
+    let mut body = ""
+    let mut i: i64 = 0
+    while i < steps.len() {
+        let step = steps[i]
+        let label = str_concat(
+            str_concat("-- ", direction_name(step.direction)),
+            str_concat(" V", str_concat(i64_to_str(step.version), str_concat("__", step.name))),
+        )
+        if i > 0 {
+            body = str_concat(body, "\n")
+        }
+        body = str_concat(body, str_concat(label, "\n"))
+
+        let mut j: i64 = 0
+        while j < step.sql_statements.len() {
+            let stmt = ensure_semicolon(step.sql_statements[j])
+            if str_len(stmt) > 0 {
+                body = str_concat(body, str_concat(stmt, "\n"))
+            }
+            j = j + 1
+        }
+
+        match step.direction {
+            MigrationDirection.Up => {
+                let mut combined_sql = ""
+                let mut k: i64 = 0
+                while k < step.sql_statements.len() {
+                    combined_sql = str_concat(combined_sql, step.sql_statements[k])
+                    k = k + 1
+                }
+                let cs = compute_migration_checksum(step.version, step.name, combined_sql)
+                body = str_concat(body, str_concat(render_tracking_insert(dialect, step.version, step.name, cs), "\n"))
+            }
+            MigrationDirection.Down => {
+                body = str_concat(body, str_concat(render_tracking_delete(step.version), "\n"))
+            }
+        }
+        i = i + 1
+    }
+
+    let tx = wrap_transaction(dialect, body, default_advisory_lock_id())
+    return str_concat(str_concat(str_concat(header, ddl), "\n"), str_concat(tx, "\n"))
+}
