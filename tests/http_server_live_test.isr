@@ -9,7 +9,8 @@ pub fn test_http_server_bind_port_timeout_close() uses [Net] {
     let req = http_server_accept(srv, 50)
     assert_str_eq(req, "")
     if str_len(req) > 0 {
-        let _ = http_server_respond(0, 200, "text/plain", "ok")
+        let responded = http_server_respond(0, 200, "text/plain", "ok")
+        assert(responded)
     }
     let closed = http_server_close(srv)
     assert(closed)

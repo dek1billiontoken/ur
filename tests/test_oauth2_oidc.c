@@ -194,8 +194,10 @@ static void test_oauth_url_and_redirect_uri(void) {
 
 static void test_totp_rfc6238_and_replay(void) {
     /* Official RFC 6238 Appendix B test vectors */
-    const uint8_t secret_sha1[20] = "12345678901234567890";
-    const uint8_t secret_sha256[32] = "12345678901234567890123456789012";
+    uint8_t secret_sha1[20];
+    uint8_t secret_sha256[32];
+    memcpy(secret_sha1, "12345678901234567890", sizeof(secret_sha1));
+    memcpy(secret_sha256, "12345678901234567890123456789012", sizeof(secret_sha256));
 
     struct {
         uint64_t ts;

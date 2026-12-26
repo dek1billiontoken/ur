@@ -159,7 +159,7 @@ int main(void) {
                        s, hb, (uint32_t)hlen);
     }
     for (uint32_t s = 3; s <= 15; s += 4) {
-        const uint8_t body[8] = "payload!";
+        const uint8_t body[8] = { 'p', 'a', 'y', 'l', 'o', 'a', 'd', '!' };
         cli_send_frame(fd, ISURUS_H2S_FT_DATA, ISURUS_H2S_FL_END_STREAM, s, body, 8);
     }
     int completed_streams = 0;

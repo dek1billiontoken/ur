@@ -289,7 +289,12 @@ static inline void isurus_h2s_decode_headers(isurus_h2s_stream_t *s, const uint8
             pos = isurus_h2s_hpack_read_str(b, len, pos, val, sizeof(val));
             if (pos > len) break;
             if (strcmp(name, ":method") == 0) {
-                snprintf(s->method, sizeof(s->method), "%s", val);
+                size_t mlen = strlen(val);
+                if (mlen >= sizeof(s->method)) {
+                    mlen = sizeof(s->method) - 1U;
+                }
+                memcpy(s->method, val, mlen);
+                s->method[mlen] = '\0';
             } else if (strcmp(name, ":path") == 0) {
                 snprintf(s->path, sizeof(s->path), "%s", val);
             }

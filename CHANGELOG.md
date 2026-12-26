@@ -59,6 +59,7 @@ For the full historical changelog across earlier releases, see [`docs/changelog.
 - `isurus fmt` removed parentheses that change the meaning of an expression, such as `a && (b || c)` and `x - (y - z)`. Contract messages and `isurus doc` had the same problem.
 - `isurus fmt` silently deleted comments, closure bodies, traits and impls. It now leaves such a file unchanged and exits with 1. The MCP tool `isurus_fmt` returns an error, and the language server returns no edits.
 - `isurus test` printed `failed=0` when a test stopped the whole process. It now reports that test as failed and counts the tests that did not run.
+- Linux CI discovers unreferenced `tests/` C, `.isr`, Python, and MJS tests, runs them with strict C99 plus ASan/UBSan where applicable, and fails when a test file has no execution rule.
 
 Post-`v3.2.0` changes on `main` (`c738dd4..f13342a`, PRs #146–#166):
 

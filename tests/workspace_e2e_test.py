@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """End-to-end test for Isurus multi-package workspaces (check, test, build --workspace)."""
+import os
 import subprocess
 import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ISURUS = REPO_ROOT / "target" / "release" / "isurus"
+ISURUS = Path(os.environ.get("ISURUS_BIN") or str(REPO_ROOT / "target" / "release" / "isurus"))
 
 
 def run(cmd, cwd):

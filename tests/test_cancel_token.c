@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <time.h>
 
-#include "/tmp/phase_s_agents/s09/isurus_rt.h"
+#include "isurus_rt.h"
 
 static void sleep_ms(int ms) {
     struct timespec ts;
