@@ -61,7 +61,7 @@ fn assert_runs(name: &str, files: &[(&str, &str)], expected: &str) {
 /// Builds the generated C with AddressSanitizer, UBSan and the leak checker.
 #[cfg(target_os = "linux")]
 fn assert_sanitized(name: &str, files: &[(&str, &str)], expected: &str) {
-    let out = isurus_files(name, &["emit-c"], files);
+    let out = isurus_files(&format!("{name}_emit"), &["emit-c"], files);
     assert!(out.status.success(), "{}", text(&out));
     let dir = temp_dir(&format!("{name}_asan"));
     let c = dir.join("main.c");
